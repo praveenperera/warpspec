@@ -128,8 +128,8 @@ impl Replaced {
                             bail!("{test}: {path} still has {phrase}");
                         }
                         ensure!(
-                            !phrase.names_only(&now.code),
-                            "{test}: each word of {phrase} still names code"
+                            !phrase.is_accepted(&now.commands),
+                            "{test}: the command lines still accept each word of {phrase}"
                         );
                     }
                     continue;

@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use color_eyre::eyre::{Result, ensure, eyre};
+use color_eyre::eyre::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use super::allowed::{Entry, Ground};
@@ -12,9 +12,9 @@ use super::differences::{Differences, Known};
 use super::gpu::{GpuBackend, GpuGave, GpuSaid, Said, Was as GpuWas};
 use super::open_losses::{Cell, Gives, OpenLosses};
 use super::options::Ran;
-use super::record::{Case, CaseId, Mode, Record, Row, Scope, Tlc, Was};
+use super::record::{Case, CaseId, Digests, Mode, Record, Row, Scope, Tlc, Was};
 use crate::verify::expected::TlcBug;
-use crate::verify::release_record::{CommitSha, Sha256Digest};
+use crate::verify::release_record::CommitSha;
 
 /// What a build answered to some of the record's cases
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -22,11 +22,67 @@ use crate::verify::release_record::{CommitSha, Sha256Digest};
 pub(super) struct Evidence {
     /// The commit the build is of
     pub commit: CommitSha,
-    /// The record the cases came from
-    pub record_sha256: Sha256Digest,
+    /// The row each case and option list was run for
+    pub rows: Digests,
     pub runs: BTreeMap<CaseId, Runs>,
     pub options: BTreeMap<CaseId, Ran>,
     pub gpu: GpuSaid,
+}
+
+impl Evidence {
+    /// Adds another part of the same build. The run for the row `digests` has replaces an older one
+    pub fn join(&mut self, part: Self, digests: &Digests) -> Result<()> {
+        ensure!(
+            part.commit == self.commit,
+            "the evidence is of several builds"
+        );
+        let Self {
+            rows,
+            mut runs,
+            mut options,
+            mut gpu,
+            commit: _,
+        } = part;
+        for (id, digest) in rows {
+            let is_current = |digest| digests.get(&id) == Some(digest);
+            if let Some(known) = self.rows.get(&id) {
+                ensure!(
+                    !(is_current(known) && is_current(&digest)),
+                    "two parts have {id}"
+                );
+                if is_current(known) {
+                    continue;
+                }
+            }
+            self.runs.remove(&id);
+            self.options.remove(&id);
+            self.runs.extend(runs.remove_entry(&id));
+            self.options.extend(options.remove_entry(&id));
+            for said in self.gpu.values_mut() {
+                said.remove(&id);
+            }
+            for (backend, said) in &mut gpu {
+                let all = self.gpu.entry(*backend).or_default();
+                all.extend(said.remove_entry(&id));
+            }
+            self.rows.insert(id, digest);
+        }
+        Ok(())
+    }
+
+    fn is_current(&self, id: &CaseId, digests: &Digests) -> bool {
+        self.rows.get(id) == digests.get(id)
+    }
+
+    /// The cases of the record whose row changed after the run
+    fn stale(&self, digests: &Digests) -> BTreeSet<&CaseId> {
+        let asked = self.gpu.values().flat_map(BTreeMap::keys);
+        (self.runs.keys())
+            .chain(self.options.keys())
+            .chain(asked)
+            .filter(|id| digests.contains_key(id) && !self.is_current(id, digests))
+            .collect()
+    }
 }
 
 /// What reviewers accepted in place of TLC's answer
@@ -56,7 +112,8 @@ pub(super) enum Failure {
         evidence: CommitSha,
         expected: CommitSha,
     },
-    OtherRecord,
+    /// Its row changed after the run
+    OtherRow(CaseId),
     MissingCase(CaseId),
     MissingMode {
         case: CaseId,
@@ -161,11 +218,16 @@ pub(super) enum Excuse {
 }
 
 impl Failure {
+    /// Whether a build gave an answer that is not right
+    pub fn is_wrong(&self) -> bool {
+        matches!(self, Self::Mode { why, .. } | Self::Options { why, .. } if why.is_wrong())
+    }
+
     /// Whether it is about the evidence and not about an answer
     pub fn is_of_evidence(&self) -> bool {
         match self {
             Self::StaleCommit { .. }
-            | Self::OtherRecord
+            | Self::OtherRow(_)
             | Self::MissingCase(_)
             | Self::MissingMode { .. }
             | Self::NotAsked { .. }
@@ -190,7 +252,7 @@ impl fmt::Display for Failure {
             Self::StaleCommit { evidence, expected } => {
                 write!(f, "STALE: the evidence is of {evidence}, not {expected}")
             }
-            Self::OtherRecord => f.write_str("STALE: the evidence is of another record"),
+            Self::OtherRow(case) => write!(f, "STALE {case}: its row changed after the run"),
             Self::MissingCase(case) => write!(f, "MISSING {case}: no run"),
             Self::MissingMode { case, mode } => write!(f, "MISSING {case} {mode}: no run"),
             Self::NotAsked { case, backend } => write!(f, "MISSING {case} {backend}: not asked"),
@@ -245,6 +307,19 @@ impl fmt::Display for Failure {
 }
 
 impl Loss {
+    fn is_wrong(&self) -> bool {
+        match self {
+            Self::NotTlcs(_) | Self::NotTheBaselines(_) | Self::TlcsWrongAnswer(_) => true,
+            Self::Stopped { .. }
+            | Self::CutOff(_)
+            | Self::NoReport(_)
+            | Self::NoLongerCompiled(_)
+            | Self::NotWritten(_)
+            | Self::GroundFails(_)
+            | Self::StaleEntry => false,
+        }
+    }
+
     fn label(&self) -> &'static str {
         match self {
             Self::Stopped { .. }
@@ -318,35 +393,36 @@ fn list<T: fmt::Display>(items: &[T]) -> String {
 /// where `reviewed` allows a stop or a difference from TLC
 pub(super) fn judge(
     record: &Record,
-    record_sha256: &Sha256Digest,
+    digests: &Digests,
     (scope, shard): (Scope, Shards),
     commit: &CommitSha,
     evidence: &Evidence,
     reviewed: Reviewed<'_>,
 ) -> Judgement {
-    let stale = if evidence.commit != *commit {
-        Some(Failure::StaleCommit {
-            evidence: evidence.commit.clone(),
-            expected: commit.clone(),
-        })
-    } else if evidence.record_sha256 != *record_sha256 {
-        Some(Failure::OtherRecord)
-    } else {
-        None
-    };
-    if let Some(stale) = stale {
+    if evidence.commit != *commit {
         return Judgement {
-            failures: vec![stale],
+            failures: vec![Failure::StaleCommit {
+                evidence: evidence.commit.clone(),
+                expected: commit.clone(),
+            }],
             ..Judgement::default()
         };
     }
-    let mut judgement = match scope {
-        Scope::Engines | Scope::Full | Scope::Release => {
-            judge_answers(record, (scope, shard), evidence, reviewed)
-        }
-        Scope::Gpu => Judgement::default(),
+    let mut judgement = Judgement {
+        failures: (evidence.stale(digests).into_iter().cloned())
+            .map(Failure::OtherRow)
+            .collect(),
+        ..Judgement::default()
     };
-    (judgement.failures).extend(judge_gpu(record, shard, &evidence.gpu));
+    match scope {
+        Scope::Engines | Scope::Full | Scope::Release => {
+            let answers = judge_answers(record, digests, (scope, shard), evidence, reviewed);
+            judgement.failures.extend(answers.failures);
+            judgement.excused = answers.excused;
+        }
+        Scope::Gpu => {}
+    }
+    (judgement.failures).extend(judge_gpu(record, digests, shard, evidence));
     match scope {
         Scope::Engines | Scope::Full | Scope::Gpu => {
             let ran = |cell: &Cell| match cell {
@@ -379,22 +455,26 @@ pub(super) fn metal_unknown(record: &Record, shard: Shards) -> impl Iterator<Ite
 
 /// Whether each GPU takes every case it took of the baseline. It gives no answer: the runs on
 /// hardware hold those to TLC's
-pub(super) fn judge_gpu(record: &Record, shard: Shards, gpu: &GpuSaid) -> Vec<Failure> {
-    let none = BTreeMap::new();
+fn judge_gpu(
+    record: &Record,
+    digests: &Digests,
+    shard: Shards,
+    evidence: &Evidence,
+) -> Vec<Failure> {
     (GpuBackend::ALL.into_iter())
-        .flat_map(|backend| {
-            let said = gpu.get(&backend).unwrap_or(&none);
-            judge_backend(record, shard, backend, said)
-        })
+        .flat_map(|backend| judge_backend(record, digests, shard, backend, evidence))
         .collect()
 }
 
 fn judge_backend(
     record: &Record,
+    digests: &Digests,
     shard: Shards,
     backend: GpuBackend,
-    said: &BTreeMap<CaseId, Said>,
+    evidence: &Evidence,
 ) -> Vec<Failure> {
+    let none = BTreeMap::new();
+    let said = evidence.gpu.get(&backend).unwrap_or(&none);
     let cases: BTreeSet<_> = shard.of_gpu(record).map(|case| &case.id).collect();
     let mut failures = Vec::new();
     for &id in &cases {
@@ -403,6 +483,9 @@ fn judge_backend(
             failures.push(Failure::NotAsked { case, backend });
             continue;
         };
+        if !evidence.is_current(id, digests) {
+            continue;
+        }
         let false_yes = record.false_yes(id, backend);
         let kept = match (record.gpu.was(id, backend), now) {
             (_, Said::NoReport { .. }) => false,
@@ -428,9 +511,11 @@ fn judge_backend(
     failures
 }
 
-/// Judges the searches, where an open loss is still a failure
-pub(super) fn judge_answers(
+/// Judges the searches, where an open loss is still a failure. A case whose row changed is left to
+/// [`Evidence::stale`]
+fn judge_answers(
     record: &Record,
+    digests: &Digests,
     (scope, shard): (Scope, Shards),
     evidence: &Evidence,
     reviewed: Reviewed<'_>,
@@ -442,6 +527,9 @@ pub(super) fn judge_answers(
             judgement.failures.push(Failure::MissingCase((*id).clone()));
             continue;
         };
+        if !evidence.is_current(id, digests) {
+            continue;
+        }
         for mode in row.modes(scope) {
             let case = (*id).clone();
             let Some(run) = runs.get(&mode) else {
@@ -471,6 +559,7 @@ pub(super) fn judge_answers(
     for (id, row) in &lists {
         match evidence.options.get(*id) {
             None => judgement.failures.push(Failure::MissingCase((*id).clone())),
+            Some(_) if !evidence.is_current(id, digests) => {}
             Some(ran) => {
                 let why = row.loss(ran, reviewed.differences);
                 judgement.failures.extend(why.map(|why| Failure::Options {
@@ -515,57 +604,33 @@ pub(super) struct Covered {
     pub failures: Vec<Failure>,
 }
 
-/// The evidence of several parts of one build, as one
-pub(super) fn join(parts: Vec<Evidence>) -> Result<Evidence> {
-    let mut parts = parts.into_iter();
-    let mut all = parts.next().ok_or_else(|| eyre!("no evidence"))?;
-    let cases = |one: &Evidence| {
-        let asked: usize = one.gpu.values().map(BTreeMap::len).sum();
-        one.runs.len() + one.options.len() + asked
-    };
-    for part in parts {
-        ensure!(
-            part.commit == all.commit && part.record_sha256 == all.record_sha256,
-            "the evidence is of several builds or records"
-        );
-        let both = cases(&all) + cases(&part);
-        all.runs.extend(part.runs);
-        all.options.extend(part.options);
-        for (backend, said) in part.gpu {
-            all.gpu.entry(backend).or_default().extend(said);
-        }
-        ensure!(cases(&all) == both, "two parts have the same case");
-    }
-    Ok(all)
-}
-
-/// Judges the evidence of one build in several parts, which together must cover each kind of cell
-/// that one of them has
+/// Judges the evidence of a whole build, which must cover each kind of cell that it has
 pub(super) fn cover(
     record: &Record,
-    parts: Vec<Evidence>,
+    build: &Evidence,
     differences: &Differences,
 ) -> Result<Covered> {
-    let build = join(parts)?;
-    ensure!(
-        build.record_sha256 == record.digest()?,
-        "the evidence is of another record"
-    );
     let kinds = if build.runs.is_empty() && build.options.is_empty() {
         Kinds::Gpus
     } else {
         Kinds::AnswersAndGpus
     };
-    let mut failures = judge_gpu(record, Shards::ALL, &build.gpu);
-    if kinds == Kinds::AnswersAndGpus {
-        let reviewed = Reviewed {
+    let scope = match kinds {
+        Kinds::Gpus => Scope::Gpu,
+        Kinds::AnswersAndGpus => Scope::Full,
+    };
+    let Judgement { failures, .. } = judge(
+        record,
+        &record.digests()?,
+        (scope, Shards::ALL),
+        &build.commit,
+        build,
+        Reviewed {
             stops: super::allowed::ENTRIES,
             differences,
             open: &OpenLosses::default(),
-        };
-        let scope = (Scope::Full, Shards::ALL);
-        failures.extend(judge_answers(record, scope, &build, reviewed).failures);
-    }
+        },
+    );
     let incomplete = failures.iter().find(|failure| failure.is_of_evidence());
     ensure!(
         incomplete.is_none(),

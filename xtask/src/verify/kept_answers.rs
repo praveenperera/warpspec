@@ -22,7 +22,7 @@ mod run;
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command as Process;
@@ -40,7 +40,8 @@ use self::open_losses::{Cell, OpenLosses};
 use self::options::{List, Ran};
 pub(crate) use self::record::sha256;
 use self::record::{
-    Baseline, Case, CaseId, DIR, GpuCases, NotAsked, Panel, PerMode, Record, Row, Scope,
+    Baseline, Case, CaseId, DIR, Digests, GpuCases, Mode, NotAsked, Panel, PerMode, Record, Row,
+    Scope,
 };
 use self::reuse::{MustRun, Passed, Seconds};
 use self::run::{AskGpu, TIMEOUT, Warpspec};
@@ -66,6 +67,9 @@ pub enum Command {
     /// Write open-losses.toml from the evidence `check` saved for every part of a build, and fail
     /// on each failure that file cannot list
     OpenLosses(OpenLossesArgs),
+    /// Run the answers open-losses.toml has on a branch's build, and name the branch in each entry
+    /// whose answer it gives back
+    Closes(ClosesArgs),
     /// Fail on a case that was removed or changed, or an open loss that was added, since another
     /// commit without an entry
     History {
@@ -101,8 +105,8 @@ pub struct CheckArgs {
     /// Build and check this commit instead of the checkout's
     #[arg(long)]
     commit: Option<CommitSha>,
-    /// Check the binary `build --out` put here. Refused unless it is one of the checkout's commit
-    #[arg(long, conflicts_with = "commit")]
+    /// Check the binary `build --out` put here. Refused unless it is one of that commit
+    #[arg(long)]
     build: Option<PathBuf>,
     /// Save what the build answered
     #[arg(long)]
@@ -142,6 +146,20 @@ pub struct OpenLossesArgs {
     /// none of it covers stays as it is
     #[arg(required = true)]
     evidence: Vec<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct ClosesArgs {
+    #[arg(long)]
+    branch: String,
+    /// The branch's commit
+    #[arg(long)]
+    commit: CommitSha,
+    /// The binary `build --out` made of it
+    #[arg(long)]
+    build: PathBuf,
+    #[arg(long, default_value_t = 4)]
+    jobs: usize,
 }
 
 #[derive(Debug, Args)]
@@ -194,12 +212,13 @@ pub(crate) fn run(root: &Path, command: Command) -> Result<bool> {
         Command::Judge(args) => {
             let shipped = shipped(root)?;
             let commit = args.commit.map_or_else(|| revision(root), Ok)?;
-            let evidence = joined(&args.evidence)?;
+            let evidence = joined(&args.evidence, &shipped.record.digests()?)?;
             let shard = args.shard.unwrap_or(Shards::ALL);
             report(&shipped, (args.scope, shard), &commit, &evidence)
         }
         Command::Baseline(args) => baseline(root, &args),
         Command::OpenLosses(args) => open_losses(root, &args),
+        Command::Closes(args) => closes(root, &args).map(|()| true),
         Command::History { base } => history::check(root, &base),
         Command::Capture(args) => capture(root, &args).map(|()| true),
         Command::CaptureGpu(args) => capture_gpu(root, &args).map(|()| true),
@@ -228,25 +247,52 @@ fn evidence(
         ),
         Scope::Gpu => Default::default(),
     };
-    let cases: Vec<_> = args.shard().of_gpu(record).collect();
+    let gpu = gpus_said(root, record, args, bin, asked)?;
+    of_rows(record, commit, runs, options, gpu)
+}
+
+fn of_rows(
+    record: &Record,
+    commit: &CommitSha,
+    runs: BTreeMap<CaseId, Runs>,
+    options: BTreeMap<CaseId, Ran>,
+    gpu: GpuSaid,
+) -> Result<Evidence> {
+    let mut rows = record.digests()?;
+    rows.retain(|id, _| {
+        let asked = gpu.values().any(|said| said.contains_key(id));
+        runs.contains_key(id) || options.contains_key(id) || asked
+    });
     Ok(Evidence {
         commit: commit.clone(),
-        record_sha256: record.digest()?,
+        rows,
         runs,
         options,
-        gpu: (asked.iter())
-            .map(|&asked| {
-                let cases: Vec<_> = (cases.iter().copied())
-                    .filter(|case| match asked {
-                        AskGpu::Named(_) => true,
-                        AskGpu::Hosts => !record.is_slow(&case.id),
-                    })
-                    .collect();
-                let said = gpu_said(root, &cases, args.jobs, bin.to_owned(), asked)?;
-                Ok((asked.backend(), said))
-            })
-            .collect::<Result<GpuSaid>>()?,
+        gpu,
     })
+}
+
+/// What `bin` says of the cases of the shard on each GPU `asked`
+fn gpus_said(
+    root: &Path,
+    record: &Record,
+    args: &RunArgs,
+    bin: &Path,
+    asked: &[AskGpu],
+) -> Result<GpuSaid> {
+    let cases: Vec<_> = args.shard().of_gpu(record).collect();
+    (asked.iter())
+        .map(|&asked| {
+            let cases: Vec<_> = (cases.iter().copied())
+                .filter(|case| match asked {
+                    AskGpu::Named(_) => true,
+                    AskGpu::Hosts => !record.is_slow(&case.id),
+                })
+                .collect();
+            let said = gpu_said(root, &cases, args.jobs, bin.to_owned(), asked)?;
+            Ok((asked.backend(), said))
+        })
+        .collect()
 }
 
 /// Whether the GPU `asked` takes each of `cases`, as `bin` says itself
@@ -292,6 +338,17 @@ fn runs(
     args: &RunArgs,
     bin: PathBuf,
 ) -> Result<BTreeMap<CaseId, Runs>> {
+    runs_in(root, record, args, bin, |_, _| true)
+}
+
+/// The runs in the modes `wanted` of each case
+fn runs_in(
+    root: &Path,
+    record: &Record,
+    args: &RunArgs,
+    bin: PathBuf,
+    wanted: impl Fn(&CaseId, Mode) -> bool + Sync,
+) -> Result<BTreeMap<CaseId, Runs>> {
     let warpspec = Warpspec { bin };
     let rows: Vec<_> = args.shard().of(record).collect();
     pool(args.jobs)?.install(|| {
@@ -299,6 +356,7 @@ fn runs(
             .map(|row| {
                 let inputs = record::inputs(root, &row.case)?;
                 let runs = (row.modes(args.scope))
+                    .filter(|&mode| wanted(&row.case.id, mode))
                     .map(|mode| Ok((mode, warpspec.run(&row.case, &inputs, mode)?)))
                     .collect::<Result<_>>()?;
                 Ok((row.case.id.clone(), runs))
@@ -314,7 +372,7 @@ fn check(root: &Path, args: &CheckArgs) -> Result<bool> {
     let commit = args.commit.clone().unwrap_or_else(|| head.clone());
     let work = tempfile::tempdir()?;
     let bin = match &args.build {
-        Some(dir) => reuse::saved(dir, &head)?,
+        Some(dir) => reuse::saved(dir, &commit)?,
         None if commit == head => build(root)?,
         None => isolated(root, &commit, &work.path().join("candidate"))?,
     };
@@ -340,36 +398,88 @@ fn read_evidence(path: &Path) -> Result<Evidence> {
     serde_json::from_slice(&fs::read(path)?).wrap_err_with(|| format!("parsing {}", path.display()))
 }
 
-/// The evidence of several parts of one build, as one
-fn joined(paths: &[PathBuf]) -> Result<Evidence> {
-    judge::join(read_parts(paths)?)
-}
-
-fn read_parts(paths: &[PathBuf]) -> Result<Vec<Evidence>> {
-    paths.iter().map(|path| read_evidence(path)).collect()
+/// The evidence of several parts of one build, as one. A case may be in two parts only where its
+/// row in `digests` changed after the first was run
+fn joined(paths: &[PathBuf], digests: &Digests) -> Result<Evidence> {
+    let mut parts = paths.iter().map(|path| read_evidence(path));
+    let mut evidence = parts.next().expect("clap requires one")?;
+    for part in parts {
+        evidence.join(part?, digests)?;
+    }
+    Ok(evidence)
 }
 
 /// Writes `open-losses.toml` for the build the evidence is of
 fn open_losses(root: &Path, args: &OpenLossesArgs) -> Result<bool> {
     let record = Record::load(root)?;
-    let parts = read_parts(&args.evidence)?;
-    let commit = parts.first().expect("clap requires one").commit.clone();
-    let covered = judge::cover(&record, parts, &Differences::load(root)?)?;
-    let path = open_losses::path(root);
-    let before =
-        fs::read_to_string(&path).wrap_err_with(|| format!("reading {}", path.display()))?;
-    let (text, others) =
-        open_losses::write(covered.failures, &before, |cell| covered.kinds.judge(cell))?;
-    fs::write(&path, &text).wrap_err_with(|| format!("writing {}", path.display()))?;
+    let evidence = joined(&args.evidence, &record.digests()?)?;
+    let covered = judge::cover(&record, &evidence, &Differences::load(root)?)?;
+    let commit = &evidence.commit;
+    let before = OpenLosses::load(root)?;
+    let judged = |cell: &Cell| covered.kinds.judge(cell);
+    let (open, others) = OpenLosses::of(covered.failures, &record, &before, judged)?;
+    open.save(root)?;
     for failure in &others {
         println!("{failure}");
     }
     println!(
-        "{commit}: {} open losses written, and {} failures no list may have",
-        OpenLosses::parse(&text)?.len(),
+        "{commit}: {} open losses written, {} of them without an owner, and {} failures no list may have",
+        open.len(),
+        open.without_owner(),
         others.len()
     );
     Ok(others.is_empty())
+}
+
+/// Runs the open losses on a branch's build and makes the branch the owner of those it closes
+fn closes(root: &Path, args: &ClosesArgs) -> Result<()> {
+    let Shipped {
+        record,
+        differences,
+        mut open,
+    } = shipped(root)?;
+    let named: BTreeSet<_> = open.cells().map(|cell| cell.place().0.clone()).collect();
+    let record = record.only(|id| named.contains(id));
+    let bin = reuse::saved(&args.build, &args.commit)?;
+    let run = RunArgs {
+        scope: Scope::Full,
+        shard: None,
+        jobs: args.jobs,
+    };
+    let listed: BTreeSet<_> = open.cells().cloned().collect();
+    let wanted = |case: &CaseId, mode| listed.contains(&Cell::Case(case.clone(), mode));
+    let runs = runs_in(root, &record, &run, bin.clone(), wanted)?;
+    let options = option_runs(root, &record, &run, &bin)?;
+    let asked = GpuBackend::ALL.map(AskGpu::Named);
+    let gpu = gpus_said(root, &record, &run, &bin, &asked)?;
+    let evidence = of_rows(&record, &args.commit, runs, options, gpu)?;
+    let Judgement { failures, .. } = judge::judge(
+        &record,
+        &record.digests()?,
+        (Scope::Full, Shards::ALL),
+        &args.commit,
+        &evidence,
+        judge::Reviewed {
+            stops: allowed::ENTRIES,
+            differences: &differences,
+            open: &OpenLosses::default(),
+        },
+    );
+    let closed = open_losses::kept(listed.iter().cloned(), &failures);
+    for failure in failures.iter().filter(|failure| failure.is_wrong()) {
+        println!("{failure}");
+    }
+    let owns = open.claim(&args.branch, &closed)?;
+    open.save(root)?;
+    println!(
+        "{} at {}: gives back {} of {} open losses and owns {owns}; {} have no owner",
+        args.branch,
+        args.commit,
+        closed.len(),
+        open.len(),
+        open.without_owner()
+    );
+    Ok(())
 }
 
 /// Everything a build is judged against, as the checkout has it
@@ -385,12 +495,7 @@ fn shipped(root: &Path) -> Result<Shipped> {
     let differences = Differences::load(root)?;
     differences.check(|id| record.rows.contains_key(id) || record.options.contains_key(id))?;
     let open = OpenLosses::load(root)?;
-    open.check(|cell| match cell {
-        Cell::Case(case, mode) => (record.rows.get(case))
-            .is_some_and(|row| row.modes(Scope::Full).any(|has| has == *mode)),
-        Cell::Options(list) => record.options.contains_key(list),
-        Cell::Gpu(case, backend) => record.gpu.was(case, *backend) == Some(gpu::Was::Eligible),
-    })?;
+    open.check(&record)?;
     Ok(Shipped {
         record,
         differences,
@@ -414,7 +519,7 @@ fn report(
         open: listed,
     } = judge::judge(
         record,
-        &record.digest()?,
+        &record.digests()?,
         (scope, shard),
         commit,
         evidence,
@@ -556,7 +661,7 @@ fn baseline_runs(root: &Path, record: &Record, args: &RunArgs) -> Result<bool> {
     }
     let judged = judge::judge(
         record,
-        &evidence.record_sha256,
+        &record.digests()?,
         (args.scope, shard),
         &commit,
         &evidence,
@@ -590,7 +695,7 @@ fn baseline_runs(root: &Path, record: &Record, args: &RunArgs) -> Result<bool> {
             // it is the check of a release build that refuses it
             Failure::MetalUnknown(_) => true,
             Failure::StaleCommit { .. }
-            | Failure::OtherRecord
+            | Failure::OtherRow(_)
             | Failure::MissingCase(_)
             | Failure::MissingMode { .. }
             | Failure::Gpu { .. }

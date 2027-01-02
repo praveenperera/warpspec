@@ -81,35 +81,14 @@
       }
     },
     "deepening": {
-      "answered": {
-        "exit": 12,
-        "counts": null,
-        "failure": {
-          "invariant": "Inv"
-        },
-        "trace": [
-          {
-            "box": "<<(\"color\" :> \"white\" @@ \"q\" :> 0 @@ \"type\" :> \"tok\")>>",
-            "sent": "0"
-          },
-          {
-            "box": "<<(\"color\" :> \"white\" @@ \"q\" :> -1 @@ \"type\" :> \"tok\")>>",
-            "sent": "0"
-          },
-          {
-            "box": "<<(\"color\" :> \"white\" @@ \"q\" :> -1 @@ \"type\" :> \"tok\"), (\"type\" :> \"pl\")>>",
-            "sent": "1"
-          },
-          {
-            "box": "<<(\"color\" :> \"white\" @@ \"q\" :> -1 @@ \"type\" :> \"tok\"), (\"type\" :> \"pl\"), (\"color\" :> \"black\" @@ \"q\" :> 1 @@ \"type\" :> \"tok\")>>",
-            "sent": "2"
+      "walks": [
+        {
+          "exit": 12,
+          "failure": {
+            "invariant": "Inv"
           }
-        ],
-        "back_to": null,
-        "prints": [],
-        "trace_prints": [],
-        "registers": []
-      }
+        }
+      ]
     },
     "simulate": {
       "walks": [
@@ -243,77 +222,15 @@
       }
     },
     "auto_dfid": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": null,
-          "failure": {
-            "invariant": "Inv"
-          },
-          "trace": [
-            {
-              "box": "<<(\"color\" :> \"white\" @@ \"q\" :> 0 @@ \"type\" :> \"tok\")>>",
-              "sent": "0"
-            },
-            {
-              "box": "<<(\"color\" :> \"white\" @@ \"q\" :> 0 @@ \"type\" :> \"tok\"), (\"type\" :> \"pl\")>>",
-              "sent": "1"
-            },
-            {
-              "box": "<<(\"color\" :> \"white\" @@ \"q\" :> 0 @@ \"type\" :> \"tok\"), (\"type\" :> \"pl\"), (\"color\" :> \"black\" @@ \"q\" :> 1 @@ \"type\" :> \"tok\")>>",
-              "sent": "2"
-            },
-            {
-              "box": "<<(\"type\" :> \"pl\"), (\"color\" :> \"black\" @@ \"q\" :> 1 @@ \"type\" :> \"tok\"), (\"color\" :> \"white\" @@ \"q\" :> -1 @@ \"type\" :> \"tok\")>>",
-              "sent": "2"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "jit_dfid": {
-      "answered": {
-        "answer": {
-          "exit": 12,
-          "counts": null,
-          "failure": {
-            "invariant": "Inv"
-          },
-          "trace": [
-            {
-              "box": "<<(\"color\" :> \"white\" @@ \"q\" :> 0 @@ \"type\" :> \"tok\")>>",
-              "sent": "0"
-            },
-            {
-              "box": "<<(\"color\" :> \"white\" @@ \"q\" :> 0 @@ \"type\" :> \"tok\"), (\"type\" :> \"pl\")>>",
-              "sent": "1"
-            },
-            {
-              "box": "<<(\"color\" :> \"white\" @@ \"q\" :> 0 @@ \"type\" :> \"tok\"), (\"type\" :> \"pl\"), (\"color\" :> \"black\" @@ \"q\" :> 1 @@ \"type\" :> \"tok\")>>",
-              "sent": "2"
-            },
-            {
-              "box": "<<(\"type\" :> \"pl\"), (\"color\" :> \"black\" @@ \"q\" :> 1 @@ \"type\" :> \"tok\"), (\"color\" :> \"white\" @@ \"q\" :> -1 @@ \"type\" :> \"tok\")>>",
-              "sent": "2"
-            }
-          ],
-          "back_to": null,
-          "prints": [],
-          "trace_prints": [],
-          "registers": []
-        },
-        "by": {
-          "engine": "jit",
-          "fallback": null
-        }
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
       }
     },
     "auto_simulate": {
