@@ -8,7 +8,7 @@ use warpspec_sema::startup::UnderSymmetry;
 
 use crate::error::{Fault, R};
 use crate::eval::{Effects, Machine};
-use crate::finalize::LassoStates;
+use crate::finalize::{LassoStates, PrefixStates};
 use crate::live::{self, Recorder};
 use crate::load::Program;
 use crate::memory::BudgetedVec;
@@ -21,7 +21,7 @@ use crate::check::Found;
 use crate::check::PrintLog;
 use crate::check::judge::Checks;
 use crate::check::limits::{Limits, Progress};
-use crate::check::liveness_step::{Unrecorded, unreduced_liveness};
+use crate::check::liveness_step::{Unrecorded, Unreduced, unreduced_liveness};
 use crate::check::recovery::view::ViewReplay;
 use crate::check::recovery::{Ending, Finalizing};
 use crate::check::report::Trace;
@@ -73,6 +73,8 @@ pub(super) struct Search<'m, 'p, E> {
     pub(super) cont: Option<crate::diag::ContinueTracker>,
     /// What a run that finalizes in the interpreter keeps of the trace
     pub(super) finalizing: Option<Finalizing>,
+    /// The path of the safety-temporal violation the search met, for a caller to finalize
+    pub(super) prefix: Option<PrefixStates>,
     /// What the run has to agree with
     pub(super) evidence: E,
     pub(super) dfid: Option<warpspec_abi::dfid::Traversal<()>>,
@@ -267,6 +269,7 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
         graph,
         cont,
         finalizing,
+        prefix: None,
         evidence,
         dfid,
     };
@@ -295,7 +298,7 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
     let Some(answer) = r.map_err(stop)? else {
         return Ok(None);
     };
-    let (mut verdict, trace) = match answer {
+    let (mut verdict, mut trace) = match answer {
         Explored::Ended(verdict, trace) => (verdict, trace),
         Explored::Lasso(verdict, states) => {
             let stats = s.stats.finish(start.elapsed().as_secs_f64());
@@ -305,27 +308,7 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
             )));
         }
     };
-    if prog.plan.alias.is_some()
-        && let Some(actions) = m.actions.get()
-    {
-        m.name_actions(actions);
-    } else if (matches!(
-        trace.as_ref().and_then(Trace::failure),
-        Some(TraceFailure::Liveness | TraceFailure::EvalError(_))
-    ) || matches!(
-        verdict,
-        Verdict::PropertyViolated {
-            kind: PropertyKind::SafetyTemporal,
-            ..
-        }
-    )) && let Some([action]) = prog.spec_info.actions.as_deref()
-    {
-        m.output
-            .messages
-            .borrow_mut()
-            .diagnostic_actions
-            .insert(action.name.clone(), Some(action.loc.location()));
-    }
+    name_action(m, prog, &verdict, trace.as_ref());
     if m.search.queue.get() == crate::eval::Queue::Finished
         && (s.live.is_some() || matches!(s.unrecorded, Some(Unrecorded::Symmetry(_))))
     {
@@ -348,7 +331,7 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
                 initial: s.stats.init.map_or(s.stats.generated, |i| i.generated),
             },
         });
-    if let (Verdict::Passed, Some(g)) = (&verdict, &s.live) {
+    if let (Verdict::Passed, Some(g), false) = (&verdict, &s.live, s.by_orbits()) {
         let rp = ViewReplay::new(&s);
         if let Some(found) = live::check_finished(m, g, Some(&rp), &s.exec).map_err(stop)? {
             // TLC's liveness printer recovers the lasso between its ALIAS rows, so it is
@@ -367,16 +350,30 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
     E::finish(&s, &verdict).map_err(stop)?;
     let unreduced = match s.unrecorded.take() {
         Some(Unrecorded::Symmetry(plan)) => Some(*plan),
+        // a search by orbits that looks for no cycle passed the safety parts of the temporal
+        // PROPERTIES on one state of each orbit alone
+        None if s.by_orbits() => {
+            let plan = s.live.take().map(|g| g.plan);
+            plan.filter(live::Plan::has_safety_part)
+        }
         Some(Unrecorded::Claimed(_)) | None => None,
     };
     let stats = std::mem::take(&mut s.stats);
     drop(s);
     if let (Verdict::Passed, Some(plan)) = (&verdict, unreduced)
-        && let Some((property, lasso, states)) =
-            unreduced_liveness(m, &props, init, plan, exec, limits, start)?
+        && let Some(found) = unreduced_liveness(m, &props, init, plan, exec, limits, start)?
     {
-        verdict = Verdict::LivenessViolated { property, lasso };
-        ending = ending.map(|_| Ending::Lasso(states));
+        match found {
+            Unreduced::Lasso(property, lasso, states) => {
+                verdict = Verdict::LivenessViolated { property, lasso };
+                ending = ending.map(|_| Ending::Lasso(states));
+            }
+            Unreduced::Prefix(violated, shown, path) => {
+                (verdict, trace) = (violated, shown);
+                name_action(m, prog, &verdict, trace.as_ref());
+                ending = ending.map(|_| Ending::Prefix(path));
+            }
+        }
     }
     let stats = stats.finish(start.elapsed().as_secs_f64());
     Ok(Some((
@@ -392,7 +389,38 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
     )))
 }
 
+/// Notes where the actions of the counterexample are defined, for the lines that name them
+fn name_action<'p>(m: &Machine<'p>, prog: &Program, verdict: &Verdict, trace: Option<&Trace>) {
+    if prog.plan.alias.is_some()
+        && let Some(actions) = m.actions.get()
+    {
+        m.name_actions(actions);
+    } else if (matches!(
+        trace.and_then(Trace::failure),
+        Some(TraceFailure::Liveness | TraceFailure::EvalError(_))
+    ) || matches!(
+        verdict,
+        Verdict::PropertyViolated {
+            kind: PropertyKind::SafetyTemporal,
+            ..
+        }
+    )) && let Some([action]) = prog.spec_info.actions.as_deref()
+    {
+        m.output
+            .messages
+            .borrow_mut()
+            .diagnostic_actions
+            .insert(action.name.clone(), Some(action.loc.location()));
+    }
+}
+
 impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
+    /// Whether the search keeps one state of each orbit of a SYMMETRY, and a search over every
+    /// state can tell what that leaves open. Dropping the SYMMETRY beside a VIEW cannot
+    pub(super) fn by_orbits(&self) -> bool {
+        !self.perms.is_empty() && self.prog.plan.view.is_none()
+    }
+
     /// Whether workers may expand this search's states, as `Limits` and the spec allow
     pub(super) fn parallel(&self) -> bool {
         E::LIVE

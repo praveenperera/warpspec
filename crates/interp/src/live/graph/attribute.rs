@@ -66,6 +66,13 @@ impl<'p> Plan<'p> {
         Ok(None)
     }
 
+    /// Whether a check has a safety part, which a finite path violates and TLC tests as it
+    /// searches, whether it looks for cycles or not
+    pub(crate) fn has_safety_part(&self) -> bool {
+        let mut solutions = self.schedule.solutions.iter();
+        solutions.any(|s| !s.safety_checks.is_empty())
+    }
+
     /// Whether the behavior `states` ends where the safety part of check `index` is violated
     /// already: some run of its tableau over the states, which may stutter, reaches the
     /// accepting sink

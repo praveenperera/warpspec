@@ -492,6 +492,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     .map(Some)
             }
             Expansion::SafetyHit { property, trace } => {
+                if self.left_to_every_state(&property, &trace)? {
+                    return Ok(None);
+                }
                 self.safety_temporal(property, &trace, None).map(Some)
             }
         }

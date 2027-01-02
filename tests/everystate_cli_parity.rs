@@ -1214,9 +1214,11 @@ fn lncheck_off_skips_temporal_liveness_and_preserves_init_and_action_properties(
 /// cycles. With three symmetric values, and a counter the VIEW hides, TLC `-workers 1
 /// -deadlock` gives each row's exit, counts and trace, the same with the VIEW as without it.
 /// `FromA` and `FromB` ask about one of the symmetric values, and as with an invariant TLC
-/// checks the steps of the states it keeps. `NoB` is TLC's false violation (exit 12): `y` takes
-/// `x`'s value, and TLC passes the model without the SYMMETRY. With the search for cycles both
-/// together stay refused
+/// checks the steps of the states it keeps. The safety part of a temporal property is no such
+/// claim. `NoB` is TLC's false violation (exit 12), since `y` takes `x`'s value, and `BB` its
+/// false pass: without the SYMMETRY TLC passes `NoB`, 10 states generated, 7 distinct, and
+/// exits 12 on `BB`. Under the SYMMETRY alone both get the verdict of every state, and under
+/// both the check stops. With the search for cycles both together stay refused
 #[test]
 fn lncheck_off_answers_temporal_properties_under_symmetry_and_view() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1259,6 +1261,7 @@ Perms == Permutations(S)
 V == <<x, y, n>>
 Ends == (~<>(n = 2)) /\ <>[](n = 2)
 NoB == (~<>(x = {b} /\ <>(y = {a}))) /\ <>[](n = 2)
+BB == (~<>(x = {b} /\ <>(y = {b}))) /\ <>[](n = 2)
 ====
 ",
     );
@@ -1308,8 +1311,38 @@ NoB == (~<>(x = {b} /\ <>(y = {a}))) /\ <>[](n = 2)
             "6 states generated, 3 distinct",
             String::new(),
         ),
-        ("Path", "NoB", 1, "", String::new()),
     ];
+    // the exit, counts and trace under the SYMMETRY alone
+    let path = [
+        "State 1: <Initial predicate>\n/\\ n = 0\n/\\ x = {a, b, c}\n/\\ y = {}\n",
+        "State 2: <Next>\n/\\ n = 1\n/\\ x = {b}\n/\\ y = {}\n",
+        "State 3: <Next>\n/\\ n = 2\n/\\ x = {}\n/\\ y = {b}\n",
+    ];
+    for (property, exit, states) in [("NoB", 0, String::new()), ("BB", 12, trace(&path))] {
+        for (view, exit) in [("", exit), ("VIEW V\n", 1)] {
+            let text = format!(
+                "CONSTANTS a = a b = b S = {{a, b, c}}\nSPECIFICATION Spec\nSYMMETRY Perms\n\
+                 PROPERTY {property}\n{view}"
+            );
+            write_file(dir.path(), "Part.cfg", &text);
+            let args = ["-workers", "1", "-deadlock", "-lncheck", "off", "-config"];
+            for backend in ["interp", "jit", AUTO_COLD] {
+                let out = tlc_on(
+                    backend,
+                    dir.path(),
+                    &[&args[..], &["Part.cfg", "Path"]].concat(),
+                );
+                let text = stdout(&out);
+                let at = format!("{backend} {property} {view}: {text}");
+                assert_eq!(out.status.code(), Some(exit), "{at}");
+                let counted = text.contains("6 states generated, 3 distinct states found");
+                assert_eq!(counted, exit != 1, "{at}");
+                assert_eq!(text.contains("State 1:"), exit == 12, "{at}");
+                let shown = text.replace("\n\n", "\n");
+                assert!(exit != 12 || shown.contains(&states), "{at}");
+            }
+        }
+    }
     for (i, (module, properties, exit, counts, states)) in rows.iter().enumerate() {
         for view in ["", "VIEW V\n"] {
             let cfg = format!("Row{i}{}.cfg", view.len());

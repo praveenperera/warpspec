@@ -116,6 +116,8 @@ pub const DOCUMENTED_TLC_BUGS: &[(&str, BugSource, TlcBug)] = {
             SymmetryLiveness,
         ),
         ("symmetry/NQ/MC", TlcSuiteBaseline, SymmetryLiveness),
+        ("MissedPath", IntegrationTest, SymmetryLiveness),
+        ("SpuriousPath", IntegrationTest, SymmetryLiveness),
         ("NotPerm", IntegrationTest, NonPermutationSymmetry),
         ("Github1515Enabled", TlcSuiteBaseline, LazyExcept),
         ("Github1515Initial", TlcSuiteBaseline, LazyExcept),

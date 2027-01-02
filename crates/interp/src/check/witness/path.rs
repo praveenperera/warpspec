@@ -17,9 +17,11 @@ use crate::memory::BudgetedVec;
 use crate::value::Value;
 
 use crate::check::judge::{Checks, InModel};
+use crate::check::liveness_step::Unrecorded;
 use crate::check::report::Trace;
 use crate::check::search::Search;
 use crate::check::store::{Admitted, node_id};
+use crate::check::symmetry::Permutations;
 use crate::check::verdict::Verdict;
 use crate::check::witness::claim::{ExpansionSource, Terminal, WireReplay};
 use crate::check::witness::claimed::Claimed;
@@ -573,6 +575,17 @@ impl Search<'_, '_, Claimed> {
     /// The claimed finite counterexample to a temporal PROPERTY, checked step by step against
     /// Init, Next and the tableau of its safety part
     pub(in crate::check) fn witness_safety(&mut self) -> R<(Verdict, Option<Trace>)> {
+        self.unrecorded = match self.unrecorded.take() {
+            // the search over every state met it, on states that need not stand for their orbits
+            // and that the check's safety properties were not asked about
+            Some(Unrecorded::Symmetry(plan)) => {
+                self.live = Some(Recorder::new(*plan, false, &self.exec));
+                self.perms = Permutations::default();
+                self.checks = Checks::Temporal;
+                None
+            }
+            other => other,
+        };
         let path = self.finite_path()?;
         self.m.set_effects(Effects::Run);
         self.safety_temporal(path.property, &path.nodes, Some(&path.actions))

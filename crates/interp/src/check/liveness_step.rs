@@ -12,7 +12,7 @@ use crate::early::Known;
 use crate::error::{Fault, R};
 use crate::eval::{Machine, St};
 use crate::finalize::{
-    LassoStates, LivenessRecovery, TraceSteps, Unreplayed, liveness_postconditions,
+    LassoStates, LivenessRecovery, PrefixStates, TraceSteps, Unreplayed, liveness_postconditions,
     recover_liveness,
 };
 use crate::list::List;
@@ -39,10 +39,18 @@ use crate::check::witness::{Evidence, Live};
 /// Who makes TLC's liveness step where the search records no graph for it
 pub(super) enum Unrecorded<'p> {
     /// A second search over every state checks the temporal PROPERTIES (a SYMMETRY without
-    /// VIEW)
+    /// VIEW), from the start or once the one by orbits met a path that is no behavior
     Symmetry(Box<Plan<'p>>),
     /// The compiled search a witness replays made it, over the graph only it recorded
     Claimed(Box<Plan<'p>>),
+}
+
+/// A violation the search over every state found
+pub(super) enum Unreduced {
+    /// A cycle that violates the PROPERTY, and the states of its lasso
+    Lasso(String, Lasso, LassoStates),
+    /// A finite path that violates the safety part of one, with its verdict
+    Prefix(Verdict, Option<Trace>, PrefixStates),
 }
 
 /// The temporal PROPERTIES of `plan` checked over every state of a spec whose search by
@@ -57,7 +65,7 @@ pub(super) fn unreduced_liveness<'p>(
     exec: crate::uses::ExecutionPlan,
     limits: Limits,
     start: Instant,
-) -> Result<Option<(String, Lasso, LassoStates)>, Stop> {
+) -> Result<Option<Unreduced>, Stop> {
     let prog = m.prog;
     let mut s = Search {
         init_rng: m.rng_state(),
@@ -83,6 +91,7 @@ pub(super) fn unreduced_liveness<'p>(
         graph: None,
         cont: None,
         finalizing: None,
+        prefix: None,
         evidence: Live,
         dfid: None,
     };
@@ -99,8 +108,21 @@ pub(super) fn unreduced_liveness<'p>(
     if let Some(why) = s.limit.take() {
         return Err(Stop::Limit(why));
     }
-    let met = match r.map_err(stop)?.0 {
+    let (verdict, trace) = r.map_err(stop)?;
+    let met = match verdict {
         Verdict::Passed => None,
+        violated @ Verdict::PropertyViolated {
+            kind: PropertyKind::SafetyTemporal,
+            ..
+        } => {
+            // this search runs no effect, so the recovery it stands for may have none
+            let recovery = s.exec.unwalked_recovery();
+            recovery.map_err(|r| Stop::Unsupported(r.to_string()))?;
+            let path = s.prefix.take().ok_or_else(|| {
+                Stop::Fault("a safety-temporal violation without its path".into())
+            })?;
+            return Ok(Some(Unreduced::Prefix(violated, trace, path)));
+        }
         Verdict::NextError { message, .. } => Some(format!("computing a successor, {message}")),
         Verdict::InitError { message, .. } => Some(format!("computing Init, {message}")),
         v @ (Verdict::NoNextAction
@@ -131,7 +153,7 @@ pub(super) fn unreduced_liveness<'p>(
     // with no replay the graph keeps no lasso walk to recover, and the check refuses a
     // lasso whose recovery could print or write a register
     let found = live::check_finished(m, &g, None, &exec).map_err(stop)?;
-    Ok(found.map(|f| (f.property, f.lasso, f.states)))
+    Ok(found.map(|f| Unreduced::Lasso(f.property, f.lasso, f.states)))
 }
 
 impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
@@ -172,7 +194,12 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         }
         let steps = if g.view {
             let steps = ViewReplay::new(self).safety_path(path)?;
-            self.require_violation(&g.plan, &property, &steps)?;
+            if !self.violates(&g.plan, &property, &steps) {
+                return Err(Fault::unsupported(format!(
+                    "TLC's counterexample to {property} is a path of merged states, and the \
+                     behavior recovered from it does not violate {property}"
+                )));
+            }
             steps
         } else {
             let mut steps = Vec::with_capacity(path.len());
@@ -233,26 +260,36 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 recover_liveness(lasso, &states, recovery)
             })?,
         }
+        self.prefix = Some(PrefixStates { states, actions });
         let kind = PropertyKind::SafetyTemporal;
         let trace = self.render(&steps, Head::Property(kind, &property))?;
         Ok((Verdict::PropertyViolated { kind, property }, Some(trace)))
     }
 
-    /// Refuses a safety part of temporal `property` that the recovered states do not violate.
-    /// A node of the graph stands for every state of its view or orbit, and TLC follows the
-    /// tableau from a successor to the state its node stands for, so its path need not be one
-    /// behavior
-    fn require_violation(&self, plan: &Plan<'p>, property: &str, steps: &[Step]) -> R<()> {
+    /// Whether `path`, which TLC reports against the safety part of temporal `property`, joins
+    /// states of an orbit into no behavior that violates it. The search then goes on without a
+    /// liveness step for TLC's counts, and the one over every state decides
+    pub(super) fn left_to_every_state(&mut self, property: &str, path: &[u32]) -> R<bool> {
+        let Some(g) = self.live.as_ref().filter(|_| self.by_orbits()) else {
+            return Ok(false);
+        };
+        let steps = ViewReplay::new(self).safety_path(path)?;
+        if self.violates(&g.plan, property, &steps) {
+            return Ok(false);
+        }
+        let plan = self.live.take().map(|g| Box::new(g.plan));
+        self.unrecorded = plan.map(Unrecorded::Symmetry);
+        Ok(true)
+    }
+
+    /// Whether the recovered states violate the safety part of temporal `property`. A node of
+    /// the graph stands for every state of its view or orbit, and TLC follows the tableau from a
+    /// successor to the state its node stands for, so its path need not be one behavior
+    fn violates(&self, plan: &Plan<'p>, property: &str, steps: &[Step]) -> bool {
         let states: Vec<&[Value]> = steps.iter().map(|step| &step.0[..]).collect();
         let _deferred = self.m.defer_as(crate::eval::Deferral::Liveness);
         let mut named = (0..plan.checks.len()).filter(|&i| plan.checks[i].property == property);
-        match named.any(|i| plan.ends_badly(self.m, i, &states)) {
-            true => Ok(()),
-            false => Err(Fault::unsupported(format!(
-                "TLC's counterexample to {property} is a path of merged states, and the \
-                 behavior recovered from it does not violate {property}"
-            ))),
-        }
+        named.any(|i| plan.ends_badly(self.m, i, &states))
     }
 
     /// TLC's liveness step on expanded state `from`, whose Next `finished` unless a failure

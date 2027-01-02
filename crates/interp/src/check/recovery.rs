@@ -23,7 +23,9 @@ use warpspec_abi::trace_recovery::{
 use crate::action::Label;
 use crate::check::{PrintAt, PrintPhase};
 use crate::error::{Fault, R, TlcError};
-use crate::finalize::{Finalized, Finalizers, LassoStates, Printer, Rows, TraceSteps, Values};
+use crate::finalize::{
+    Finalized, Finalizers, LassoStates, PrefixStates, Printer, Rows, TraceSteps, Values,
+};
 use crate::list::List;
 use crate::value::Value;
 
@@ -94,6 +96,9 @@ pub(crate) enum Ending {
     /// A temporal property's lasso, which TLC's liveness checker prints once the search is
     /// done
     Lasso(LassoStates),
+    /// The finite path to a violated safety part of a temporal property, which only a search
+    /// over every state met
+    Prefix(PrefixStates),
     /// The search printed no trace
     NoTrace { initial: u64 },
 }

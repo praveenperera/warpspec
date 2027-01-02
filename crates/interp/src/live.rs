@@ -248,8 +248,16 @@ pub(crate) fn check_finished<'p>(
 ) -> R<Option<Violation>> {
     match m.prog.cycle_search {
         CycleSearch::Run => check(m, g, replay, Recovery::Rerun(exec)),
+        // the search passed the safety parts on the states it kept for the merged ones
+        CycleSearch::Skip if g.view && g.plan.has_safety_part() => agrees(g).map(|()| None),
         CycleSearch::Skip => Ok(None),
     }
+}
+
+/// Requires the merged states of a graph that passes to agree on the temporal predicates
+fn agrees(g: &Recorder<'_>) -> R<()> {
+    let pass = g.agreement.require_pass();
+    pass.map_err(|why| product::view_refusal(format!(": {why}")))
 }
 
 /// The first check that fails over the graph `g` records, with its PROPERTY, its lasso and
@@ -305,9 +313,7 @@ pub(crate) fn check<'p>(
             walk,
         }));
     }
-    g.agreement
-        .require_pass()
-        .map_err(|why| product::view_refusal(format!(": {why}")))?;
+    agrees(g)?;
     Ok(None)
 }
 

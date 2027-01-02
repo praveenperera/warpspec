@@ -564,18 +564,29 @@ impl<P: Spec> Search<'_, P> {
                 unreduced::Outcome::Passed { stats } => {
                     self.seen.liveness = Some(stats);
                 }
+                unreduced::Outcome::Lasso { stats, .. } | unreduced::Outcome::Prefix { stats, .. } if self.rows.listed => {
+                    self.seen.liveness = Some(stats);
+                    return refused(
+                        crate::HostStop::unsupported("temporal PROPERTIES under SYMMETRY with listed history")
+                            .into(),
+                    );
+                }
                 unreduced::Outcome::Lasso { lasso, stats } => {
                     self.seen.liveness = Some(stats);
-                    if self.rows.listed {
-                        return refused(
-                            crate::HostStop::unsupported("temporal PROPERTIES under SYMMETRY with listed history")
-                                .into(),
-                        );
-                    }
                     let stop = prebuilt_stop.ok_or_else(|| eyre!("checker error: lasso without expanded row"))?;
                     return Ok(SearchExit::Bfs(BfsExit::LassoStop(LassoStop {
                         stop,
                         lasso,
+                        status: TemporalStatus::Complete,
+                    })));
+                }
+                unreduced::Outcome::Prefix { property, path, stats } => {
+                    self.seen.liveness = Some(stats);
+                    let stop = prebuilt_stop.ok_or_else(|| eyre!("checker error: a finite path without expanded row"))?;
+                    return Ok(SearchExit::Bfs(BfsExit::SafetyTemporalStop(FiniteTemporalStop {
+                        stop,
+                        property,
+                        path,
                         status: TemporalStatus::Complete,
                     })));
                 }
