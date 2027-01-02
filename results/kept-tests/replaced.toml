@@ -121,7 +121,7 @@ reason = "The bundled TLA+ modules were written to a cache directory for the ext
 [[replaced]]
 test = "warpspec/warpspec::runtime::tests::a_tree_published_after_the_pruned_one_moves_aside_is_kept"
 change = "deleted"
-code_gone = ["MovedAside", "TreeKind", "is_complete", "runtime_dir"]
+code_gone = ["MovedAside", "TreeKind", "runtime_dir"]
 reason = "This was a race inside the move-aside repair of an incomplete runtime tree. That repair is deleted: src/runner/runtime.rs only renames a fresh tree into place or checks the one there. The lost repair itself is listed under a_pruned_tree_is_replaced"
 
 [[replaced]]
@@ -145,14 +145,14 @@ reason = "It checked the contents of the extracted module directory the external
 [[replaced]]
 test = "warpspec/warpspec::cuda::tests::an_initial_predicate_error_agrees_with_the_cpu_rerun"
 change = "deleted"
-code_gone = ["Exhaustive", "liveness_atom_error_record", "parse_runner"]
+code_gone = ["liveness_atom_error_record", "parse_runner"]
 reason = "It compared the GPU's verdict with a CPU rerun's, and that comparison is deleted. The GPU pass still reports the Init phase of such an error, which init_order_and_initial_properties_match_tlc asserts, and hands it to the CPU"
 
 [[replaced]]
 test = "warpspec/warpspec::cuda::tests::a_view_s_other_state_on_the_cpu_keeps_the_gpu_violation"
 change = "deleted"
-code_gone = ["Exhaustive", "parse_runner"]
-reason = "It reconciled a GPU run with a CPU rerun that kept another state for a VIEW. There is no rerun: the GPU walks its own search in TLC's order, and view_asym_matches_tlc and view_asym_matches_tlc hold the VIEW answers to TLC"
+code_gone = ["parse_runner"]
+reason = "It reconciled a GPU run with a CPU rerun that kept another state for a VIEW. There is no rerun: the GPU walks its own search in TLC's order, and view_asym_matches_tlc holds the VIEW answers to TLC"
 
 [[replaced]]
 test = "warpspec/warpspec::cuda::tests::a_level_only_the_cpu_settles_stays_unsettled_when_the_cpu_stops_first"
@@ -163,7 +163,7 @@ reason = "The state \"only the CPU settles this level\" is gone with the rerun. 
 [[replaced]]
 test = "warpspec/warpspec::cuda::tests::metal_s_failure_stands_through_the_cpu_rerun"
 change = "deleted"
-code_gone = ["Exhaustive", "OverflowSite", "parse_runner"]
+code_gone = ["OverflowSite", "parse_runner"]
 reason = "Metal no longer hands an overflow to a CPU rerun for its trace; the shared ordered walk names the overflow's site itself, which an_encoding_overflow_is_a_stop_with_its_site asserts"
 
 [[replaced]]
@@ -199,7 +199,7 @@ reason = "It read a verdict out of the runner's printed error report. Runners no
 [[replaced]]
 test = "warpspec/warpspec::outcome::tests::generator_failures_come_from_the_record"
 change = "deleted"
-code_gone = ["Exhaustive", "f", "generator_failure", "hinted"]
+code_gone = ["generator_failure", "hinted"]
 reason = "The generator subprocess and its failure record are deleted; startup and compile failures are Rust values inside warpspec, so no stderr can be mistaken for one"
 
 [[replaced]]
@@ -241,7 +241,7 @@ reason = "Checks the text the staged generator emitted for a constant check. Tha
 [[replaced]]
 test = "warpspec-gen/lib::emit::tests::block_reuses_pure_stmts_and_keeps_impure_ones"
 change = "deleted"
-code_gone = ["StageExpr", "Stmts", "Temp", "enumerate", "f", "needed", "spell", "t"]
+code_gone = ["StageExpr", "Stmts", "Temp"]
 reason = "Internal of the staged text emitter's statement block (deduplicating generated Rust statements), deleted with it; typed LIR replaced it"
 
 [[replaced]]
@@ -289,7 +289,7 @@ reason = "Private index of the staged generator's statement list, deleted with i
 [[replaced]]
 test = "warpspec-gen/lib::stage::stmts::tests::first_definition_wins"
 change = "deleted"
-code_gone = ["StageExpr", "Stmts", "Temp", "needed"]
+code_gone = ["StageExpr", "Stmts", "Temp"]
 reason = "Lookup rule of the staged generator's private statement index (generated temporaries, not TLA+ definitions), deleted with it"
 
 [[replaced]]
@@ -415,7 +415,7 @@ reason = "The merge of failures found by parallel workers was deleted; failures 
 [[replaced]]
 test = "warpspec-host/lib::explore::tests::small_batches_write_the_same_dump_and_coverage"
 change = "deleted"
-code_gone = ["DiagArgs", "Dump", "FirstStop", "Format"]
+code_gone = ["DiagArgs", "Dump", "FirstStop"]
 reason = "The labeled search's batches and their merge were deleted; one ordered writer makes the dump and coverage"
 
 [[replaced]]
@@ -685,8 +685,11 @@ reason = "The cache no longer has a spill/ area and no check sweeps old spill di
 [[replaced]]
 test = "warpspec/cache_eviction::edited_bundled_module_is_refused_and_preserved_untouched"
 change = "deleted"
-code_gone = ["clean", "second", "t"]
-reason = "The extracted v1/bundled tree was deleted; standard modules are compiled in (crates/interp/src/bundled.rs)"
+protected_by = [
+    "warpspec/cache_eviction::ownership::a_directory_with_an_unknown_file_is_kept_until_the_file_is_gone",
+    "warpspec/warpspec::cache::inventory::tests::a_listed_tree_holds_exactly_what_its_manifest_says",
+]
+reason = "No check reads a module from the cache now. The new tests check that a tree with an edited or unknown file is not the program's own and that no command removes it"
 
 [[replaced]]
 test = "warpspec/cache_eviction::warm_hit_keeps_source_txt_inode_and_respects_hourly_touch_throttle"
@@ -850,12 +853,6 @@ protected_by = [
 reason = "It panicked when the interpreter stopped. It now returns the reason, and the reference both tests are built on panics with it"
 
 [[replaced]]
-test = "warpspec/check::metal::compact_and_spill_on_metal_keep_tlc_counts"
-change = { weakened = "97dbdb7f5feac7bfc6f94a9a01463dd854341efb136e1901d96dbc549cbec381" }
-protected_by = ["warpspec/check::spill_to_files_keeps_tlc_counts"]
-reason = "It still makes every check. It only lost the early return that passed without them when WARPSPEC_NO_GPU was set. No CI job runs a Metal test, so the test named here covers the CPU's spill alone"
-
-[[replaced]]
 test = "warpspec-cuda/lib::driver::tests::driver_resolves_every_entry_point"
 change = "not_run"
 protected_by = ["warpspec/backend_contract::a_forced_check_without_a_cuda_device_is_refused"]
@@ -1008,7 +1005,7 @@ reason = "No CI job has what it needs, and without that it passed unrun. docs/re
 [[replaced]]
 test = "warpspec/check::compact_and_spill_on_cuda_check_invariants_only_on_new_orbits"
 change = "not_run"
-protected_by = ["warpspec/check::compact_and_spill_of_orbits_are_refused_on_a_gpu"]
+protected_by = ["warpspec/check::compact_and_spill_of_orbits_are_eligible_on_a_gpu"]
 reason = "No CI job has what it needs, and without that it passed unrun. docs/releasing.md runs it. The test named here keeps the checks made without a device"
 
 [[replaced]]
@@ -1455,14 +1452,6 @@ test = "warpspec-interp/lib::formats::tests::json_round_trips_as_the_json_module
 change = "deleted"
 protected_by = ["warpspec-tlc-value/lib::formats::tests::json_round_trips_as_the_json_module_does"]
 reason = "The same test moved to another crate; only the name of the memory budget changed"
-
-[[replaced]]
-test = "warpspec-interp/lib::live::product::tests::lasso_credits_only_the_chosen_parallel_edge"
-change = { weakened = "e633e1ea4d9ee948b9c3e62630d4175e8bd89655cef598298ed2a384fb80c46f" }
-protected_by = [
-    "warpspec-interp/lib::live::product::tests::lasso_credits_only_the_chosen_parallel_edge",
-]
-reason = "The same lasso and its credited edge are asserted, with one more case that must be refused"
 
 [[replaced]]
 test = "warpspec-interp/parity::parallel_liveness_flush_preserves_cross_parent_step_vs_state_error_order"
@@ -2284,10 +2273,10 @@ reason = "A renamed test checks the same: a lookup passes colliding keys and sto
 test = "warpspec-host/lib::generated::tests::fixed_table_full_stops_breaks_outer_loop_for_symmetry_and_view"
 change = "deleted"
 protected_by = [
-    "warpspec/soundness_audit::full_table::full_stops_halts_level_cleanly_under_symmetry_view_and_runtime",
-    "warpspec-host/stops::a_full_table_ends_the_search_before_a_later_deadlock",
+    "warpspec/soundness_audit::full_table::a_level_past_the_slots_ends_under_symmetry_view_and_runtime",
+    "warpspec-host/stops::deadlock_outranks_a_full_table_in_the_same_level",
 ]
-reason = "Other tests fill a fixed table under SYMMETRY and under VIEW and require the stop before a later deadlock, on one worker and on four"
+reason = "Under SYMMETRY and VIEW a level past the slots now ends with TLC's answer, never a later deadlock, and a level without a failure stops on the full table, on one worker and on four"
 
 [[replaced]]
 test = "warpspec-host/lib::generated::tests::single_worker_pending_grow_violation_outranks_later_deadlock"
@@ -2295,7 +2284,7 @@ change = "deleted"
 protected_by = [
     "warpspec/soundness_audit::stop_cause::an_invariant_met_before_a_deadlock_in_one_level_wins",
     "warpspec/soundness_audit::table_growth_order::table_growth_preserves_tlc_order_for_continue_failures",
-    "warpspec/soundness_audit::full_table::full_stops_halts_level_cleanly_under_symmetry_view_and_runtime",
+    "warpspec/soundness_audit::full_table::a_level_past_the_slots_ends_under_symmetry_view_and_runtime",
     "warpspec-host/auto::violations_past_the_spill_point_match_the_fixed_table",
     "warpspec-host/lib::search::tests::every_model_answers_the_same_on_any_workers_table_and_span",
 ]
@@ -2324,7 +2313,7 @@ protected_by = [
     "warpspec-host/lib::search::span::tests::sudden_high_fanout_grows_claims_and_settles_without_suspect_fallback",
     "warpspec-host/spill::forced_spills_keep_tlc_counts",
     "warpspec-host/auto::past_the_budget_the_search_spills_and_keeps_tlc_counts",
-    "warpspec-host/stops::a_full_table_ends_the_search_before_a_later_deadlock",
+    "warpspec-host/stops::deadlock_outranks_a_full_table_in_the_same_level",
 ]
 reason = "Other tests give one state more successors than the search reserved room for, and require the same counts in memory and on disk"
 
@@ -2335,7 +2324,7 @@ protected_by = [
     "warpspec-host/auto::violations_past_the_spill_point_match_the_fixed_table",
     "warpspec-host/lib::search::span::tests::high_fanout_early_stop_matches_serial_order",
     "warpspec-host/stops::an_invariant_failed_before_the_table_fills_is_the_answer",
-    "warpspec-host/stops::a_full_table_ends_the_search_before_a_later_deadlock",
+    "warpspec-host/stops::deadlock_outranks_a_full_table_in_the_same_level",
 ]
 reason = "Other tests require a violation among the many successors of one state to be found in one-worker order, in memory and on disk"
 
@@ -2643,7 +2632,7 @@ reason = "These tests check that a walk takes its seed, number of walks and dept
 [[replaced]]
 test = "warpspec/warpspec::runtime::tests::a_finished_tree_holding_anything_else_or_edited_is_refused"
 change = "deleted"
-code_gone = ["Bundled", "TreeKind", "bundled_dir", "for_test", "is_complete", "modules_dir"]
+code_gone = ["TreeKind", "bundled_dir", "for_test", "modules_dir"]
 reason = "The program no longer writes the standard modules to a cache directory; it reads its own built-in text, so no edited copy can be used"
 
 [[replaced]]
@@ -2938,7 +2927,7 @@ reason = "The overflow still names its action and shows the state before it, on 
 [[replaced]]
 test = "warpspec/tlc_ints::without_the_flag_the_encoding_overflows_first"
 change = "deleted"
-protected_by = ["warpspec/eval_errors::an_encoding_overflow_names_the_limit_a_value_passed"]
+protected_by = ["warpspec/eval_errors::an_encoding_overflow_stops_only_a_forced_compiled_check"]
 reason = "A count past the default room still stops the JIT as an encoding overflow, and the default check now finishes it"
 
 [[replaced]]
@@ -2985,9 +2974,9 @@ test = "warpspec/widen::a_narrow_integer_widens_to_tlcs_counts"
 change = "deleted"
 protected_by = [
     "warpspec/widen::a_proved_width_is_selected_before_search",
-    "warpspec/widen::locked_layout_names_the_first_field_before_search",
+    "warpspec/widen::a_proven_bound_keeps_its_room_under_every_selected_limit",
 ]
-reason = "The counter's width is now proved before the search, so the same counts need no second one; a fixed narrow width still stops and names it"
+reason = "The counter's width is now proved before the search, so the same counts need no second one, and a narrower limit does not take its room"
 
 [[replaced]]
 test = "warpspec/widen::a_trim_past_the_widest_carrier_stops_rather_than_prunes"
@@ -4298,3 +4287,893 @@ protected_by = [
     "warpspec/device_walks::honest_walks_settle_into_the_cpu_s_claim",
 ]
 reason = "It checks the initial states the constraints prune beside the kept ones, in Init's order, and leaves an invariant that raises on one to the CPU. It declines only a model that does not record them"
+
+[[replaced]]
+test = "warpspec-interp/lib::live::product::tests::lasso_credits_only_the_chosen_parallel_edge"
+change = { weakened = "53934e66a8a5b08c9f28d409aad309ec87e7204f573b812fe79eb796ba5d505c" }
+protected_by = [
+    "warpspec-interp/lib::live::product::tests::lasso_credits_only_the_chosen_parallel_edge",
+]
+reason = "The same lasso and its credited edge are asserted, with one more case that must be refused"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::built_in_modules_load_and_the_spec_directory_wins"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::shadowing::bundled_modules_load_without_lib_and_local_module_wins",
+]
+reason = "Bundled modules load without a library path, a module beside the spec wins over a bundled one, and an unknown module stops with TLC's exit 150"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::hidden_definitions_and_bad_domains_are_refused"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::startup_scope::hidden_local_definitions_and_non_set_function_domains_match_tlc",
+]
+reason = "The same three specs now give TLC's answers, where version 0.4.0 could only refuse them"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::local_clashes_that_cannot_be_renamed_are_refused"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::startup_scope::local_scoping_with_binders_bags_and_scoped_cfg_values_match_tlc",
+]
+reason = "One Step defined twice still stops with TLC's exit 150, and the two other specs now pass as in TLC, where version 0.4.0 refused them"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::local_definitions_are_renamed_within_their_scope"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::startup_scope::local_scoping_with_binders_bags_and_scoped_cfg_values_match_tlc",
+    "warpspec/soundness_audit::startup_scope::local_signs_and_standard_names_stay_in_their_module",
+    "warpspec/soundness_audit::startup_scope::a_local_or_locally_instantiated_definition_stays_in_its_module",
+    "warpspec/soundness_audit::shadowing::a_local_definition_stays_in_its_module",
+    "warpspec/instance::instances_check_as_tlc_does",
+]
+reason = "The first two check a WITH expression, a bound name, Bags, operator signs, a standard name and named instances, the others a module the root extends or instantiates"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::local_standard_and_proof_module_copies_are_refused_unless_skippable"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::shadowing::local_standard_and_proof_copy_refusals_and_layout_copies",
+    "warpspec/soundness_audit::shadowing::modified_local_standard_modules_are_refused",
+    "warpspec/soundness_audit::shadowing::local_proof_modules_with_assumptions_or_standard_operators_are_refused",
+    "warpspec/soundness_audit::shadowing::unmodified_or_theorem_only_local_copies_check_as_the_built_in_modules",
+    "warpspec/soundness_audit::shadowing::comment_only_local_copies_check_as_the_built_in_modules",
+]
+reason = "The first three refuse the same changed copies, the others accept copies that differ in layout, comments or theorems only"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::nested_names_stay_apart"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::shadowing::nested_module_parameters_locals_and_standard_name_stay_apart",
+    "warpspec-sema/binding_lookup::two_nested_modules_of_one_name_are_refused",
+    "warpspec-interp/review::a_nested_module_reads_the_local_definition_around_it",
+]
+reason = "The first checks the parameters, the LOCAL constant and a nested Naturals, the second refuses two nested modules of one name, the third reads a LOCAL around a nested module"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::unsound_instances_and_assumes_are_refused"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::startup_scope::parameterized_instance_false_assumes_match_tlc",
+    "warpspec-syntax/sema::rejected_fixtures_report_sany_errors",
+    "warpspec-sema/binding::tlc_reports_each_misbinding_with_its_own_message",
+    "warpspec/check::false_assumption_exits_10",
+]
+reason = "The first checks the three false assumptions over an instance, the others the number of arguments, a missing substitution, a constant without a value and a plain false assumption"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::draws_registers_and_paths_follow_tlc"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::startup_scope::draws_registers_and_paths_match_tlc",
+    "warpspec/soundness_audit::startup_scope::startup_reads_and_writes_a_file_in_definition_order",
+]
+reason = "The first checks the draws, the sort that reads a register, the paths and the file that is no text, the second the order of a read and a write"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::java_overrides_are_refused"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::startup_scope::random_subset_false_assume_matches_tlc",
+    "warpspec-gen/pipeline_parity::java_operators_that_read_the_run",
+    "warpspec-interp/community::a_process_for_each_state_is_refused",
+    "warpspec-interp/parity::unseeded_random_subset_in_next_explores_and_recovers_trace",
+]
+reason = "The first checks the false assumption over a draw, the second Trace and the cache operator, the third a process for each state, the last draws in a state"
+
+[[replaced]]
+test = "warpspec-gen/lib::const_eval::tests::jvm_properties_enforce_typed_property_policy"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::jvm_properties::typed_jvm_property_policy_refuses_tlc_and_jvm_keys_and_enables_native_cdot",
+    "warpspec/soundness_audit::jvm_properties::warpspec_java_reads_system_properties_as_the_jvm_does",
+    "warpspec/soundness_audit::jvm_properties::warpspec_java_refuses_jvm_owned_properties_even_with_cli_override",
+]
+reason = "The first refuses the same keys when they are not set and reads the native one, the others read given properties and refuse the keys the JVM owns"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::startup_registers_and_failed_assumptions_follow_tlc"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::startup_scope::failed_startup_assumptions_and_preceding_writes_match_tlc",
+    "warpspec/soundness_audit::startup_scope::closed_node_memoization_preserves_assume_tlcset_and_print",
+    "warpspec/tier0_io::formatting_must_succeed_before_writing_or_starting_a_process",
+]
+reason = "The first checks each failed assumption and the file written before one, the second the registers and prints of startup, the third formats that fail"
+
+[[replaced]]
+test = "warpspec-gen/lib::const_eval::tests::tlcfp_is_tlcs"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::startup_scope::tlcfp_eval_errors_and_unreproducible_values_match_tlc",
+    "warpspec-interp/parity::standard_and_community_native_overrides_match_tlc",
+    "warpspec/integer_policy::java_formats_refuse_wide_integers",
+]
+reason = "The first checks the errors and the value that is refused, the second TLC's fingerprints, the third integers past 32 bits"
+
+[[replaced]]
+test = "warpspec-gen/lib::const_eval::tests::unseeded_random_element_records_read_effect_and_prints_bump_uncached"
+change = "deleted"
+protected_by = [
+    "warpspec/check::startup_prints_and_unseeded_random_element_bypass_warm_cache",
+    "warpspec/check::only_a_pass_without_effects_leaves_a_warm_startup_entry",
+]
+reason = "Both check through the command line what the counters stood for: a startup that prints or draws is run again, and not read from the cache"
+
+[[replaced]]
+test = "warpspec-gen/lib::const_eval::tests::an_interval_past_the_bound_is_walked_and_never_a_false_error"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::membership_eval::interval_past_max_set_size_is_walked_and_listing_matches_tlc",
+    "warpspec-interp/review::the_configured_set_bound_reaches_every_listing_and_intervals_stay_walkable",
+]
+reason = "The same inclusions hold past the limit, and the same two lists stop with TLC's error"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::choose_follows_tlc_value_order"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::membership_eval::choose_and_set_equality_follow_tlc_value_order",
+    "warpspec-intern/semantics::values_order_as_tlc_orders_them",
+]
+reason = "The first picks the same values and now answers the two cases version 0.4.0 refused, the second compares values directly"
+
+[[replaced]]
+test = "warpspec-gen/lib::alias::tests::formats_as_java_does_or_refuses"
+change = "deleted"
+protected_by = [
+    "warpspec-tlc-value/lib::formats::tests::java_format_handles_alias_specifiers_and_refuses_bad_ones",
+    "warpspec/alias::shaped_aliases_match_tlc",
+    "warpspec/alias::a_format_java_rejects_prints_the_variables",
+]
+reason = "The first checks the same valid and bad formats, the others an ALIAS that uses them"
+
+[[replaced]]
+test = "warpspec-gen/lib::alias::tests::records_print_as_tlc_prints_an_aliased_state"
+change = "deleted"
+protected_by = [
+    "warpspec/alias::alias_non_string_format_stops_cleanly_without_partial_answer",
+    "warpspec/alias::aliased_traces_match_tlc_on_every_cpu_backend",
+    "warpspec/alias::fallbacks_print_the_state_as_tlc_does",
+    "warpspec/alias::shaped_aliases_match_tlc",
+    "warpspec-interp/finalize::an_alias_that_fails_shows_its_error_beside_the_state",
+]
+reason = "The first checks a format that is no string, the next three the printed states, the last an ALIAS that fails"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::powersets_take_one_form"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::membership_eval::powersets_take_one_form_across_representations",
+]
+reason = "The same equal and different sets of subsets"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::runtime_funcset_explosion_stops_within_staging_budget"
+change = { weakened = "46ba341fb3a5151b941b87cdea066c7a3c17889b0eac01493c7f01cde6883de0" }
+protected_by = ["warpspec/codegen_budget::runtime_funcset_explosion_stops_within_staging_budget"]
+reason = "The compiled engine still stops within a time and memory limit, and the default check now gives TLC's deadlock"
+
+[[replaced]]
+test = "warpspec-gen/lib::const_eval::tests::sort_seq_is_tlc_insertion_sort"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::membership_eval::sort_seq_follows_tlc_insertion_sort_order",
+]
+reason = "The same two orders, strict and not, give TLC's sequences"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::unions_type_records_as_variants_and_others_from_init"
+change = "deleted"
+protected_by = [
+    "warpspec-gen/maps::union_with_infinite_set_infers_variable_from_init",
+    "warpspec-gen/maps::records_of_varying_fields",
+]
+reason = "The first compiles and checks the union with Int, the second the union of records"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::liveness_setup_evaluates_the_constant_parts_tlc_does"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::property_setup::liveness_setup_evaluates_constant_parts_as_tlc_does",
+]
+reason = "The same six properties stop or pass as in TLC"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::unbounded_recursion_is_refused"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::startup_scope::unbounded_recursion_is_refused_without_overflow",
+    "warpspec-interp/review::a_recursive_specification_or_property_is_refused_without_overflow",
+]
+reason = "The same four recursions stop without a stack overflow"
+
+[[replaced]]
+test = "xtask/cli::gen_models_check_reports_files_that_differ_from_model_gen"
+change = { weakened = "6beab7492242bcd89a6281aaa540f0baf51f9a72f25036c6fdd0f73157ed43ae" }
+protected_by = ["xtask/cli::gen_models_check_reports_files_that_differ_from_model_gen"]
+reason = "A changed and an extra file are each named, and the command exits 1"
+
+[[replaced]]
+test = "warpspec/soundness_audit::full_table::single_worker_full_table_replay_keeps_dropped_states_and_tlc_totals"
+change = "deleted"
+protected_by = [
+    "warpspec/soundness_audit::full_table::a_level_past_the_slots_keeps_every_state_and_tlc_totals",
+]
+reason = "Checks the same two specs with the same table size, verdicts, traces and totals, on every engine and with more workers"
+
+[[replaced]]
+test = "warpspec/tier0_io::java_fixtures_reach_tlcs_exit_code_or_a_named_refusal_under_interp"
+change = "deleted"
+protected_by = ["warpspec/tier0_io::java_fixtures_reach_tlcs_exit_code_under_interp"]
+reason = "Checks the same fixtures, each of which must now end with TLC's exit code; none may be refused"
+
+[[replaced]]
+test = "warpspec-interp/review::except_at_a_key_of_the_wrong_type_is_refused"
+change = "deleted"
+protected_by = [
+    "warpspec-interp/review::except_at_a_key_of_the_wrong_type_counts_every_initial_state",
+]
+reason = "Checks the same spec, which now gets TLC's error and its count of initial states where it was refused"
+
+[[replaced]]
+test = "warpspec/check::metal::compact_and_spill_on_metal_keep_tlc_counts"
+change = { weakened = "6ecad0c839f411d5bc27eb3f69cbf7cbc549f9fadc87985d819d10fcb8d87f61" }
+protected_by = ["warpspec/check::spill_to_files_keeps_tlc_counts"]
+reason = "It still asks for the exact counts and the spill files of a compact Metal search with the same options, now on a smaller spec. Its new refusal is only the full state set without --spill. No CI job runs a Metal test, so the test named here covers the CPU's spill"
+
+[[replaced]]
+test = "warpspec/tlc::a_generation_stop_carries_its_hint"
+change = "deleted"
+protected_by = ["warpspec/tlc::a_simulation_reads_its_mode_from_startup"]
+reason = "The old test's spec now gets TLC's answer. The test named here asks for the reason and the fixed hint on the next line wherever a compiled engine refuses a walk"
+
+[[replaced]]
+test = "warpspec/cache_doctor::a_cache_dir_that_is_a_file_is_refused"
+change = "deleted"
+protected_by = ["warpspec/cache_doctor::status::a_cache_directory_that_is_no_directory_is_refused"]
+reason = "Checks that status, clean and prune each refuse a cache path that is a file with exit 1 and an error in their report, and that the file is unchanged"
+
+[[replaced]]
+test = "warpspec/cache_doctor::a_cache_dir_that_is_not_utf8_is_reported"
+change = "deleted"
+protected_by = ["warpspec/cache_doctor::status::a_cache_directory_that_is_not_utf8_is_reported"]
+reason = "Checks that status and doctor show such a path with its bytes replaced, that status counts what the directory holds and that clean removes it"
+
+[[replaced]]
+test = "warpspec/cache_doctor::a_running_check_keeps_its_cache"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::older::a_clean_beside_a_running_check_changes_no_answer",
+    "warpspec/cache_eviction::older::nothing_is_removed_while_a_process_uses_the_cache",
+]
+reason = "A check now holds the cache only while it reads or writes an entry. The new tests clean it in the middle of a running check, whose answer does not change, and refuse a clean for as long as a process holds the lock"
+
+[[replaced]]
+test = "warpspec/cache_doctor::clean_and_prune_delete_only_what_warpspec_wrote"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::ownership::files_named_as_entries_without_their_headers_are_never_removed",
+    "warpspec/cache_eviction::ownership::a_directory_with_an_unknown_file_is_kept_until_the_file_is_gone",
+    "warpspec/cache_eviction::ownership::another_projects_build_directory_is_never_taken",
+    "warpspec/cache_eviction::limit::what_no_check_reads_goes_at_any_limit",
+]
+reason = "The same rule over every command that removes entries and a check's own trim: foreign files and directories stay byte for byte, and the program's own old build directory goes whole"
+
+[[replaced]]
+test = "warpspec/cache_doctor::clean_and_prune_wait_for_processes_using_the_cache"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::older::nothing_is_removed_while_a_process_uses_the_cache",
+    "warpspec/cache_eviction::older::an_nvrtc_install_in_progress_keeps_only_nvrtc",
+]
+reason = "Checks the same two locks: with the cache in use clean and prune exit 1, say so and remove nothing while a dry run still answers, and an NVRTC install in progress keeps only the NVRTC files"
+
+[[replaced]]
+test = "warpspec/cache_doctor::clean_keeps_nvrtc_locks_and_foreign_files_by_default"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::ownership::only_nvrtc_installs_their_manifest_describes_are_cleaned",
+    "warpspec/cache_eviction::older::an_nvrtc_install_in_progress_keeps_only_nvrtc",
+    "warpspec/cache_eviction::ownership::files_named_as_entries_without_their_headers_are_never_removed",
+]
+reason = "Checks that a default clean keeps an NVRTC install, its lock and foreign files, and that --nvrtc removes the install and leaves the lock"
+
+[[replaced]]
+test = "warpspec/cache_doctor::clean_picks_areas_and_tolerates_a_missing_cache"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::age_size_and_scope_preserve_unmanaged_files",
+    "warpspec/cache_eviction::areas_require_ownership_and_clean_respects_the_layout_lock",
+    "warpspec/cache_doctor::status::a_missing_or_empty_cache_is_reported_and_not_created",
+]
+reason = "Checks a clean of chosen areas, and that a clean of a missing cache exits 0, says it does not exist, removes nothing and creates nothing"
+
+[[replaced]]
+test = "warpspec/cache_doctor::clean_without_a_layout_touches_neither_v1_nor_nvrtc_unlocked"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_doctor::status::a_missing_or_empty_cache_is_reported_and_not_created",
+    "warpspec/cache_eviction::older::an_nvrtc_install_in_progress_keeps_only_nvrtc",
+]
+reason = "Checks that a clean that finds no layout makes none, and that the NVRTC files are removed only once the install lock is free"
+
+[[replaced]]
+test = "warpspec/cache_doctor::doctor_fails_when_a_layout_area_or_lock_is_not_what_a_check_uses"
+change = "deleted"
+protected_by = ["warpspec/cache_doctor::doctor::a_layout_part_of_the_wrong_kind_fails_the_doctor"]
+reason = "Checks a file, a directory or a link in place of each directory and each lock a check uses, and that the error names it"
+
+[[replaced]]
+test = "warpspec/cache_doctor::doctor_fails_when_a_layout_lock_is_read_only"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_doctor::doctor::a_read_only_layout_part_fails_the_doctor_until_it_is_writable",
+]
+reason = "Checks each lock a check takes, and that the doctor passes again once it is writable"
+
+[[replaced]]
+test = "warpspec/cache_doctor::doctor_fails_when_an_existing_layout_area_is_read_only"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_doctor::doctor::a_read_only_layout_part_fails_the_doctor_until_it_is_writable",
+]
+reason = "Checks the layout and each directory a check writes, and that the doctor passes again once it is writable"
+
+[[replaced]]
+test = "warpspec/cache_doctor::doctor_fails_when_v1_layout_is_file_symlink_or_non_regular_lock"
+change = "deleted"
+protected_by = ["warpspec/cache_doctor::doctor::a_layout_part_of_the_wrong_kind_fails_the_doctor"]
+reason = "Checks the same three cases: the layout as a file, the layout as a link, and a lock that is a directory"
+
+[[replaced]]
+test = "warpspec/cache_doctor::doctor_fails_with_a_cache_that_cannot_be_written"
+change = "deleted"
+protected_by = ["warpspec/cache_doctor::doctor::a_cache_that_cannot_exist_fails_the_doctor"]
+reason = "Checks the same three paths: a file, a path below a file and a link to nothing"
+
+[[replaced]]
+test = "warpspec/cache_doctor::doctor_fails_with_invalid_cache_cap_env"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_doctor::doctor::an_invalid_limit_fails_the_doctor_and_names_the_variable",
+]
+reason = "Checks the same two variables, with the error and the hint that name them in JSON and in text"
+
+[[replaced]]
+test = "warpspec/cache_doctor::doctor_reports_a_ready_machine"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_doctor::doctor::a_ready_machine_is_described_in_full",
+    "warpspec/cache_doctor::doctor::a_machine_without_a_gpu_is_ready",
+]
+reason = "Checks the same fields of the report with their values, its text, and the GPU part on a machine without one"
+
+[[replaced]]
+test = "warpspec/cache_doctor::foreign_files_inside_hex_named_cache_trees_are_other_and_never_deleted"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::ownership::a_directory_with_an_unknown_file_is_kept_until_the_file_is_gone",
+    "warpspec/warpspec::cache::inventory::tests::a_model_directory_holds_only_what_a_check_writes",
+]
+reason = "Checks that one unknown file keeps each kind of directory from every command that removes entries, and that status lists the directory as foreign"
+
+[[replaced]]
+test = "warpspec/cache_doctor::legacy_locks_keep_only_legacy_entries_from_clean"
+change = "deleted"
+protected_by = ["warpspec/cache_eviction::older::older_locks_keep_only_what_older_releases_wrote"]
+reason = "Checks the same locks and one more: while one is held a clean takes the layout and keeps what older releases wrote, which goes once it is free"
+
+[[replaced]]
+test = "warpspec/cache_doctor::prune_by_age_evicts_managed_entries_unused_that_long"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::limit::prune_takes_the_oldest_across_areas",
+    "warpspec/cache_eviction::limit::prune_refuses_ages_and_sizes_it_cannot_read",
+    "warpspec/cache_eviction::limit::what_no_check_reads_goes_at_any_limit",
+]
+reason = "Checks which entries an age limit removes across areas, that NVRTC stays, that the two limits exclude each other and that another version's build directory goes whatever its age"
+
+[[replaced]]
+test = "warpspec/cache_doctor::prune_by_bytes_evicts_stale_and_least_recently_used_managed_entries"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::limit::prune_takes_the_oldest_across_areas",
+    "warpspec/cache_eviction::limit::what_no_check_reads_goes_at_any_limit",
+]
+reason = "Checks that a size limit removes the oldest entries first across areas, the same counts and bytes in a dry run and a real one, that nothing goes below the limit, and that what no check reads goes at any limit"
+
+[[replaced]]
+test = "warpspec/cache_doctor::prune_refuses_an_age_that_overflows"
+change = "deleted"
+protected_by = ["warpspec/cache_eviction::limit::prune_refuses_ages_and_sizes_it_cannot_read"]
+reason = "Checks ages that overflow, are negative or are no number: each exits 1, names --max-age and removes nothing"
+
+[[replaced]]
+test = "warpspec/cache_doctor::status_reports_a_populated_cache_by_area"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_doctor::status::status_sums_each_area_and_names_every_entry",
+    "warpspec/cache_doctor::status::status_shows_the_limits_in_force",
+]
+reason = "Checks the bytes, entries and directories of each area, the totals, the limit, the oldest and newest times and the text"
+
+[[replaced]]
+test = "warpspec/cache_doctor::status_reports_an_empty_or_missing_cache"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_doctor::status::a_missing_or_empty_cache_is_reported_and_not_created",
+]
+reason = "Checks the same fields for a missing and an empty cache, the text, and that the directory is not made"
+
+[[replaced]]
+test = "warpspec/cache_doctor::unreadable_layout_and_area_fail_prune_and_clean"
+change = "deleted"
+protected_by = ["warpspec/cache_doctor::status::an_unreadable_layout_or_area_is_an_error"]
+reason = "Checks the same four commands on an unreadable layout and an unreadable area: each exits 1 with an error and the entry stays"
+
+[[replaced]]
+test = "warpspec/cache_eviction::a_cache_lock_holder_defers_the_trim"
+change = "deleted"
+protected_by = ["warpspec/cache_eviction::older::nothing_is_removed_while_a_process_uses_the_cache"]
+reason = "Checks that a check under a tight limit trims nothing while another process holds the cache, that the next one does, and that the lock file stays"
+
+[[replaced]]
+test = "warpspec/cache_eviction::a_check_sweeps_legacy_entries_unchanged_for_the_grace_period"
+change = "deleted"
+protected_by = ["warpspec/cache_eviction::older::a_check_sweeps_old_entries_after_a_week"]
+reason = "Checks the same sweep: entries a week old go, fresher ones, foreign files and NVRTC stay, a lock of an older release defers it, and status says when they go"
+
+[[replaced]]
+test = "warpspec/cache_eviction::a_checked_model_dir_is_stamped_and_a_copy_under_another_key_is_foreign"
+change = "deleted"
+protected_by = [
+    "warpspec/warpspec::cache::inventory::tests::a_directory_under_another_key_or_without_its_marker_is_foreign",
+    "warpspec/cache_eviction::ownership::a_directory_with_an_unknown_file_is_kept_until_the_file_is_gone",
+]
+reason = "Checks that a marker copied to a directory of another name proves nothing, and that commands keep a directory that is not owned"
+
+[[replaced]]
+test = "warpspec/cache_eviction::a_foreign_file_at_the_next_write_key_is_never_replaced"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::ownership::a_check_never_replaces_a_foreign_file_it_needs_the_name_of",
+]
+reason = "Checks the code image, its record and the warm start entry: the check answers without the cache and each file keeps its contents"
+
+[[replaced]]
+test = "warpspec/cache_eviction::a_symlinked_code_area_is_skipped_by_status_prune_clean_and_trim"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::ownership::symlinks_are_never_followed_or_removed",
+    "warpspec/cache_eviction::symlinked_areas_never_contribute_entries_or_lose_files",
+]
+reason = "Checks links in place of areas, entries and files of entries against status, every prune and clean, and a check's trim"
+
+[[replaced]]
+test = "warpspec/cache_eviction::a_whole_legacy_target_is_build_data"
+change = "deleted"
+protected_by = ["warpspec/cache_eviction::limit::what_no_check_reads_goes_at_any_limit"]
+reason = "Checks that an old build directory which is wholly the program's own is removed"
+
+[[replaced]]
+test = "warpspec/cache_eviction::cache_prune_uses_configured_cap_and_covers_all_managed_areas"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::limit::prune_takes_its_limit_from_the_environment",
+    "warpspec/cache_eviction::limit::a_tight_limit_empties_every_area_but_nvrtc",
+]
+reason = "Checks that prune takes the limit from the environment and refuses an unlimited or invalid one, and that a tight limit reaches every area but NVRTC"
+
+[[replaced]]
+test = "warpspec/cache_eviction::clean_all_keeps_foreign_files_in_scratch_spill_and_nvrtc_entries"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::ownership::a_directory_with_an_unknown_file_is_kept_until_the_file_is_gone",
+    "warpspec/cache_eviction::ownership::only_nvrtc_installs_their_manifest_describes_are_cleaned",
+]
+reason = "No release writes scratch or spill files to the cache now. The new tests check the rule on each directory that is still there: a user's file keeps it, and without one a full clean removes it"
+
+[[replaced]]
+test = "warpspec/cache_eviction::default_128_mib_cap_evicts_excess_managed_entries_and_protects_nvrtc"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::limit::the_default_limit_holds_for_what_a_check_leaves_and_spares_nvrtc",
+]
+reason = "Checks a cache larger than the default limit: after a check what status reports as managed is within it, the large entry is gone and NVRTC stays"
+
+[[replaced]]
+test = "warpspec/cache_eviction::foreign_build_without_marker_or_with_foreign_out_file_survives_trim_prune_and_clean"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::ownership::a_directory_with_an_unknown_file_is_kept_until_the_file_is_gone",
+    "warpspec/cache_eviction::ownership::another_projects_build_directory_is_never_taken",
+    "warpspec/warpspec::cache::inventory::tests::a_build_directory_holds_only_what_cargo_and_rustc_write",
+]
+reason = "Checks a build directory without a marker and one with a user's file against every prune and clean and a check's trim"
+
+[[replaced]]
+test = "warpspec/cache_eviction::foreign_cargo_target_is_never_deleted_and_legacy_target_is_atomic"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::ownership::another_projects_build_directory_is_never_taken",
+    "warpspec/cache_eviction::limit::what_no_check_reads_goes_at_any_limit",
+]
+reason = "Checks a build directory without the program's runner, one beside a Cargo.toml and one with a user's file, which stay, and the program's own old one, which goes whole"
+
+[[replaced]]
+test = "warpspec/cache_eviction::foreign_json_and_unheaded_files_across_areas_survive_check_prune_clean_and_eviction"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::ownership::files_named_as_entries_without_their_headers_are_never_removed",
+]
+reason = "Checks files with the names of entries but without their headers in every area, in the layout and outside it, against every prune and clean and a check's trim"
+
+[[replaced]]
+test = "warpspec/cache_eviction::foreign_ptx_out_and_scratch_files_survive_prune_and_clean"
+change = "deleted"
+protected_by = [
+    "warpspec/warpspec::cache::inventory::tests::a_model_directory_holds_only_what_a_check_writes",
+    "warpspec/cache_eviction::ownership::a_directory_with_an_unknown_file_is_kept_until_the_file_is_gone",
+]
+reason = "Checks that a foreign kernel file in a model directory makes it foreign, and that a directory with an unknown file survives every prune and clean"
+
+[[replaced]]
+test = "warpspec/cache_eviction::foreign_tree_in_targets_and_other_cache_areas_survives_trim_prune_and_clean"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::ownership::a_directory_with_an_unknown_file_is_kept_until_the_file_is_gone",
+    "warpspec/cache_eviction::ownership::a_module_in_an_old_build_directory_is_the_one_a_check_loads",
+]
+reason = "Checks that a user's file keeps each kind of marked directory from every prune and clean and a check's trim, and that a module a check loads from one stays there"
+
+[[replaced]]
+test = "warpspec/cache_eviction::just_written_entry_survives_when_larger_than_cap_and_zero_cap"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::limit::a_tight_limit_empties_every_area_but_nvrtc",
+    "warpspec/cache_eviction::limit::a_warm_check_and_one_without_a_cache_evict_nothing",
+]
+reason = "A limit now holds for the entry a check has just written too, and a limit of 0 turns the cache off. The new tests check that a limit no entry fits leaves none and that a limit of 0 removes nothing"
+
+[[replaced]]
+test = "warpspec/cache_eviction::legacy_entries_outside_the_layout_are_never_trimmed_or_pruned"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::older::prune_and_a_checks_trim_leave_fresh_old_entries",
+    "warpspec/cache_doctor::status::status_sums_each_area_and_names_every_entry",
+]
+reason = "Checks that a check's trim and a prune leave what older releases wrote unless asked for it, and that status reports it apart"
+
+[[replaced]]
+test = "warpspec/cache_eviction::nothing_is_evicted_until_the_session_that_wrote_ends"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::older::a_clean_beside_a_running_check_changes_no_answer",
+    "warpspec/cache_eviction::older::nothing_is_removed_while_a_process_uses_the_cache",
+]
+reason = "A check no longer holds the cache while it searches, as it has read all it needs by then. The new tests clean the cache in the middle of a check, whose answer does not change, and check that nothing goes while the lock is held"
+
+[[replaced]]
+test = "warpspec/cache_eviction::only_nvrtc_installs_with_their_manifest_are_cleaned"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::ownership::only_nvrtc_installs_their_manifest_describes_are_cleaned",
+    "warpspec/warpspec::cache::inventory::tests::a_listed_tree_holds_exactly_what_its_manifest_says",
+    "warpspec/warpspec::cache::inventory::tests::a_listed_link_is_owned_only_with_its_target",
+    "warpspec/warpspec::cache::inventory::tests::a_manifest_names_only_plain_paths_in_its_tree",
+]
+reason = "Checks a whole install, one left by an interrupted replacement, one edited, one with a copied manifest and one without: only the first two are removed"
+
+[[replaced]]
+test = "warpspec/cache_eviction::prune_below_its_limit_still_sweeps_partial_files_dead_writers_left"
+change = "deleted"
+protected_by = ["warpspec/cache_eviction::limit::prune_below_its_limit_still_removes_staged_files"]
+reason = "Checks staged code, record and kernel files under a size and an age limit that remove nothing else"
+
+[[replaced]]
+test = "warpspec/cache_eviction::symlinks_are_never_followed_or_deleted_by_eviction_or_prune"
+change = "deleted"
+protected_by = ["warpspec/cache_eviction::ownership::symlinks_are_never_followed_or_removed"]
+reason = "Checks links in place of areas, entries and files of entries against every prune and clean and a check's trim, and that status counts none as managed"
+
+[[replaced]]
+test = "warpspec/cache_eviction::unexpected_user_files_in_runtime_bundled_models_and_targets_survive_clean_prune_and_eviction"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::ownership::a_directory_with_an_unknown_file_is_kept_until_the_file_is_gone",
+]
+reason = "Checks the same kinds of directories and more, each with one unknown file, against every prune and clean and a check's trim"
+
+[[replaced]]
+test = "warpspec/cache_eviction::unlimited_disables_eviction_and_invalid_cap_fails_explicitly"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::limit::an_unlimited_cache_loses_nothing",
+    "warpspec/cache_doctor::status::status_shows_the_limits_in_force",
+    "warpspec/warpspec::request::tests::sizes_and_limits_parse",
+]
+reason = "Checks that an unlimited cache loses nothing, that status shows an unlimited and an invalid limit, and that an invalid one is refused"
+
+[[replaced]]
+test = "warpspec/cache_eviction::unstamped_model_dir_is_refused_and_user_source_preserved"
+change = "deleted"
+protected_by = [
+    "warpspec/warpspec::cache::inventory::tests::a_directory_under_another_key_or_without_its_marker_is_foreign",
+    "warpspec/warpspec::cache::runner::tests::a_failed_publication_leaves_no_entry_and_never_takes_a_foreign_directory",
+]
+reason = "Checks that a model directory without the program's marker is foreign and that no runner is written into it"
+
+[[replaced]]
+test = "warpspec/cache_eviction::unstamped_model_dirs_and_foreign_format_files_are_never_counted_or_deleted"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::ownership::files_named_as_entries_without_their_headers_are_never_removed",
+    "warpspec/warpspec::cache::inventory::tests::a_directory_under_another_key_or_without_its_marker_is_foreign",
+]
+reason = "Checks that files of another format and directories without a marker are counted as foreign, and that no prune, clean or trim removes the files"
+
+[[replaced]]
+test = "warpspec/cache_eviction::warm_hit_never_evicts_even_when_cache_exceeds_cap"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::limit::a_warm_check_and_one_without_a_cache_evict_nothing",
+]
+reason = "Checks the same two limits on a warm check, which removes nothing, and the next check that writes, which removes the large entry and another version's build directory"
+
+[[replaced]]
+test = "warpspec/cache_eviction::write_time_eviction_covers_all_managed_areas_and_stale_versions_first"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::limit::what_no_check_reads_goes_at_any_limit",
+    "warpspec/cache_eviction::limit::a_tight_limit_empties_every_area_but_nvrtc",
+]
+reason = "Checks that a check that writes removes what other versions and killed writers left in every area at any limit, and under a tight limit every entry but NVRTC and foreign files"
+
+[[replaced]]
+test = "warpspec/code_cache::a_write_removes_other_builds_and_evicts_the_least_recently_used_past_the_budget"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::limit::images_go_least_recently_used_first",
+    "warpspec/cache_eviction::limit::what_no_check_reads_goes_at_any_limit",
+    "warpspec/cache_eviction::limit::concurrent_checks_under_a_tight_limit_answer_and_keep_to_it",
+]
+reason = "Checks that the least recently used image goes first, that staged files go, and that checks under a limit smaller than an image answer and leave none"
+
+[[replaced]]
+test = "warpspec/code_cache::a_zero_budget_turns_the_code_cache_off_and_clean_empties_it"
+change = "deleted"
+protected_by = [
+    "warpspec/code_cache::warm_use_preserves_the_image_and_zero_budget_bypasses_it",
+    "warpspec/cache_eviction::age_size_and_scope_preserve_unmanaged_files",
+    "warpspec/cache_doctor::status::status_sums_each_area_and_names_every_entry",
+]
+reason = "Checks that a limit of 0 stores and reads no image, that a clean of the code area leaves the other areas, and that status counts its entries"
+
+[[replaced]]
+test = "warpspec/code_cache::code_budget_keeps_foreign_wscode_named_file_missing_magic"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::ownership::files_named_as_entries_without_their_headers_are_never_removed",
+]
+reason = "Checks files named like code images without the header against every prune and clean and a check's trim to one byte"
+
+[[replaced]]
+test = "warpspec/code_cache::recent_other_build_code_survives_tight_code_cache_budget"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::older::nothing_is_removed_while_a_process_uses_the_cache",
+    "warpspec/cache_eviction::older::a_clean_beside_a_running_check_changes_no_answer",
+    "warpspec/cache_eviction::limit::images_go_least_recently_used_first",
+]
+reason = "A trim now runs only while no process uses the cache, so an image another check reads needs no grace period. The new tests check that lock, a clean beside a running check, and that images go by last use"
+
+[[replaced]]
+test = "warpspec/warpspec::cache::evict::tests::a_protected_build_directory_over_the_cap_crowds_out_no_runner"
+change = "deleted"
+protected_by = ["warpspec/cache_eviction::limit::a_build_directory_crowds_out_no_runner"]
+reason = "Checks a build directory larger than the limit, under the default limit, which leaves it, and under one the user sets: the runner that fits stays"
+
+[[replaced]]
+test = "warpspec/warpspec::cache::evict::tests::a_zero_cap_removes_every_unprotected_entry"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::limit::a_tight_limit_empties_every_area_but_nvrtc",
+    "warpspec/warpspec::cache::runner::tests::eviction_skips_a_leased_runner_and_reclaims_it_once_released",
+]
+reason = "Checks that a limit no entry fits removes them all, and that a runner in use stays until it is released"
+
+[[replaced]]
+test = "warpspec/warpspec::cache::evict::tests::an_unprotected_build_directory_over_the_cap_goes_before_runners_that_fit"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_eviction::limit::an_entry_over_the_limit_crowds_out_none_that_fit",
+    "warpspec/cache_eviction::limit::a_build_directory_crowds_out_no_runner",
+]
+reason = "Checks that an entry over the limit by itself goes before older runners that fit, and then the least recently used"
+
+[[replaced]]
+test = "warpspec/warpspec::cache::evict::tests::stale_build_directories_go_whatever_the_cap"
+change = "deleted"
+protected_by = ["warpspec/cache_eviction::limit::what_no_check_reads_goes_at_any_limit"]
+reason = "Checks that another version's build directory goes under a limit that everything fits"
+
+[[replaced]]
+test = "warpspec/warpspec::cache::tests::cargo_1_100_nested_build_units_are_the_runner_s"
+change = "deleted"
+protected_by = ["warpspec/warpspec::cache::inventory::tests::nested_build_units_are_the_runners"]
+reason = "Checks the same nested build units and that a foreign file among them makes the directory foreign"
+
+[[replaced]]
+test = "warpspec/warpspec::cache::tests::default_cap_is_128_mib_and_limits_parse"
+change = "deleted"
+protected_by = [
+    "warpspec/cache_doctor::status::status_shows_the_limits_in_force",
+    "warpspec/warpspec::request::tests::sizes_and_limits_parse",
+]
+reason = "Checks the default limit of 128 MiB in status, and the same accepted and refused limits"
+
+[[replaced]]
+test = "warpspec/warpspec::cache_cmd::tests::byte_counts_and_days_parse"
+change = "deleted"
+protected_by = [
+    "warpspec/warpspec::request::tests::sizes_and_limits_parse",
+    "warpspec/warpspec::commands::cache::report::tests::byte_counts_print_in_the_unit_that_fits",
+    "warpspec/cache_eviction::limit::prune_refuses_ages_and_sizes_it_cannot_read",
+]
+reason = "Checks the same accepted and refused sizes, how sizes print, and the ages prune refuses"
+
+[[replaced]]
+test = "warpspec/warpspec::cache_cmd::tests::the_legacy_sweep_rereads_ages_under_the_locks"
+change = "deleted"
+protected_by = [
+    "warpspec/warpspec::cache::tests::an_old_entry_written_after_the_scan_is_kept",
+    "warpspec/cache_eviction::older::a_check_sweeps_old_entries_after_a_week",
+]
+reason = "Checks that an entry an older release writes between the scan and the trim is kept, and which entries the sweep removes and keeps"
+
+[[replaced]]
+test = "warpspec/warpspec::doctor::tests::generator_reports_builtin"
+change = "deleted"
+protected_by = ["warpspec/cache_doctor::doctor::a_ready_machine_is_described_in_full"]
+reason = "Checks the same fields of the generator in the report of the command"
+
+[[replaced]]
+test = "warpspec/warpspec::runtime::tests::unexpected_files_and_same_length_edits_make_trees_unowned"
+change = "deleted"
+protected_by = [
+    "warpspec/warpspec::cache::inventory::tests::a_listed_tree_holds_exactly_what_its_manifest_says",
+    "warpspec/cache_eviction::ownership::a_directory_with_an_unknown_file_is_kept_until_the_file_is_gone",
+]
+reason = "Checks that an unknown file or an edit of the same length makes a tree foreign, and that no command removes one with an unknown file"
+
+[[replaced]]
+test = "warpspec-gen/hostile_text::a_meta_record_never_overwrites_a_module_after_a_missing_import"
+change = "deleted"
+protected_by = ["warpspec/output_safety::a_module_after_a_missing_import_is_not_replaced"]
+reason = "Checks the same two specs, whose missing module comes before an existing one, for the manifest and more outputs"
+
+[[replaced]]
+test = "warpspec-gen/hostile_text::a_meta_record_never_overwrites_an_input_or_the_model"
+change = "deleted"
+protected_by = [
+    "warpspec/output_safety::no_output_replaces_the_spec_the_cfg_or_an_imported_module",
+    "warpspec/output_safety::an_input_is_found_behind_every_other_name_for_it",
+    "warpspec/output_safety::two_outputs_never_share_a_file",
+    "warpspec/output_safety::an_earlier_output_is_written_again",
+]
+reason = "Checks the spec and the cfg by name, by another spelling and by a hard link, two outputs that share a file, and that another link to an output's old file keeps its contents"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::emit_lir_requires_the_lir_extension"
+change = { weakened = "2bc7499e1f9c40eb8594a61f00e47840a15b2f5418ea15cdae7974648df2aa46" }
+protected_by = ["warpspec/output_safety::emit_lir_requires_the_lir_extension"]
+reason = "Checks the same three refused names and the accepted one through the command line"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::refuses_meta_out_over_imported_module"
+change = "deleted"
+protected_by = ["warpspec/output_safety::no_output_replaces_the_spec_the_cfg_or_an_imported_module"]
+reason = "Checks that the manifest and every other output refuse an imported module's path, and that the module is unchanged"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::refuses_outputs_that_name_one_file"
+change = "deleted"
+protected_by = [
+    "warpspec/output_safety::an_input_is_found_behind_every_other_name_for_it",
+    "warpspec/output_safety::two_outputs_never_share_a_file",
+]
+reason = "Checks an input behind a path through another directory, and two outputs that reach one file by two paths"
+
+[[replaced]]
+test = "warpspec/soundness_audit::shadowing::meta_out_refuses_new_file_shadowing_imported_module"
+change = "deleted"
+protected_by = [
+    "warpspec/output_safety::a_new_file_hides_no_module",
+    "warpspec/output_safety::an_input_is_found_behind_every_other_name_for_it",
+    "warpspec/output_safety::an_earlier_output_is_written_again",
+]
+reason = "Checks the same two module names for the manifest and more outputs, a hard link to the spec, and an ordinary path, which is written"
+
+[[replaced]]
+test = "warpspec/check::checkpoint_pauses_and_recover_ends_with_tlc_counts"
+change = { weakened = "7c47d98fcd49e0128bcf3fffc528ad9b6d667dfb17e1018e4638d8103dfd1c9a" }
+protected_by = ["warpspec/check::checkpoint_pauses_and_recover_ends_with_tlc_counts"]
+reason = "The same counts are asked for. A checkpoint of a model with temporal properties was and is refused with exit 1; the test now names the reason and checks that no checkpoint is written"
+
+[[replaced]]
+test = "warpspec/check::postconditions_read_the_run_s_settings_and_counterexample"
+change = { weakened = "639390f955896e87653e0ab1cf1c2d2b3c2b180b45feeb3529319f502ab3b471" }
+protected_by = ["warpspec/check::postconditions_read_the_run_s_settings_and_counterexample"]
+reason = "The same two records are refused with exit 1, as before, and the test now asks for the whole message, the hint and the empty counts. Every other value it reads is still asked for, in TLC's layout"
+
+[[replaced]]
+test = "warpspec/tlc::possible_refuses_what_it_cannot_count"
+change = { weakened = "dec94710a1395b97b5f24b0c8fd610584b193be62da61866f5b798af6c719c15" }
+protected_by = [
+    "warpspec/tlc::possible_refuses_what_it_cannot_count",
+    "warpspec/tlc::possible_counts_states_with_action_constraints_but_not_on_other_searches",
+]
+reason = "The same modes and more are refused with exit 1 and the option to drop. The state predicate beside an ACTION_CONSTRAINT, which was refused, now gets TLC's answer in the second test"
+
+[[replaced]]
+test = "warpspec/warpspec::postcondition::tests::a_refused_postcondition_names_its_reason"
+change = { weakened = "3f1932f88ccb26448bee39432ff876ec74cd993bf6afef5a00b7c7bd66f791ff" }
+protected_by = ["warpspec-interp/lib::finalize::tests::a_refused_postcondition_names_its_reason"]
+reason = "Checks the same message from the same reason, and for a _POSSIBLE predicate too. Nothing is parsed from JSON now, so the outcome is built as a value"
+
+[[replaced]]
+test = "warpspec/warpspec::outcome::tests::typed_runner_stops_classify_without_stderr_parsing"
+change = "deleted"
+protected_by = [
+    "warpspec/warpspec::report::hint::tests::a_capacity_hint_names_the_option_that_set_it",
+    "warpspec/rustc_package::a_failing_runner_is_refused_even_with_a_complete_claim_on_stdout",
+]
+reason = "A runner's stop is no longer a JSON record read beside its stderr; it is a typed claim. The new tests check that a runner that fails is refused whatever it printed, and which option the hint of each capacity stop names"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::runtime_recursion_refusal_names_the_definition"
+change = { weakened = "f35d8dcf1ec58b28dfee098691d19ce77a41751fc9b97067d90bad67ec0e0e4a" }
+protected_by = ["warpspec/check::runtime_recursion_refusal_names_the_definition"]
+reason = "Checks the same spec: the compiler still refuses it and names the definition with its place, and the default check and the interpreter give TLC's counts"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::generated_code_retries_past_16_mb_and_stops_past_64_mb"
+change = "deleted"
+protected_by = [
+    "warpspec/codegen_budget::a_generation_limit_names_the_least_that_admits_the_model",
+    "warpspec/codegen_budget::generated_bytes_are_checked_before_search",
+    "warpspec/codegen_budget::temporary_limit_is_inclusive_and_zero_removes_it",
+    "warpspec/warpspec::report::hint::tests::a_code_limit_hint_admits_the_measured_size",
+]
+reason = "There is no code size limit now unless one is asked for, so nothing is retried past a soft one. The new tests check that a requested limit stops the check, that the stop names the least value that admits the model, and that 0 removes the limit"
+
+[[replaced]]
+test = "warpspec/soundness_audit::multiplicity::min_int_div_minus_one_is_tlc_s_overflow"
+change = { weakened = "fc410a91718bb230dd62c1744becde75758157ecb9677beb7a3b27c6700a3ad3" }
+protected_by = ["warpspec/soundness_audit::multiplicity::min_int_div_minus_one_is_tlc_s_overflow"]
+reason = "Integers are 64-bit unless --tlc-ints is given. With it the test still asks for TLC's exit 10 and 255; without it, for the exact quotient, and a compiled search, whose values are 32-bit, must stop without an answer"
