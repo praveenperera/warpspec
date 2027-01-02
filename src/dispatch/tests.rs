@@ -1,5 +1,5 @@
 use super::plan::{NeedsCompiled, test_support::may_interpret};
-use super::policy::{AfterDecline, FallbackDecision, Policy};
+use super::policy::{AfterDecline, FallbackDecision, Policy, leaves_initial_open};
 use super::*;
 use std::fs;
 use warpspec_abi::wire::claim::{
@@ -1094,13 +1094,20 @@ fn a_decline_falls_back_checks_the_initial_states_or_stops() {
     let feature = || DeclineReason::UnsupportedFeature {
         why: "feature".into(),
     };
+    let order = || DeclineReason::IdentitySensitive {
+        op: None,
+        expr: None,
+        why: "order".into(),
+    };
     let barred = NeedsCompiled::Storage;
     for (reason, reads_registers, initial_only) in [
         (DeclineReason::InitialEvaluation, false, true),
         (effect(), true, true),
         (effect(), false, false),
         (feature(), true, true),
-        (feature(), false, false),
+        (feature(), false, true),
+        (order(), true, true),
+        (order(), false, true),
         (unbounded(Some(16)), false, true),
         (unbounded(None), true, false),
         (DeclineReason::IntegerWidth, true, false),
@@ -1137,6 +1144,53 @@ fn a_decline_falls_back_checks_the_initial_states_or_stops() {
                 AfterDecline::FallBack(..) => panic!("the interpreter may not search: {case}"),
             }
         }
+    }
+}
+
+/// A trap leaves the initial states open where the compiler could not tell what TLC does and
+/// the run had not reached Next, which it does only once every initial state has passed
+#[test]
+fn a_trap_before_next_leaves_the_initial_states_open() {
+    use warpspec_abi::TrapReason as R;
+    use warpspec_abi::wire::claim::TrapStage as S;
+    let open = |kind| leaves_initial_open(kind);
+    for reason in [
+        R::Unsupported,
+        R::UnsupportedBuiltin,
+        R::MixedKinds,
+        R::SetOrder,
+        R::SetCharge,
+    ] {
+        for (stage, want) in [
+            (None, true),
+            (Some(S::Constraint), true),
+            (Some(S::Invariant), true),
+            (Some(S::Property), true),
+            (Some(S::Next), false),
+            (Some(S::ActionConstraint), false),
+        ] {
+            assert_eq!(
+                open(FallbackKind::Trapped(reason, stage)),
+                want,
+                "{reason:?} {stage:?}"
+            );
+        }
+    }
+    for reason in [
+        R::OutsideUniverse,
+        R::Capacity,
+        R::IntervalRoom,
+        R::RecursionDepth,
+    ] {
+        assert!(!open(FallbackKind::Trapped(reason, Some(S::Invariant))));
+    }
+    assert!(open(FallbackKind::Unsupported) && open(FallbackKind::Unsettled));
+    for kind in [
+        FallbackKind::Encoding(None),
+        FallbackKind::Limit,
+        FallbackKind::Budget,
+    ] {
+        assert!(!open(kind), "{kind:?}");
     }
 }
 

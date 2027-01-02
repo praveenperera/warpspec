@@ -399,7 +399,7 @@ pub(super) fn claim_decline(
 /// the compiler cannot tell of TLC. The interpreter can: it fails there as TLC does, and no
 /// successor is generated, so the engine the options ask for is not replaced. A run that
 /// reached Next has passed every initial state
-fn leaves_initial_open(kind: FallbackKind) -> bool {
+pub(super) fn leaves_initial_open(kind: FallbackKind) -> bool {
     match kind {
         FallbackKind::Trapped(reason, stage) => {
             let untold = match reason.class() {
