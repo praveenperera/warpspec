@@ -651,7 +651,9 @@ decide:
   sequence.
 - `--dfid`, `--simulate` and `--generate` are not held to TLC's totals. TLC walks with up
   to sixteen seeds, and where the seed changes its answer, a walk is held to the verdicts it gave. A model
-  that draws values at random is treated the same in every search.
+  that draws values at random is treated the same in every search, as is `-dfid` where it finds
+  a failure, since TLC draws the order it deepens in. A row where v0.4.0 gave TLC's answer
+  under seed 0 keeps that one.
 - TLC exits 255 for some errors in a model, for its own crashes and for a search it does not
   support. Only an error in the model is an answer. For the others the build is held to v0.4.0's.
 - After `-continue` a row has the failure TLC's exit code is for, as a report's top-level trace has.

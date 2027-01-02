@@ -88,10 +88,17 @@ pub(super) fn tlc(oracle: &Oracle, case: &Case, inputs: &Inputs) -> Result<PerSe
             run(search, &[&["-seed", "0"], flags].concat())
         }
     };
+    // TLC draws the order it deepens in, which changes nothing unless a failure ends the search
+    let deepening = match searched(Search::Deepening, &["-dfid", DFID_DEPTH])? {
+        Tlc::Answered(answer) if answer.failure.is_some() => {
+            seeded(Search::Deepening, &["-dfid", DFID_DEPTH])?
+        }
+        all => all,
+    };
     Ok(PerSearch {
         breadth: searched(Search::Breadth, &[])?,
         r#continue: searched(Search::Continue, &["-continue"])?,
-        deepening: searched(Search::Deepening, &["-dfid", DFID_DEPTH])?,
+        deepening,
         simulate: walks(Search::Simulate, "-simulate")?,
         generate: walks(Search::Generate, "-generate")?,
     })

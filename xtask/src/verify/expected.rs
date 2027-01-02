@@ -154,6 +154,38 @@ pub const DOCUMENTED_TLC_BUGS: &[(&str, BugSource, TlcBug)] = {
             SimulationInitialProperty,
         ),
         ("InitPropError", IntegrationTest, SimulationInitialProperty),
+        (
+            "CfgOverrideDefinedProp",
+            IntegrationTest,
+            SimulationInitialProperty,
+        ),
+        (
+            "ConformInitError",
+            IntegrationTest,
+            SimulationInitialProperty,
+        ),
+        ("InitBadProp", IntegrationTest, SimulationInitialProperty),
+        ("LiveDiv", IntegrationTest, SimulationInitialProperty),
+        (
+            "LiveInitOrderError",
+            IntegrationTest,
+            SimulationInitialProperty,
+        ),
+        (
+            "LiveInitOrderFalse",
+            IntegrationTest,
+            SimulationInitialProperty,
+        ),
+        (
+            "LiveInitPropOrder",
+            IntegrationTest,
+            SimulationInitialProperty,
+        ),
+        (
+            "PropertiesInitial",
+            IntegrationTest,
+            SimulationInitialProperty,
+        ),
     ]
 };
 

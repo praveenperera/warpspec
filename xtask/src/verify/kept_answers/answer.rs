@@ -393,6 +393,8 @@ const MODEL_EXCEPTIONS: [&str; 3] = [
     "java.lang.RuntimeException",
     "util.Assert$TLCRuntimeException",
 ];
+/// What Java says of a null dereference, which TLC reports as an error of the model's operator
+const NULL_DEREFERENCE: &str = "Cannot invoke \"";
 static EXCEPTION: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?m)^The exception was an? (\S+)").expect("static regex"));
 
@@ -415,7 +417,9 @@ pub(super) fn of_tlc(exit: i32, stdout: &str, search: Search) -> Result<Tlc> {
     let output = tool_output(&QUOTED_FRAME.replace_all(stdout, ""))?;
     let first_error = output.messages.iter().find(|m| m.severity == 1);
     let exit = match VerdictExit::try_from(exit) {
-        Ok(exit) if exit != VerdictExit::GENERAL_ERROR => exit,
+        Ok(exit) if exit != VerdictExit::GENERAL_ERROR && !null_dereferenced(&output.messages) => {
+            exit
+        }
         _ if out_of_memory(&output.messages) => return Ok(Tlc::NotCaptured(Limit::Memory)),
         Ok(exit) if models_error(&output.messages, search) => exit,
         Ok(_) | Err(_) => {
@@ -506,13 +510,14 @@ fn first_failure(messages: &[ToolMessage], exit: VerdictExit) -> (Option<Failure
 }
 
 /// The failure a continued search exits for, and the messages from it on. TLC reports each
-/// violation it passes over, then the deadlock or error that ends the search
+/// violation and error it passes over, then the deadlock or error that ends the search
 fn last_failure(messages: &[ToolMessage], exit: VerdictExit) -> (Option<Failure>, &[ToolMessage]) {
     let ended = |failure: &Failure| match failure {
         Failure::Invariant(_) => false,
         Failure::Deadlock => exit == VerdictExit::DEADLOCK,
         Failure::Properties(_) => exit == VerdictExit::PROPERTY,
-        Failure::Error { .. } | Failure::Postcondition(_) | Failure::Possible(_) => true,
+        Failure::Error { .. } => exit != VerdictExit::DEADLOCK && exit != VerdictExit::PROPERTY,
+        Failure::Postcondition(_) | Failure::Possible(_) => true,
     };
     let last = messages.iter().enumerate().find_map(|(at, m)| {
         let failure = match named_failure(&m.text) {
@@ -542,7 +547,14 @@ fn models_error(messages: &[ToolMessage], search: Search) -> bool {
                     .captures(&m.text)
                     .is_some_and(|found| MODEL_EXCEPTIONS.contains(&&found[1]))
     });
-    !after_violation && !crashed && !first.text.contains(UNSUPPORTED)
+    !after_violation
+        && !crashed
+        && !null_dereferenced(messages)
+        && !first.text.contains(UNSUPPORTED)
+}
+
+fn null_dereferenced(messages: &[ToolMessage]) -> bool {
+    (messages.iter()).any(|m| m.text.lines().any(|l| l.starts_with(NULL_DEREFERENCE)))
 }
 
 fn out_of_memory(messages: &[ToolMessage]) -> bool {

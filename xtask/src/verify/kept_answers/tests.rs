@@ -1485,6 +1485,44 @@ fn a_continued_search_gives_the_failure_it_exits_for() {
 }
 
 #[test]
+fn a_continued_search_goes_on_after_an_error_where_it_exits_for_a_deadlock() {
+    let state = |x: u32| message(2217, 4, &format!("1: <Initial predicate>\nx = {x}"));
+    let output = started()
+        + &message(2280, 1, "In evaluation, the identifier x is undefined.")
+        + &state(0)
+        + &message(2114, 1, "Deadlock reached.")
+        + &state(1);
+    let failure = |exit| match of_tlc(exit, &output, Search::Continue).unwrap() {
+        Tlc::Answered(answer) => answer.failure,
+        other => panic!("no answer: {other:?}"),
+    };
+    assert_eq!(failure(11), Some(answer::Failure::Deadlock));
+    assert_eq!(
+        failure(75),
+        Some(answer::Failure::Error { invariant: None })
+    );
+}
+
+#[test]
+fn a_null_dereference_in_tlc_is_no_error_of_the_model() {
+    let output = started()
+        + &message(2105, 1, "Evaluating assumption line 10, col 8 failed.")
+        + &message(
+            2154,
+            0,
+            "Attempted to apply the operator overridden by the Java method\nCannot invoke \"tlc2.tool.IWorker.getLocalValue(int)\" because \"this.workers[i]\" is null",
+        );
+    let read = |exit| of_tlc(exit, &output, Search::Deepening).unwrap();
+    for exit in [10, 255] {
+        assert!(
+            matches!(read(exit), Tlc::NoAnswer { exit: found, .. } if found == exit),
+            "{:?}",
+            read(exit)
+        );
+    }
+}
+
+#[test]
 fn both_tools_name_a_failed_postcondition_alike() {
     for (text, kind, want) in [
         (
