@@ -549,6 +549,55 @@ Con == PrintT(<<"con", x>>)
     }
 }
 
+/// A temporal PROPERTY checked beside a Next that prints: Next raises on a later state, the
+/// PROPERTY raises on one, or a behavior breaks it. TLC prints again as it builds the behavior
+/// again, and as it looks for the cycle
+#[test]
+fn a_temporal_check_that_fails_later_prints_as_tlc_does() {
+    for (name, exit, counts, shown, from) in [
+        (
+            "PrintBeforeNextError",
+            255,
+            [4, 4, 4],
+            &["0", "1", "2", "3"][..],
+            &[0, 1, 2, 3, 0, 1, 2, 0, 1, 2, 3][..],
+        ),
+        (
+            "PrintBeforeAtomError",
+            76,
+            [4, 4, 4],
+            &["0", "1", "2", "3"],
+            &[0, 1, 2, 0, 1, 2, 2],
+        ),
+        (
+            "PrintBeforeLasso",
+            13,
+            [5, 6, 5],
+            &[],
+            &[0, 0, 1, 2, 3, 3, 4, 0, 1, 2],
+        ),
+    ] {
+        let lines: Vec<String> = from.iter().map(|x| format!("<<\"from\", {x}>>")).collect();
+        for backend in ["interp", AUTO_COLD, "jit"] {
+            let args = ["--cpu-backend", backend];
+            let (code, v) = report(&mut tier0(&arguments(&files(name), &args)));
+            let at = format!("{name} {backend}: {v}");
+            assert_eq!(code, Some(exit), "{at}");
+            assert_eq!(v["prints"], value!(lines), "{at}");
+            let trace: Vec<&str> = (v["trace"].as_array().into_iter().flatten())
+                .filter_map(|state| state["tla"]["x"].as_str())
+                .collect();
+            assert_eq!(trace, shown, "{at}");
+            let totals = (["stats", "stopped_bfs", "compiled_bfs"].iter())
+                .map(|field| &v[field])
+                .find(|totals| !totals.is_null())
+                .expect("the search's totals");
+            let given = ["distinct", "generated", "depth"].map(|k| totals[k].as_u64());
+            assert_eq!(given, counts.map(Some), "{at}");
+        }
+    }
+}
+
 /// A random walk counts its steps in a register that its second behavior goes on with, and prints
 /// between each step and its checks, the invariant's before the CONSTRAINT's even on a state that
 /// one prunes. TLC 2026.12.27 -simulate and -generate both generate 7 states in two behaviors of a
