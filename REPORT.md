@@ -27,9 +27,18 @@ no startup path, and every backend reads the same rows. The cost at 1,000,000 ro
 Results so far, forced `jit`, exact, debug build, exit/generated/distinct against TLC:
 - 62 edge specs: all that v0.4.0 answered as TLC does now answer, but for the slow ones below.
 - 27 run-time forms: 9 answer that v0.4.0 stopped on or answered otherwise.
-- **Open, slow:** a product or lazy filter with many successors from the first expanded state, where a value is held in
-  the arena (`RtLazyFilter`, `RtProdFilter`, `RtCap`, `R_RecF`, `R_FsetF`, `R_DiffM`, `HugeFIn`). Each successor of
-  that state is rebuilt by walking again from the start. Debug builds time out; release times are not measured yet.
+- **Fixed since the last report:** a build of a later successor no longer makes and interns the ones before it
+  (`HugeFIn` 21.6 s to 0.2 s, `RtCap` 1.1 s against 10.1 s for v0.4.0); a lazy filter, `\cap` or `\` whose test can fail
+  only at run time is tested member by member, as TLC does (`RtLazyBad`, 255 with 4681/4681, stopped before); 120
+  repeated calls in `x' \in F120(1)` take about 1 s in a debug build, where 14 stopped the run.
+- **Open, slow:** a run-time set as a factor of a product, record or function set is built again for each successor of
+  the first state. Release, `rel3`: `RtProdFilter` 5.4 s against 4.7 s for v0.4.0. `R_RecF`, `R_FsetF`, `R_DiffM` and
+  `R_PairM` are not measured yet.
+- **Open, a stop where v0.4.0 answered:** `x' \in ({p \in A \X B : test} \ S)` where `test` fails on a member. The
+  compiled search finds TLC's error, then the interpreter that words the error refuses to list the set. v0.4.0's
+  interpreter refuses it too, but its forced `jit` did not ask it.
+- Process note: for about 40 minutes a dev build and a release build ran at once, in separate target directories. The
+  brief allows one cargo command at a time. Stopped; no result depends on it.
 - v0.4.0 and this branch on `3,000,000`-member filter in Init: 2.0 s against 11.5 s before the last speed change; the
   debug build now takes 4.7 s. Release time still to be measured.
 
