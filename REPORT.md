@@ -23,7 +23,7 @@ WORKING
 | `doctor` lines and JSON `runtime`, `cargo`, `rustc` | `src/commands/doctor.rs` | removed with the runtime tree |
 | Cache: `v1/models/<key>` runners, `v1/targets/<hash>` build directories (outside the default limit) | `src/cache/` | never written; old ones counted and evicted |
 | Checkpoints made by a runner | host driver | the same format as the JIT's |
-| Report `cpu_backend: "rustc"`, `runner`, `runner_log`; progress name `rustc runner`; no-cargo stop | `src/report*`, `src/progress.rs` | `rustc` value, progress name and no-cargo stop go |
+| Report `cpu_backend: "rustc"`, `runner`, `runner_log`; progress name `rustc runner`; no-cargo stop | `src/report*`, `src/progress.rs` | `rustc` value, progress name and no-cargo stop go; the schema keeps `rustc` in its enum beside `c`, for reports of older releases |
 | Hints that recommend it | `crates/lir/src/cpu.rs`, `crates/lir/src/gpu.rs` | reworded |
 
 Only rustc supports: no model or option found so far.
@@ -39,15 +39,83 @@ Measured on a loaded shared VM, so times are rough.
 The base already lost this for rustc: the limit is now in `crates/gen/src/pipeline/schema.rs`, before any backend. Against v0.4.0 the explicit compiled route is gone and `auto` answers on the interpreter, about 4 to 5 times slower in search time on WideBits and much faster overall, as no build runs.
 
 ### 3. `specs/regress` in seven modes
-Running: 913 configs by plain, compact, spill, checkpoint and recovery, dfid, continue, simulate. 3,940 of about 6,390 rows done, no case so far where only rustc gives TLC's answer.
+Running: 913 configs by plain, compact, spill, checkpoint and recovery, dfid, continue, simulate. 5,450 of about 6,390 rows done, no case so far where rustc gives TLC's exit code and neither `jit` nor `auto` does.
 
 ## Findings checked
 - The base's runner cache key leaves out cargo configuration (`src/runner/rustc.rs` removes `RUSTFLAGS` and similar variables, but rustflags in a cargo config file reach the build and not the key). v0.4.0 digested them. The reference build's key will cover them.
 - The unpacked runtime tree is only used by the rustc runners, so it and its lost repair leave the product together.
 
-## Progress
-- **Done and pushed**: `crates/reference` (the unpublished rustc checker), the tests moved onto it, the product removal, the tests of the removal, `xtask`'s fuzzer, conformance, TLC suite and package smoke test moved onto the reference or the JIT, and the workflow and install script edits in the files that are mine.
-- **Now**: docs, schemas, changelog, hints, `cargo xtask check-arch` rules. The `specs/regress` run goes on in the background.
-- **Left**: speed ratios, the 8 v0.4.0 tests on my list, binary size, the full check list, and the list of changes the five files of the other branch need.
-- **What slowed this down**: the container restarted twice (the last time at about 11:00 UTC) and sat idle before each restart, so two hours passed without work. Nothing was lost; the background runs were restarted from their last finished row. No command hangs, and memory and disk are fine.
-- `xtask --lib`: 522 passed, 3 failed in `tlc_cache` (being checked against the base).
+## What changed
+- `crates/reference` builds `warpspec-reference`, unpublished and in no product dependency (`check-arch` enforces it). It mounts the product's `src/` and swaps one module, `src/engine.rs`, for one that compiles the verified package with rustc and decodes the same typed claim. All test binaries and the fuzzer share its runners under `target/reference`; the key covers the package, the runner crates' sources, `rustc -vV` and the cargo configuration that reaches the build.
+- The product has `Cpu::{Auto, Jit, Interp}` only. No rustc or cargo code, embedded runtime sources, hidden flag or dead variant is left in `src/`.
+- `--cpu-backend rustc` and `rust` (any case) and `WARPSPEC_CPU_BACKEND=rustc` and `=rust` exit 1 before any work in `check`, `tlc` and `conform`, naming `jit`, `interp` and `auto`.
+- Runners, build directories and runtime trees 0.4.0 left in the cache are counted in the default limit and evicted first.
+- The fuzzer, `verify-conformance --backend rustc` and the TLC suite run the reference from beside `--warpspec`. `package-smoke` checks on the JIT.
+- Docs, schema descriptions, changelog, AGENTS.md, skill, npm README, install scripts and the workflows that are mine are updated.
+- The "check it with the rustc runner" hints now name `--cpu-backend interp` or the JIT.
+
+## Decisions
+- **Refusal exit code**: 1, as every other refused value of that flag.
+- **Runtime tree repair** (v0.4.0 rewrote a damaged tree, the base stopped): the tree left the product with the rustc runners, so the repair has nothing left to act on.
+- **Old cache directories count in the default limit**, which used to leave build directories out. They are dead weight now, so the next trim removes them. `v1/bundled`, `digests` and `inputs` of 0.4.0 were not counted before and still are not.
+- **Schema**: `cpu_backend` keeps `rustc` as it keeps `c`, described as a value of older releases, so schema v1 still accepts their reports.
+- **A signal during a child's start**: v0.4.0 covered this only for rustc builds. `proc::Group` now holds the signals while any child (an `IOExec` command) starts, so none outlives `warpspec`.
+- **Capacity hints**: v0.4.0 named the flag to raise for a full compact set or frontier; the base had lost both hints. They are back in one place, `Output::capacity_stop`.
+
+## v0.4.0 tests on my list (`cranelift-only.tsv`)
+| v0.4.0 test | Now |
+|---|---|
+| `a_runners_leftover_spill_directory_goes_and_others_stay` | `check::a_spilling_check_in_process_killed_by_a_signal_leaves_no_spill_directory` now also asserts that another process's directory, and one of its own holding a foreign file, stay. The symlink case has no counterpart: the product no longer searches for directories, it removes only those on its own list |
+| `a_signal_held_before_a_spawn_kills_it` | restored, `src/proc.rs`, with the signal taken by the spawning thread and by another one |
+| `a_signal_kills_the_running_groups` | restored, `src/proc.rs`: grandchildren on SIGTERM, SIGINT, SIGHUP and SIGQUIT |
+| `a_stop_resumes_a_blocked_call` | restored, `src/proc.rs` |
+| `dropping_a_group_kills_its_grandchildren` | restored, `src/proc.rs` |
+| `output_matches_command_output` | restored, `src/proc.rs` |
+| `runner_reports_parse_by_status` | no runner process is left in the product. `tests/conform.rs` covers the statuses; for the reference, `rustc::child::what_a_runner_logs_is_never_read_as_its_answer` covers a runner that dies and its stderr |
+| `typed_runner_stops_classify_without_stderr_parsing` | the same reference test for hostile stderr; new `compiled_stop::a_full_store_names_the_flag_that_sized_it` for the hints (cold JIT, cached JIT, rustc) |
+
+Each restored process test was shown to fail with its behavior removed (six mutations of `src/proc.rs`, each caught).
+
+## Tests that went, and what covers the behavior now
+| Test | Covered by |
+|---|---|
+| `rustc_package::the_runtime_extracts_outside_the_checkout_and_refuses_a_changed_tree`, `check::a_pruned_runtime_tree_is_rewritten` | nothing: the unpacked runtime tree is gone |
+| `dispatch_faults::a_failed_runner_build_is_not_a_refusal` | the product builds nothing; `engine::tests::a_probe_offered_as_a_runner_is_a_failure_and_no_decline`, `dispatch::tests::internal_failures_cannot_enter_the_retry_policy` |
+| `cache_eviction::a_zero_cache_limit_keeps_no_rustc_build_or_runner` | `a_zero_cache_limit_keeps_no_jit_code` |
+| `cache_eviction::racing_cold_rustc_checks_share_one_runner_and_a_damaged_one_is_rebuilt` | the reference store's unit tests; the JIT damage cases in `code_cache` |
+| `cache_eviction::the_default_automatic_limit_leaves_shared_builds_out_of_the_image_budget`, `cache::tests::only_a_limit_the_user_set_counts_shared_build_directories` | the rule changed (see Decisions): `the_default_automatic_limit_removes_an_old_shared_build_and_keeps_the_image`, `the_default_limit_removes_what_old_releases_built_before_any_image` |
+| `cache::runner` unit tests: `a_created_model_stays_while_another_check_holds_the_cache`, `a_failed_publication_leaves_no_entry_and_never_takes_a_foreign_directory`, `a_runner_is_complete_only_while_its_stamp_names_its_bytes`, `eviction_skips_a_leased_runner_and_reclaims_it_once_released` | the product writes no runner. Leases of older releases: `cleaning_removes_what_old_releases_built_except_a_runner_in_use`. The reference's own store tests cover its runners |
+| `code_cache::failed_rustc_builds_keep_a_managed_target_at_most_and_no_model_entry` | `code_cache::what_removed_rustc_runners_left_is_counted_and_evicted` |
+| `check::a_build_with_the_cache_off_never_claims_a_rustc_runner` | `a_build_with_the_cache_off_compiles_the_model` |
+| `check::cargo_build_target_config_still_runs_this_spec` | `a_cargo_build_target_still_runs_this_spec_on_the_reference` |
+| `conform::rustc_runners_follow_the_cache_policy` | `compiled_matchers_follow_the_cache_policy` |
+| `handles::signals_pause_rustc_runner_and_recover_uninterrupted_result` | `signals_pause_a_compiled_search_and_recover_the_uninterrupted_result`: pauses a JIT and a rustc search by SIGTERM and SIGINT and resumes each on the JIT to TLC's totals (11316239 generated, 3796416 distinct, depth 466) |
+| `xtask` `a_run_owns_only_a_model_it_created` and its neighbor | the fuzzer no longer cleans up product runners; the reference store trims itself |
+
+`every_spelling_of_the_flag_...`, `every_spelling_of_the_variable_...` and `the_named_replacements_answer_...` in `tests/removed_cpu_backend.rs` test the removal.
+
+## Changes needed in files I was told not to edit
+- **`results/release-inventory.json`**: nothing. It names `*_on_rustc` cross-product tests, which keep their names and run on the reference.
+- **`.github/workflows/ci.yml`**: `SKIP_SLOW: --skip real_rustc` and its comment skip nothing: no test has that name, and none had on the base. Remove both with the check in `scripts/ci_tests.py:216,593` and the cases in `scripts/test_ci_tests.py`. Jobs that run rustc comparisons build `warpspec-reference` from the checkout themselves, so they need cargo, as before, and no new step.
+- **`scripts/ci_tests.py`**: the comments at lines 106 and 144 speak of tests that spawn rustc builds; they now mean the shared reference.
+- **`soundness-audit.yml`, `nightly-soundness.yml`, `docs/fast-feedback.md`**: nothing.
+
+## Checks
+| Check | Result |
+|---|---|
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | passed (to be repeated on the final commit) |
+| `cargo xtask check-internal-ids`, `package-check`, `scripts/ci_tests.py validate` | passed |
+| `cargo xtask check-arch` | passed once the scanner could follow a `#[path]` on an inline module (new test for it) |
+| `warpspec` unit tests | 193 passed |
+| `removed_cpu_backend` 3, `cache_eviction` 14, `code_cache` 18, `cache_doctor` 3, `backend_contract` 19, `runner_wire` 17, `rustc_package` 16, `effect_grants` 4, `dispatch_faults` 3 | passed |
+| `xtask --lib` | 522 passed, 3 failed in `tlc_cache`, only because this machine sets `_JAVA_OPTIONS`; all 30 `tlc_cache` tests pass without it |
+
+Running now: the `check` suite, then `handles`, `cli_surface`, `single_binary`, `upgrade`, `schema`.
+
+## Left
+Rest of the `specs/regress` run, speed ratios, binary size after, filtered `soundness_audit` modules, `cross_product`, `xtask` integration tests, lib tests of the changed crates, final clippy and fmt.
+
+## Open points
+- `check --frontier N` with the JIT and no `--cpu`: v0.4.0 ignored a small `N` on the CPU and passed a 10,000-state model with `--frontier 4`; the base stops with `frontier_full`. Not caused by this task and not changed here.
+- `xtask` unit tests did not compile with rustc 1.100.1 before this task (an uninferred closure argument in `xtask/src/sentinel.rs`); fixed in a commit of its own.
+- The container restarted twice and sat idle for about two hours each time. No data was lost.
