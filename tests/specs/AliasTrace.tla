@@ -5,7 +5,7 @@ EXTENDS Naturals, Sequences, TLC
 VARIABLES pc, count, log, secret
 
 Init == pc = "start" /\ count = 0 /\ log = <<>> /\ secret = 7
-Bump == Len(log) < 3 /\ pc' = "busy" /\ count' = count + 1 /\ log' = Append(log, count) /\ UNCHANGED secret
+Bump == Len(log) < 3 /\ pc' = "busy" /\ count' = count + 2 /\ log' = Append(log, count) /\ UNCHANGED secret
 Drop == count > 0 /\ pc' = "idle" /\ count' = count - 1 /\ log' = log /\ secret' = secret - 1
 Next == Bump \/ Drop
 Small == count < 3
