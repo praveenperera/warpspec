@@ -853,11 +853,10 @@ fn admission(
 ) -> Result<(), DeclineReason> {
     let startup = &input.startup;
     let mut consts = std::collections::BTreeSet::new();
-    each_reached(input, graph, &mut |_, e| match &e.kind {
-        ExprKind::Const(c) => {
+    each_reached(input, graph, &mut |_, e| {
+        if let ExprKind::Const(c) = &e.kind {
             consts.insert(*c);
         }
-        _ => {}
     });
     for c in consts {
         if let Some(Err(err)) = startup.cfg.get(c.index()) {

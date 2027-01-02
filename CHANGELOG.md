@@ -63,6 +63,7 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 - In a step, `x' \subseteq S` with `x'` already assigned fails as TLC's membership test in `SUBSET S` does.
 - A recursive function that reads the state only through an operator argument, such as `f[i \in {0, 1}] == IF i = 0 THEN App(LAMBDA n : x) ELSE f[i - 1]`, keeps no state. An entry that reads the state is an evaluation error (exit 75).
 - A `PROPERTY` that folds to `FALSE`, such as `IF FALSE THEN <>FALSE ELSE FALSE`, is violated on the first state with exit 12. One that is a state predicate but no Boolean, such as `x + 1`, exits 75 and names the conjunct.
+- `--cpu-backend interp` answers an invariant that is no Boolean on a successor the `CONSTRAINT` leaves out with TLC's error and exit 75. It stopped with exit 1 before.
 - Temporal properties with deeply nested `~>` and `[]<>` start without a long expansion before `Init`.
 - `--dfid` starts each depth with fresh worker registers, and when TLC repeats a step to locate an error, the first failed check on replay determines the exit code. The trace still ends at the original error. An error on an initial state that TLC's second pass over `Init` misses stops the check with exit 1, where TLC exits 0.
 - With `--continue`, checks report invariant violations in discovery order and stop at the first deadlock or error in TLC's order.
