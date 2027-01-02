@@ -1,5 +1,5 @@
-//! Membership in unions of many sets, and of record sets whose records have different fields,
-//! with TLC's counts and errors
+//! Unions of many sets, and of record sets whose records have different fields: membership in
+//! them and states that hold their members, with TLC's counts and errors
 
 #[path = "support/harness.rs"]
 mod harness;
@@ -92,4 +92,47 @@ fn a_union_of_many_record_sets_tests_the_shape() {
         forty(other, &["[b : STRING]", "[a : Nat]", "[b : Nat]"])
     );
     answers("FieldOfAnotherKind", &inv, 76, (2, 2, 2));
+}
+
+/// Records of four shapes with values of one shape that differ only in an optional field
+#[test]
+fn a_listed_record_keeps_its_fields_and_shape() {
+    let tmp = tempfile::tempdir().unwrap();
+    let spec = tmp.path().join("Shapes.tla");
+    let body = r#"---- MODULE Shapes ----
+EXTENDS Integers, TLC
+CONSTANTS a, b
+Procs == {a, b}
+Msg == [who : Procs, n : 0..1] \cup [who : Procs, n : 0..1, f : {{}, {1}}]
+  \cup [who : Procs, n : 0..1, g : {"s", "t"}]
+  \cup [who : Procs, n : 0..1, f : {{}, {1}}, g : {"s", "t"}]
+VARIABLES m, k
+Init == m = [who |-> a, n |-> 0] /\ k = 0
+Next == k < 2 /\ k' = k + 1 /\ \E q \in Msg : q # m /\ m' = q
+TypeOK == m \in Msg
+Inv == ~(k = 2 /\ "f" \in DOMAIN m /\ m.f = {1} /\ m.n = 1)
+Perms == Permutations(Procs)
+====
+"#;
+    std::fs::write(&spec, body).unwrap();
+    let spec = spec.to_str().unwrap();
+    for (symmetry, inv, exit, want) in [
+        ("", "TypeOK", 0, (72, 1261, 3)),
+        ("SYMMETRY Perms\n", "TypeOK", 0, (37, 666, 3)),
+        ("", "Inv", 12, (43, 43, 3)),
+    ] {
+        let cfg = tmp.path().join("Shapes.cfg");
+        let text = format!(
+            "CONSTANTS a = a\n b = b\nINIT Init\nNEXT Next\nINVARIANT {inv}\n\
+             CHECK_DEADLOCK FALSE\n{symmetry}"
+        );
+        std::fs::write(cfg, text).unwrap();
+        for backend in ["interp", "jit"] {
+            let args = ["check", spec, "--cpu", "--json", "--threads", "1"];
+            let v = json(&run(&[&args[..], &["--cpu-backend", backend]].concat()));
+            let at = format!("{inv} {symmetry:?} on {backend}");
+            assert_eq!(v["exit_code"], exit, "{at}: {v}");
+            assert_eq!(counts(&v), want, "{at}: {v}");
+        }
+    }
 }

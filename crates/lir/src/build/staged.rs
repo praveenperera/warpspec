@@ -598,6 +598,20 @@ impl StagedVal {
         })
     }
 
+    /// Part `index` of a tuple written out here, without its other parts, and the field of any
+    /// other value
+    pub fn part(&self, index: u32) -> BuildResult<Self> {
+        if let ExprKind::Tuple(parts) = &self.expr.kind
+            && let Some(part) = parts.get(index as usize)
+        {
+            return Ok(Self {
+                expr: part.clone(),
+                owner: self.owner,
+            });
+        }
+        self.clone().field(index)
+    }
+
     /// Constructs a checked call to a runtime/visitor [`HostFn`].
     pub fn host(f: HostFn, args: Vec<StagedVal>) -> BuildResult<Self> {
         let (param_tys, ret_ty) = f.sig();

@@ -269,7 +269,7 @@ pub fn eq(
 }
 
 /// The row of the variant `x` builds, none where only a run knows it
-fn built_row(x: &StagedVal) -> Option<usize> {
+pub(super) fn built_row(x: &StagedVal) -> Option<usize> {
     let ExprKind::Tuple(parts) = &x.as_expr().kind else {
         return None;
     };
@@ -280,7 +280,8 @@ fn built_row(x: &StagedVal) -> Option<usize> {
 }
 
 /// [`eq`] of two variants, one of them built in `row`. The payloads of the other rows are zero
-/// in both wherever the rows match, so only that of `row` is read
+/// in both wherever the rows match, so only that of `row` is read, and a built side writes out
+/// no other
 fn eq_row(
     b: &mut BlockBuilder<'_, '_>,
     rows: &[Rep],
@@ -289,9 +290,12 @@ fn eq_row(
     y: &StagedVal,
     u: &Universes,
 ) -> BuildResult<StagedVal> {
-    let x = b.share("left", x.clone())?;
-    let y = b.share("right", y.clone())?;
-    let same = b.let_val("same", x.clone().field(0)?.eq(y.clone().field(0)?)?)?;
+    let mut side = |name, v: &StagedVal| match built_row(v) {
+        Some(_) => Ok(v.clone()),
+        None => b.share(name, v.clone()),
+    };
+    let (x, y) = (side("left", x)?, side("right", y)?);
+    let same = b.let_val("same", x.part(0)?.eq(y.part(0)?)?)?;
     let Some(payload) = rows.get(row) else {
         return Err(BuildError::InvalidLayout(format!(
             "a variant built in row {row}"
@@ -299,7 +303,7 @@ fn eq_row(
     };
     let at = index(row + 1)?;
     b.if_then(same.get(), |b| {
-        let equal = eq(b, payload, &x.field(at)?, &y.field(at)?, u)?;
+        let equal = eq(b, payload, &x.part(at)?, &y.part(at)?, u)?;
         b.assign_local(&same, equal)
     })?;
     Ok(same.get())

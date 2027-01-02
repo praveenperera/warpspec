@@ -22,7 +22,7 @@ mod write;
 
 use std::collections::BTreeMap;
 
-use coding::EnumValues;
+use coding::{Coding, EnumValues};
 use plan::Fields;
 use runs::packed_seq_runs;
 use warpspec_lir::build::state::{Leaf, read, write};
@@ -212,6 +212,8 @@ impl Field {
                         .map(|f| f.effective_leaves(r, u))
                         .sum::<usize>()
             }
+            // each value is a test where the code of one has to be searched for
+            (Field::Enum { values, .. }, r) if Coding::of(values, r, u).is_none() => values.len(),
             _ => self.leaves(),
         }
     }

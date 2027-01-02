@@ -5,8 +5,9 @@ use warpspec_lir::build::{BlockBuilder, BuildResult, StagedVal};
 use warpspec_lir::ir::{Int, Ty};
 use warpspec_value::canon::{CanonValue, Node};
 
+use super::super::compare::built_row;
 use super::super::mask;
-use super::super::rep::{Rep, Universes};
+use super::super::rep::{Rep, Universes, index};
 use super::super::stop::LR;
 use super::super::walk::u64v;
 use super::Field;
@@ -105,13 +106,13 @@ impl Field {
                     });
                 }
                 let idx = b.share("index", raw(leaf)?)?;
-                let mut acc = konst(r, &values.last, u)?;
-                for (i, v) in values.init.iter().enumerate().rev() {
-                    let k = konst(r, v, u)?;
-                    acc = StagedVal::select(idx.clone().eq(StagedVal::u64(i as u64))?, k, acc)?;
-                    acc = b.share("decoded", acc)?;
+                let listed = (values.all().enumerate())
+                    .map(|(i, v)| Ok((i as u64, konst(r, v, u)?)))
+                    .collect::<LR<Vec<_>>>()?;
+                match r {
+                    Rep::Variants(rows) => listed_variant(b, &idx, &listed, rows, u)?,
+                    _ => chosen(b, &idx, listed, None)?,
                 }
-                acc
             }
             (Field::BitSet { leaves, universe }, Rep::Set(_) | Rep::Mask(_)) => {
                 let mut held = Vec::with_capacity(leaves.len());
@@ -277,4 +278,47 @@ impl Field {
             _ => return unmatched(),
         })
     }
+}
+
+/// The value of `listed` whose code is `idx`. A code of none of them has the value `other`, and
+/// without one the last, which every code but the others' then names
+fn chosen(
+    b: &mut BlockBuilder<'_, '_>,
+    idx: &StagedVal,
+    mut listed: Vec<(u64, StagedVal)>,
+    other: Option<StagedVal>,
+) -> LR<StagedVal> {
+    let Some(mut acc) = other.or_else(|| listed.pop().map(|(_, v)| v)) else {
+        return unmatched();
+    };
+    for (i, v) in listed.into_iter().rev() {
+        acc = StagedVal::select(idx.clone().eq(u64v(i))?, v, acc)?;
+        acc = b.share("decoded", acc)?;
+    }
+    Ok(acc)
+}
+
+/// [`chosen`] of records of several shapes. Each shape's part is chosen among the values of that
+/// shape, so no value writes out the parts of the others
+fn listed_variant(
+    b: &mut BlockBuilder<'_, '_>,
+    idx: &StagedVal,
+    listed: &[(u64, StagedVal)],
+    rows: &[Rep],
+    u: &Universes,
+) -> LR<StagedVal> {
+    let mut of_row = vec![Vec::new(); rows.len()];
+    let mut tags = Vec::with_capacity(listed.len());
+    for (i, v) in listed {
+        let Some(row) = built_row(v).filter(|row| *row < rows.len()) else {
+            return unmatched();
+        };
+        tags.push((*i, v.part(0)?));
+        of_row[row].push((*i, v.part(index(row + 1)?)?));
+    }
+    let mut parts = vec![chosen(b, idx, tags, None)?];
+    for (row, values) in rows.iter().zip(of_row) {
+        parts.push(chosen(b, idx, values, Some(row.zero(u)?))?);
+    }
+    Ok(StagedVal::tuple(parts))
 }

@@ -7805,13 +7805,6 @@ fn symmetry_nested_values_and_liveness_match_tlc() {
                 "--json",
             ]);
             let v = json(&o);
-            // their shapes are sets of functions no compiled backend lists
-            if backend == "jit" && matches!(spec, "SymShapes" | "SymShapeSet") {
-                let why = ("generation", "an infinite set as a value");
-                assert_stopped(spec, &o, &v, why);
-                assert_eq!(v["error"]["reason"], "unsupported", "{spec}: {v}");
-                continue;
-            }
             assert_eq!(o.status.code(), Some(0), "{spec} {backend}: {v}");
             match backend {
                 "interp" | "jit" => assert_eq!(v["cpu_backend"], backend, "{spec} {backend}: {v}"),
