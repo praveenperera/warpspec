@@ -28,6 +28,9 @@ pub(crate) struct FormScope<'v> {
     /// Unprimed variables are read from a state TLC fingerprinted whole, which converts
     /// every function and normalizes every enumeration it stores
     pub(super) fingerprinted: bool,
+    /// Whether the fingerprint also listed every filter in such a state. Comparing the state
+    /// with its permutations stops at the first variable that differs, and reaches no later one
+    pub(super) converted: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -49,12 +52,14 @@ impl<'v> FormScope<'v> {
             target,
             slots: Slots::Stored,
             fingerprinted: false,
+            converted: false,
         }
     }
 
-    pub(crate) fn fingerprinted(self, fingerprinted: bool) -> Self {
+    pub(crate) fn fingerprinted(self, fingerprinted: bool, symmetry: bool) -> Self {
         Self {
             fingerprinted,
+            converted: fingerprinted && !symmetry,
             ..self
         }
     }
@@ -84,6 +89,16 @@ impl<'v> FormScope<'v> {
         {
             return true;
         }
+        let asked = match asked {
+            // the value may not have been in a fingerprinted state yet
+            Asked::Listable
+                if self.fingerprinted
+                    && (primed || !self.converted || matches!(self.slots, Slots::Primed(_))) =>
+            {
+                Asked::Computed
+            }
+            asked => asked,
+        };
         match self.slots {
             Slots::Witness(_) if !primed => self.stored.holds(v, asked),
             Slots::Stored => self.stored.holds(v, asked),
@@ -139,6 +154,17 @@ impl<'v> FormScope<'v> {
         frames: &F,
     ) -> bool {
         Forms::new(input, self, None, Asked::EnumSets).settled(e, frames, DEPTH)
+    }
+
+    /// Whether TLC tests a member against the members of `e`, which it listed when it
+    /// fingerprinted the state `e` is read from
+    pub(super) fn lists_kept<'a, F: ShapeFrames<'a>>(
+        self,
+        input: &'a CompilerInput<'a>,
+        e: &'a Expr,
+        frames: &F,
+    ) -> bool {
+        self.converted && Forms::new(input, self, None, Asked::Listable).settled(e, frames, DEPTH)
     }
 
     pub(crate) fn empty_reduces<'a, F: ShapeFrames<'a>>(

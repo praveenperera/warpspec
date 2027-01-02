@@ -80,6 +80,9 @@ pub(crate) enum SetForm<'a, F> {
         pred: &'a Expr,
         frames: F,
     },
+    /// A set read from a state TLC fingerprinted, which listed it where it was a filter: a member
+    /// is tested against its members, though the set still combines as TLC built it
+    Converted { expr: &'a Expr, frames: F },
     /// A fresh composite expression whose membership errors wrap module faults as core errors
     Sourced(Box<SetForm<'a, F>>),
     /// A `UNION` over an enumeration of finite function/product sets evaluated as a doubtful value
@@ -96,7 +99,9 @@ impl<'a, F> SetForm<'a, F> {
     /// Whether testing membership in this form may enter a powerset or an opaque non-reducible set
     pub(crate) fn tests_subsets(&self) -> bool {
         match self {
-            Self::Nat | Self::Int | Self::Strings | Self::Interval(..) => false,
+            Self::Nat | Self::Int | Self::Strings | Self::Interval(..) | Self::Converted { .. } => {
+                false
+            }
             Self::SharedDomain | Self::Subset(_) | Self::BigUnionProduct { .. } => true,
             Self::Sequences(base) | Self::Sourced(base) => base.tests_subsets(),
             Self::FuncSet(d, r) | Self::Intersect(d, r) | Self::Difference(d, r) => {
@@ -129,6 +134,7 @@ impl<'a, F> SetForm<'a, F> {
             Self::SharedDomain | Self::Nat | Self::Int | Self::Strings => {}
             Self::Interval(_, _, frames)
             | Self::BigUnionProduct { frames, .. }
+            | Self::Converted { frames, .. }
             | Self::Value { frames, .. } => f(frames),
             Self::Sequences(inner) | Self::Subset(inner) | Self::Sourced(inner) => {
                 inner.for_each_frame(f);
@@ -289,6 +295,9 @@ enum Asked {
     EmptyReduced,
     /// TLC computed every set in it when it built the value
     Computed,
+    /// [`Asked::Computed`], but for filters, which TLC lists when it fingerprints a state that
+    /// holds the value. A read of a state it has not fingerprinted may still find one unlisted
+    Listable,
     /// [`Asked::Computed`], and it computed the domain of every function in it and every set
     /// in a key
     Keyed,
@@ -322,6 +331,7 @@ pub(crate) struct VarForms<T = Holders> {
     few_repeats: T,
     empty_reduced: T,
     computed: T,
+    listable: T,
     keyed: T,
     built: T,
     graph: T,
@@ -340,6 +350,7 @@ impl<T> VarForms<T> {
             few_repeats: f(Asked::FewRepeats),
             empty_reduced: f(Asked::EmptyReduced),
             computed: f(Asked::Computed),
+            listable: f(Asked::Listable),
             keyed: f(Asked::Keyed),
             built: f(Asked::Built),
             graph: f(Asked::Graph),
@@ -358,6 +369,7 @@ impl<T> VarForms<T> {
             Asked::FewRepeats => &self.few_repeats,
             Asked::EmptyReduced => &self.empty_reduced,
             Asked::Computed => &self.computed,
+            Asked::Listable => &self.listable,
             Asked::Keyed => &self.keyed,
             Asked::Built => &self.built,
             Asked::Graph => &self.graph,
@@ -711,6 +723,9 @@ impl<'a, 'v> Forms<'a, 'v> {
         use BuiltinId as B;
         let value = |expr: &'a Expr, at: F| {
             let class = self.class(expr, &at, depth);
+            if class.reduces() != Some(true) && self.vars.lists_kept(self.input, expr, &at) {
+                return SetForm::Converted { expr, frames: at };
+            }
             SetForm::Value {
                 expr,
                 frames: at,
@@ -745,6 +760,9 @@ impl<'a, 'v> Forms<'a, 'v> {
                 }
                 _ => value(e, frames.clone()),
             },
+            ExprKind::Var(_) if self.vars.lists_kept(self.input, e, frames) => {
+                value(e, frames.clone())
+            }
             ExprKind::Var(v) => match self.frozen.and_then(|f| f.init_expr(*v)) {
                 Some(rhs) if !effects.at(rhs.id()).any() => {
                     // a frozen state variable was built in Init and carries no replay source

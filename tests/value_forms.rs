@@ -135,3 +135,51 @@ Later(v, w) == v' = w",
         },
     ]);
 }
+
+/// TLC lists a filter to fingerprint the state that holds it, so a later state tests its members
+/// and never the product it filters, whose parts `"a"` cannot be compared with
+#[test]
+fn a_filter_in_a_state_is_tested_by_its_members_once_fingerprinted() {
+    models(&[
+        Model {
+            name: "Stored",
+            defs: "",
+            init: r"s = {p \in (1..2) \X (1..2) : p[1] = n + 4}",
+            next: r"s' = {p \in (1..2) \X (1..2) : p[1] = n + 4}",
+            test: r#"<<1, "a">> \in s"#,
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (2, 4, 1)),
+        },
+        Model {
+            name: "Kept",
+            defs: "",
+            init: r"s = {p \in (1..2) \X (1..2) : p[1] = 5}",
+            next: "s' = s",
+            test: r#"<<1, "a">> \in s"#,
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (2, 4, 1)),
+        },
+        Model {
+            name: "Held",
+            defs: "",
+            init: r"s = [k |-> <<{p \in (1..2) \X (1..2) : p[1] = n + 4}>>]",
+            next: r"s' = [k |-> <<{p \in (1..2) \X (1..2) : p[1] = n + 4}>>]",
+            test: r#"<<1, "a">> \in s.k[1]"#,
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (2, 4, 1)),
+        },
+        Model {
+            name: "Partly",
+            defs: "",
+            init: r"s = {p \in (1..2) \X (1..2) : p[1] = n}",
+            next: r"s' = {p \in (1..2) \X (1..2) : p[1] = n}",
+            test: r"<<n, 1>> \in s",
+            inv: "n > 0",
+            cfg: "",
+            want: (0, (6, 8, 3)),
+        },
+    ]);
+}

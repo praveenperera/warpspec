@@ -279,6 +279,7 @@ impl<'a> Scan<'a, '_> {
                 Asked::Graph,
                 Asked::WholeKey,
                 Asked::Computed,
+                Asked::Listable,
                 Asked::Tuples,
             ] {
                 changed |= self.refine(asked, &mut forms);
@@ -340,6 +341,7 @@ impl<'a> Scan<'a, '_> {
             Asked::FewRepeats => &mut all.few_repeats,
             Asked::EmptyReduced => &mut all.empty_reduced,
             Asked::Computed => &mut all.computed,
+            Asked::Listable => &mut all.listable,
             Asked::Keyed => &mut all.keyed,
             Asked::Built => &mut all.built,
             Asked::Graph => &mut all.graph,

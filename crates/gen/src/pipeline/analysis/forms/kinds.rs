@@ -534,7 +534,9 @@ impl<'a, 'v> Forms<'a, 'v> {
                 self.vars
                     .holds(VarId::from_index(f.slot as usize), true, self.asked)
             }
-            ExprKind::Prime(x) if matches!(self.vars.slots, Slots::Stored) => of(x),
+            ExprKind::Prime(x) if matches!(self.vars.slots, Slots::Stored) => {
+                self.in_successor(|s| s.settled(x, frames, next))
+            }
             ExprKind::Local(slot) => match frames.graph_origin(*slot) {
                 Origin::Functionless => true,
                 Origin::Parameter(body, i) => !self.holders().lost.contains(&(body, i)),

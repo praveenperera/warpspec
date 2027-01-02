@@ -37,6 +37,22 @@ impl<'a, 'v> Forms<'a, 'v> {
         res
     }
 
+    /// Asks of a value read from the successor, which TLC may not have fingerprinted yet
+    pub(super) fn in_successor(&self, query: impl FnOnce(&Self) -> bool) -> bool {
+        let forms = Forms {
+            vars: self.vars.fingerprinted(false, false),
+            asked: match self.asked {
+                Asked::Listable if self.vars.fingerprinted => Asked::Computed,
+                asked => asked,
+            },
+            steps: Cell::new(self.steps.get()),
+            ..*self
+        };
+        let result = query(&forms);
+        self.steps.set(forms.steps.get());
+        result
+    }
+
     /// A member or subset may be settled even if its enclosing set is lazy
     pub(super) fn given<F: ShapeFrames<'a>>(&self, given: Given, e: &'a Expr, frames: &F) -> bool {
         if matches!(given, Given::Part) && matches!(self.asked, Asked::Graph | Asked::WholeKey) {
@@ -101,11 +117,15 @@ impl<'a, 'v> Forms<'a, 'v> {
                         | Asked::FewRepeats
                         | Asked::EmptyReduced
                         | Asked::Computed
+                        | Asked::Listable
                         | Asked::Keyed
                         | Asked::Tuples
                 ),
                 ConstantForm::Unknown => {
-                    matches!(self.asked, Asked::Computed | Asked::Keyed | Asked::Tuples)
+                    matches!(
+                        self.asked,
+                        Asked::Computed | Asked::Listable | Asked::Keyed | Asked::Tuples
+                    )
                 }
             },
             ExprKind::Local(slot) => match if built {
@@ -119,7 +139,7 @@ impl<'a, 'v> Forms<'a, 'v> {
                 Origin::Settled => !(built || tuples || listed || enum_sets || non_interval),
                 Origin::Constant(props) => match self.asked {
                     Asked::Unique | Asked::FewRepeats | Asked::EmptyReduced => props.enum_sets,
-                    Asked::Computed | Asked::Keyed => true,
+                    Asked::Computed | Asked::Listable | Asked::Keyed => true,
                     // a captured scalar cannot contain a lambda
                     Asked::Built | Asked::Graph | Asked::WholeKey => props.listed,
                     Asked::Tuples => false,
@@ -138,7 +158,7 @@ impl<'a, 'v> Forms<'a, 'v> {
                     .holds(VarId::from_index(f.slot as usize), true, self.asked)
             }
             ExprKind::Prime(x) => match self.vars.slots {
-                Slots::Stored => of(x),
+                Slots::Stored => self.in_successor(|s| s.settled(x, frames, next)),
                 Slots::Primed(..) => false,
                 Slots::Witness(witness) => {
                     let shifted = Forms {
@@ -191,6 +211,7 @@ impl<'a, 'v> Forms<'a, 'v> {
                 | Asked::FewRepeats
                 | Asked::EmptyReduced
                 | Asked::Computed
+                | Asked::Listable
                 | Asked::Keyed
                 | Asked::Graph
                 | Asked::WholeKey
@@ -203,7 +224,8 @@ impl<'a, 'v> Forms<'a, 'v> {
                 if listed || enum_sets {
                     self.class(&b.set, frames, next).reduces() == Some(true)
                         && self.settled_parts(&b.set, frames, next)
-                } else if non_interval {
+                } else if non_interval || self.asked == Asked::Listable && !self.vars.fingerprinted
+                {
                     self.settled_parts(&b.set, frames, next)
                 } else {
                     of(&b.set)
@@ -229,7 +251,7 @@ impl<'a, 'v> Forms<'a, 'v> {
                             .all(|b| self.settled_as(Asked::Unique, &b.set, frames, next)),
                     },
                     Asked::EmptyReduced => false,
-                    Asked::Computed | Asked::EnumSets => true,
+                    Asked::Computed | Asked::Listable | Asked::EnumSets => true,
                     // eager construction uses the actual domain members. A later
                     // application can instead give the body an equal argument
                     Asked::Graph | Asked::WholeKey | Asked::Built => {
@@ -337,6 +359,7 @@ impl<'a, 'v> Forms<'a, 'v> {
                     | Asked::FewRepeats
                     | Asked::EmptyReduced
                     | Asked::Computed
+                    | Asked::Listable
                     | Asked::Keyed
                     | Asked::Built
                     | Asked::Listed
@@ -448,7 +471,7 @@ impl<'a> Forms<'a, '_> {
                     Asked::EmptyReduced => false,
                     // each function in it is built on the distinct members of the domain
                     Asked::Unique | Asked::FewRepeats => of(d),
-                    Asked::Computed | Asked::EnumSets => true,
+                    Asked::Computed | Asked::Listable | Asked::EnumSets => true,
                     Asked::Keyed | Asked::Built => of(d),
                     Asked::Graph | Asked::WholeKey => return true,
                     Asked::Tuples => self.no_sequence(d),

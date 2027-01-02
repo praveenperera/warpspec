@@ -645,6 +645,9 @@ impl<'a> Spec<'a> {
                 })
             }
             SetForm::Sourced(inner) => Ok(SetVal::Sourced(Box::new(self.form_val(*inner, st)?))),
+            SetForm::Converted { expr, frames: env } => {
+                self.value(expr, &env, st).map(SetVal::Value)
+            }
             SetForm::BigUnionProduct { expr, frames: env } => {
                 let val = self.order_free(false, Some(expr.id()), |s| s.value(expr, &env, st))?;
                 Ok(SetVal::Doubtful(Box::new(SetVal::Value(val))))
