@@ -303,7 +303,16 @@ fn a_failing_runner_is_refused_even_with_a_complete_claim_on_stdout() {
     };
     let answered = answer(runner.model(), &request);
     assert!(answered.status.success());
-    assert_eq!(answered.stdout, good.encode().unwrap());
+    // two runs of one search differ only in how long it took
+    let untimed = |bytes: &[u8]| {
+        const FIELD: &str = r#"\"nanoseconds\":"#;
+        let text = std::str::from_utf8(bytes).unwrap();
+        let (before, after) = text.split_once(FIELD).expect("the time of the search");
+        let rest = after.trim_start_matches(|c: char| c.is_ascii_digit());
+        assert!(rest.len() < after.len() && !rest.contains(FIELD));
+        format!("{before}{FIELD}{rest}")
+    };
+    assert_eq!(untimed(&answered.stdout), untimed(&good.encode().unwrap()));
     assert_eq!(good.claim().request(), runner.request());
 
     // an exit request takes no arguments: the runner refuses them and prints no claim
