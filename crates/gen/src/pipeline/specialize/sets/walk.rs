@@ -325,9 +325,9 @@ impl<'a> Spec<'a> {
                     }
                     if eager == Some(true) {
                         // a UNION tests a member against those of its own set before it too
-                        let tested = match op {
-                            BuiltinId::BigUnion => all.len(),
-                            _ => before,
+                        let tested = match *op == BuiltinId::BigUnion {
+                            true => all.len(),
+                            false => before,
                         };
                         match s.joins(&x, &all[..tested]) {
                             Joins::Compared => {}

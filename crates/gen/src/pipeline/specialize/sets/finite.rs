@@ -125,7 +125,7 @@ impl<'a> Spec<'a> {
             SetForm::FuncSet(a, b) => match self.finite_product([*a, *b], st)? {
                 // one function is finite over any domain where its range has one member
                 Finite::No => Finite::Unknown,
-                finite => finite,
+                told @ (Finite::Yes | Finite::Fails | Finite::Unknown) => told,
             },
             SetForm::Product(parts) => self.finite_product(parts, st)?,
             SetForm::RecordSet(fields) => {

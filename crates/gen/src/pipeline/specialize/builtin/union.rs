@@ -86,9 +86,10 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
     ) -> R<Evaluated> {
         let inner = super::unlabeled(sets);
-        let parts = match &inner.kind {
-            ExprKind::SetEnum(xs) => xs.as_slice(),
-            _ => std::slice::from_ref(sets),
+        let parts = if let ExprKind::SetEnum(xs) = &inner.kind {
+            xs.as_slice()
+        } else {
+            std::slice::from_ref(sets)
         };
         // a union made at once tests each member against those before it
         let kept =
