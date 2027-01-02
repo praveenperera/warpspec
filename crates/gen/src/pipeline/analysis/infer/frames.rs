@@ -460,6 +460,7 @@ mod tests {
             log: Vec::new(),
             active: HashMap::new(),
             univ: Vec::new(),
+            steady: HashSet::new(),
             depth: 0,
             steps: steps(input),
         }
