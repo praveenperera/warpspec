@@ -3,6 +3,12 @@ Mode: 1 "permissionMode":"auto"
 
 **New session, new VM.** Clone, push, toolchain (Rust 1.100.1), TLC (built from `faafd1753` with Java 21), CommunityModules jar and the v0.4.0 binary all work. 60 GB disk free. `cargo check --locked -p warpspec --tests` took 52 s. This session goes on with "Remaining steps" below; until it says otherwise, everything from here on is the earlier session's text.
 
+**Found and fixed by this session** (details follow in the final report):
+
+- A fair action that passes an instance's variables to an operator with its own `ENABLED`, such as `SF_c(Two(c, d) /\ c' \in 0..1)`, passed on all engines where TLC exits 13. Commit "Read a fair action's step outside its ENABLED".
+- A `SPECIFICATION` conjunct whose `LET` defines an action exits 151 in TLC; WarpSpec and v0.4.0 took it for an initial predicate. Commit "Sort specification conjuncts by TLC's bound".
+- Random models so far: with both fixes, 358 usable ones on `auto` and `interp` have no wrong answer. Affected suites and gates are not run yet since the fixes.
+
 # ENABLED inside a parameterized instance
 
 Written for a reader who knows only the brief. The product code is done and nothing is uncommitted. `6b7e5088` is the last commit that changes product code; everything after it is tests and `xtask`. Not finished: one gap in the comparison with TLC, one unexplained fuzz failure that the parent also has, and the last steps listed at the end.
