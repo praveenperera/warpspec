@@ -1220,6 +1220,13 @@ impl<'a> Spec<'a> {
             ];
             self.computed_at_once(op, operands, d, id)?;
         }
+        if op == SetOp::Union
+            && d.lists_whole()
+            && let (CoreVal::Static(x), CoreVal::Static(y)) = (&a.value, &b.value)
+            && let (Some(x), Some(y)) = (super::members(x), super::members(y))
+        {
+            self.sorted_together(&[x, y].concat(), id)?;
+        }
         self.compared(&sa, &sb, id, |_| !known)?;
         if op == SetOp::Union && reduces[0] && empty_set(&a.value) {
             return Ok(b);
@@ -1526,6 +1533,19 @@ impl<'a> Spec<'a> {
         let (_, _, st) = at;
         if let Some(choice) = self.unsettled_choice(other, env, st)? {
             return self.narrow_by_choice(base, &choice, at, op, id);
+        }
+        if self.sorts_when_tested(st, other, env) {
+            self.value_by(other, env, st, Demand::Evaluated)?;
+            let empty = self.is_empty_set(&base.value, id)?;
+            let none = base.clone().reducible(true);
+            return self.conditional_value(
+                empty,
+                |_| Ok(none),
+                |s| {
+                    let target = s.set_val(other, env, st)?;
+                    s.narrow_receiver(base, target, at, op, id)
+                },
+            );
         }
         let target = self.set_val(other, env, st)?;
         self.narrow_receiver(base, target, at, op, id)

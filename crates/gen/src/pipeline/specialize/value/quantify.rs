@@ -32,7 +32,23 @@ impl<'a> Spec<'a> {
         e: &'a Expr,
     ) -> R<CoreVal> {
         let id = Some(e.id());
-        let domains = self.bind_domains(binds, env, st, id)?;
+        let domains = match self.or_declined(|s| s.bind_domains(binds, env, st, id))? {
+            Some(domains) => domains,
+            None => {
+                let loose = match binds {
+                    [bind] => self.loose_members(&bind.set, env, st)?,
+                    _ => None,
+                };
+                if let Some(xs) = loose {
+                    return self.scanned(xs.len(), !forall, id, |s, i| {
+                        let member = [xs[i].clone()];
+                        let benv = s.bind_context(binds, &member, env, id)?;
+                        s.truth(body, &benv, st, "a quantifier's body")
+                    });
+                }
+                self.bind_domains(binds, env, st, id)?
+            }
+        };
         let statics = self.unrolled(&domains);
         let known = domains.iter().filter_map(static_domain);
         // every domain is evaluated by now, and an empty one leaves no member to test, whatever
@@ -144,7 +160,7 @@ impl<'a> Spec<'a> {
         } else if let ExprKind::FuncSet(d, r) = &b.set.kind {
             self.func_set([d, r], Some(b.set.id()), env, st, (Demand::Listed, true))?
         } else {
-            self.domain_set(&b.set, env, st, Demand::Listed, id)?
+            self.domain_set(&b.set, env, st, Demand::Sorted, id)?
         };
         let sets = [self.enumerable(domain, id)?];
         let Some(statics) = all_static(&sets) else {

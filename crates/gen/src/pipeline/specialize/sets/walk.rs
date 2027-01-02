@@ -2,9 +2,12 @@
 //! gives one result
 
 use warpspec_abi::{FaultCause, TrapReason};
-use warpspec_sema::hir::ExprId;
+use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind};
+use warpspec_value::canon::CanonValue;
 
-use super::super::{Fails, Halt, R, Spec, Trial};
+use super::super::env::Env;
+use super::super::value::Demand;
+use super::super::{Fails, Halt, R, Spec, St, Trial, members};
 use crate::pipeline::core_ir::{CoreVal, FaultSite, SiteCause, stmts_need_runtime};
 
 /// What one member's test does on every path
@@ -73,7 +76,7 @@ impl<'a> Spec<'a> {
     /// Tests `n` members in an order TLC alone knows, up to the first whose test gives `ends`:
     /// whether one did. An error is TLC's only where no member can end the walk before it, and
     /// stops the run elsewhere
-    pub(super) fn scanned(
+    pub(in crate::pipeline::specialize) fn scanned(
         &mut self,
         n: usize,
         ends: bool,
@@ -164,6 +167,68 @@ impl<'a> Spec<'a> {
             }
         }
         Ok(n > 0)
+    }
+
+    /// The members of `e`, a union whose parts the model tells but whose members no one value
+    /// holds together, in no order TLC gives them
+    pub(in crate::pipeline::specialize) fn loose_members(
+        &mut self,
+        e: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+    ) -> R<Option<Vec<CanonValue>>> {
+        if self.facts.effects.at(e.id()).any() {
+            return Ok(None);
+        }
+        let Some((e, env)) = self.unwrap_set_tracked(st, e, env) else {
+            return Ok(None);
+        };
+        let ExprKind::Builtin(op @ (BuiltinId::Union | BuiltinId::BigUnion), args) = &e.kind else {
+            return Ok(None);
+        };
+        let parts = match (op, args.as_slice()) {
+            (BuiltinId::BigUnion, [sets]) => match &sets.kind {
+                ExprKind::SetEnum(xs) => xs,
+                _ => return Ok(None),
+            },
+            _ => args,
+        };
+        let read = |s: &mut Self| -> R<Option<Vec<CanonValue>>> {
+            let mut all: Vec<CanonValue> = Vec::new();
+            let mut values = Vec::with_capacity(parts.len());
+            for part in parts {
+                let xs = match s.trial(|s| s.value_by(part, &env, st, Demand::Listed)) {
+                    Ok(CoreVal::Static(v)) => match members(&v) {
+                        Some(xs) => {
+                            let xs = xs.to_vec();
+                            values.push(v);
+                            xs
+                        }
+                        None => return Ok(None),
+                    },
+                    Ok(CoreVal::Dynamic(..)) | Err(Halt::Fails(_)) => return Ok(None),
+                    Err(Halt::Decline(_)) => match s.loose_members(part, &env, st)? {
+                        Some(xs) => xs,
+                        None => return Ok(None),
+                    },
+                    Err(h @ Halt::Halted(_)) => return Err(h),
+                };
+                for x in xs {
+                    if !all.contains(&x) {
+                        all.push(x);
+                    }
+                }
+            }
+            // TLC sorts the sets of a UNION, which may fail before it takes any member
+            let sorts = *op == BuiltinId::BigUnion
+                && (values.len() != parts.len() || s.set_order(&values, None)?.is_none());
+            Ok((!sorts).then_some(all))
+        };
+        self.probe(|s| match read(s) {
+            Ok(all) => Ok(Trial::Proof(all)),
+            Err(Halt::Fails(_) | Halt::Decline(_)) => Ok(Trial::Proof(None)),
+            Err(h @ Halt::Halted(_)) => Err(h),
+        })
     }
 
     /// What `test` does by itself, its code thrown away

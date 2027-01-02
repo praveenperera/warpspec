@@ -136,7 +136,8 @@ impl<'a> Spec<'a> {
                     let hi = self.value(&args[1], env, st)?;
                     self.walked_interval(lo, hi, at)?
                 }
-                _ => Domain::Set(self.domain_set(&b.set, env, st, Demand::Listed, id)?),
+                // TLC sorts a domain before it takes its first member
+                _ => Domain::Set(self.domain_set(&b.set, env, st, Demand::Sorted, id)?),
             };
             domains.push(domain);
         }

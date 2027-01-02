@@ -8,6 +8,7 @@ use warpspec_value::canon::{CanonValue, Node, OpError, ops};
 use super::super::apply::Constructor as Lambda;
 use super::super::env::{Bound, Env, lookup};
 use super::super::sets::TupleWidth;
+use super::super::sorts::Kind;
 use super::super::stored::Compared;
 use super::super::varying::ModelTypes;
 use super::super::{
@@ -252,7 +253,10 @@ impl<'a> Spec<'a> {
         // before any member
         if !same_kind && let Some(same_size) = self.same_size([&x, &y], id)? {
             return self.short(true, same_size, |s| {
-                s.equal_values([a, b], [x, y], env, st, id)
+                match s.first_difference([&x, &y], id)? {
+                    Some(equal) => Ok(equal),
+                    None => s.equal_values([a, b], [x, y], env, st, id),
+                }
             });
         }
         self.equal_values([a, b], [x, y], env, st, id)
@@ -274,6 +278,78 @@ impl<'a> Spec<'a> {
         let [x, y] = sets;
         let (x, y) = (self.set_size(x, id)?, self.set_size(y, id)?);
         self.eq(x, y, id).map(Some)
+    }
+
+    /// What the first members two known sets of one size do not share settle: TLC compares no
+    /// later ones where these are unequal, and fails where they are of two kinds
+    fn first_difference(&mut self, sets: [&CoreVal; 2], id: Option<ExprId>) -> R<Option<CoreVal>> {
+        let [CoreVal::Static(a), CoreVal::Static(b)] = sets else {
+            return Ok(None);
+        };
+        let (Some(xs), Some(ys)) = (members(a), members(b)) else {
+            return Ok(None);
+        };
+        let Some((x, y)) = xs.iter().zip(ys.iter()).find(|(x, y)| x != y) else {
+            return Ok(None);
+        };
+        match (sorts::kind_of_value(x), sorts::kind_of_value(y)) {
+            // an untyped model value is unequal to any other value
+            (None, _) | (_, None) if !self.types.typed() => Ok(Some(self.bool(false))),
+            (Some(a), Some(b)) if a != b => self.fail(
+                FaultCause::EvalError,
+                format!("Attempted to check equality of {x} with {y}"),
+                id,
+            ),
+            (Some(Kind::Bool | Kind::Int | Kind::Str), Some(_)) => Ok(Some(self.bool(false))),
+            (Some(Kind::Set | Kind::Function), Some(_)) | (None, _) | (_, None) => Ok(None),
+        }
+    }
+
+    /// Whether a `TupleValue` equals the function on other keys that TLC compares it with. Of
+    /// one size, TLC walks the keys up to the first that is no such index, and fails on one
+    /// that is no integer
+    fn tuple_is_function(
+        &mut self,
+        [a, b]: [&'a Expr; 2],
+        values: [&CoreVal; 2],
+        env: &Env<'a>,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<Option<CoreVal>> {
+        let [CoreVal::Static(x), CoreVal::Static(y)] = values else {
+            return Ok(None);
+        };
+        let (tuple, elements, graph) = match (x.node(), y.node()) {
+            (Node::Seq(elements), Node::Fun(graph)) => (a, elements, graph),
+            (Node::Fun(graph), Node::Seq(elements)) => (b, elements, graph),
+            _ => return Ok(None),
+        };
+        if self.func_kind(st, tuple, env) != FuncKind::Tuple {
+            return Ok(None);
+        }
+        if elements.len() != graph.len() {
+            return Ok(Some(self.bool(false)));
+        }
+        for (i, (key, _)) in (1..).zip(graph.iter()) {
+            match key.node() {
+                Node::Int(n) if n == i => {}
+                Node::Int(_) => return Ok(Some(self.bool(false))),
+                Node::Bool(_)
+                | Node::Str(_)
+                | Node::Model(_)
+                | Node::Set(_)
+                | Node::Seq(_)
+                | Node::Rec(_)
+                | Node::Fun(_) => {
+                    return self.fail(
+                        FaultCause::EvalError,
+                        format!("Attempted to compare an integer with non-integer: {key}"),
+                        id,
+                    );
+                }
+            }
+        }
+        Ok(None)
     }
 
     fn set_size(&mut self, set: &CoreVal, id: Option<ExprId>) -> R<CoreVal> {
@@ -435,6 +511,9 @@ impl<'a> Spec<'a> {
                     }
                 },
             }
+        }
+        if let Some(equal) = self.tuple_is_function([a, b], [&x, &y], env, st, id)? {
+            return Ok(equal);
         }
         self.compared(&sorts::of(&x), &sorts::of(&y), id, |s| {
             s.may_be_unlisted(st, a, env, &x) || s.may_be_unlisted(st, b, env, &y)

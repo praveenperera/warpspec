@@ -48,7 +48,7 @@ impl<'a> Spec<'a> {
             && self.form(st, &bind.set, env).reduces().is_none()
         {
             let id = Some(a.id());
-            let sets = self.bind_sets(binds, env, st, Demand::Listed, id)?;
+            let sets = self.bind_sets(binds, env, st, Demand::Sorted, id)?;
             let charge = self.contexts_charge(st, binds, &sets, env, id)?;
             self.materialization(charge, false, id)?;
             return self.collect_set(
@@ -72,14 +72,21 @@ impl<'a> Spec<'a> {
         d: Demand,
         id: Option<ExprId>,
     ) -> R<Evaluated> {
-        if d.is_evaluated() {
-            self.value_by(sets, env, st, Demand::Evaluated)?;
-            return self.discarded_set(id).map(Evaluated::from);
-        }
         let inner = match &sets.kind {
             ExprKind::Label(x) => x,
             _ => sets,
         };
+        if d.is_evaluated() {
+            // TLC puts the sets of a literal together as they are, sorting them only later
+            let evaluated = match &inner.kind {
+                ExprKind::SetEnum(xs) => xs.as_slice(),
+                _ => std::slice::from_ref(sets),
+            };
+            for x in evaluated {
+                self.value_by(x, env, st, Demand::Evaluated)?;
+            }
+            return self.discarded_set(id).map(Evaluated::from);
+        }
         let v = if d.tests_empty()
             && let ExprKind::SetEnum(xs) = &inner.kind
         {
@@ -123,21 +130,33 @@ impl<'a> Spec<'a> {
         for part in &parts {
             all.extend_from_slice(&self.set_members(part, id)?);
         }
-        // sorting the members compares two of different kinds in whatever order it goes: only
-        // model values compare with every kind, and they all come first
-        let mut kinds = all.iter().filter_map(sorts::kind_of_value);
-        let first = kinds.next();
-        if d.lists_whole() && kinds.any(|kind| Some(kind) != first) {
-            return self.fail(
-                FaultCause::EvalError,
-                "Attempted to list a UNION of values of different kinds".into(),
-                id,
-            );
+        if d.lists_whole() {
+            self.sorted_together(&all, id)?;
         }
         let all = self.op(self.tree.set(all), id).map(CoreVal::Static)?;
         let reducible = walk.reducible();
         let listed = listed.filter(|_| reducible);
         Ok(Some(Evaluated::bounded(all, listed).reducible(reducible)))
+    }
+
+    /// TLC's error for members of several kinds in a set it sorts. That compares two of
+    /// different kinds in whatever order it goes: only model values compare with every kind,
+    /// and they all come first
+    pub(in crate::pipeline::specialize) fn sorted_together(
+        &mut self,
+        members: &[CanonValue],
+        id: Option<ExprId>,
+    ) -> R<()> {
+        let mut kinds = members.iter().filter_map(sorts::kind_of_value);
+        let first = kinds.next();
+        match kinds.any(|kind| Some(kind) != first) {
+            true => self.fail(
+                FaultCause::EvalError,
+                "Attempted to sort a set of values of different kinds".into(),
+                id,
+            ),
+            false => Ok(()),
+        }
     }
 
     /// The values of `xs`, sets TLC lists whole once it has evaluated them all

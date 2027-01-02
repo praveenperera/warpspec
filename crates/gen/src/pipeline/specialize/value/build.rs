@@ -10,7 +10,6 @@ use super::super::entries::{
 };
 use super::super::env::{Bound, Env};
 use super::super::sets::{Arm, Choice, TupleWidth, member_frames, ranked_fields};
-use super::super::undo::Trial;
 use super::super::varying::varies;
 use super::super::{Fails, Halt, R, Spec, St, sorts, static_bool, static_int, unsupported};
 use super::Demand;
@@ -171,7 +170,7 @@ impl<'a> Spec<'a> {
         e: &'a Expr,
     ) -> R<Evaluated> {
         let id = Some(e.id());
-        let sets = self.bind_sets(binds, env, st, Demand::Listed, id)?;
+        let sets = self.bind_sets(binds, env, st, Demand::Sorted, id)?;
         // TLC adds a member per context to a growing vector before it normalizes them,
         // which -maxSetSize bounds even where the normalized set is small
         let charge = self.contexts_charge(st, binds, &sets, env, id)?;
@@ -578,21 +577,20 @@ impl<'a> Spec<'a> {
         if of_d.is_none() && of_r.is_none() {
             return self.whole_func_set([d, r], id, st, listing);
         }
-        let whole = self.probe(|s| s.whole_func_set([d, r], id, st, listing).map(Trial::Kept));
+        let whole = self.or_declined(|s| s.whole_func_set([d, r], id, st, listing))?;
         match (whole, of_d, of_r) {
-            (Err(Halt::Decline(_)), Some(choice), _) => self.chosen(&choice, st, &|s, set| {
+            (Some(whole), _, _) => Ok(whole),
+            (None, Some(choice), _) => self.chosen(&choice, st, &|s, set| {
                 s.func_set_of([set, r], id, st, listing)
             }),
-            (Err(Halt::Decline(_)), None, Some(choice)) => {
+            (None, None, Some(choice)) => {
                 // TLC evaluates the domain before the range's tests
                 self.value(d.0, d.1, st)?;
                 self.chosen(&choice, st, &|s, set| {
                     s.func_set_of([d, set], id, st, listing)
                 })
             }
-            // the trial took its fault sites back with it
-            (Err(Halt::Fails(_)), _, _) => self.whole_func_set([d, r], id, st, listing),
-            (whole, _, _) => whole,
+            (None, None, None) => self.whole_func_set([d, r], id, st, listing),
         }
     }
 
@@ -778,7 +776,43 @@ impl<'a> Spec<'a> {
     }
 
     /// A Cartesian product `S1 \X ... \X Sn`, evaluating each factor once in order
+    /// `S1 \X ... \X Sn`. TLC asks each factor whether it is empty before it lists any, which a
+    /// powerset answers without its base. So an empty factor after a powerset TLC cannot list
+    /// still makes the product empty
     pub(super) fn product_set(
+        &mut self,
+        xs: &'a [Expr],
+        id: Option<ExprId>,
+        env: &Env<'a>,
+        st: &St,
+        demand: Demand,
+    ) -> R<CoreVal> {
+        let power = |s: &Self, x: &'a Expr| {
+            s.form(st, x, env) == SetClass::Lazy(LazyForm::Subset)
+                && !s.facts.effects.at(x.id()).any()
+        };
+        if demand.tests_empty()
+            && let Some((last, powers)) = xs.split_last()
+            && !powers.is_empty()
+            && powers.iter().all(|x| power(self, x))
+            && matches!(
+                self.trial(|s| s.listed_product(powers, id, env, st, demand)),
+                Err(Halt::Fails(_))
+            )
+        {
+            let last = self.value(last, env, st)?;
+            let last = self.enumerable(last, id)?;
+            let empty = self.is_empty_set(&last, id)?;
+            return self.cond(
+                empty,
+                |s| s.op(s.tree.set(Vec::new()), id).map(CoreVal::Static),
+                |s| s.listed_product(powers, id, env, st, demand),
+            );
+        }
+        self.listed_product(xs, id, env, st, demand)
+    }
+
+    fn listed_product(
         &mut self,
         xs: &'a [Expr],
         id: Option<ExprId>,

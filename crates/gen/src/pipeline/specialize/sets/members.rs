@@ -6,7 +6,7 @@ use warpspec_sema::hir::{Expr, ExprId, ExprKind};
 use warpspec_value::canon::{CanonValue, Node, OpError, ops};
 
 use super::super::env::{Bound, Env};
-use super::super::value::mixed;
+use super::super::value::{Demand, mixed};
 use super::super::varying::varies;
 use super::super::{
     MAX_UNROLL, R, Raising, Spec, St, members, model_member, sorts, static_bool, too_large,
@@ -17,7 +17,7 @@ use super::choice::{Arm, Choice};
 use super::filter::stmts_pure;
 use super::stream::Stream;
 use super::structure::RecordNames;
-use crate::pipeline::analysis::{FuncKind, Shape};
+use crate::pipeline::analysis::{FuncKind, LazyForm, SetClass, Shape};
 use crate::pipeline::core_ir::{
     ArenaOp, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Domain, FoldPlan, FoldSource, IterPlan, SetOp,
     SetSource, Sort, Stmt,
@@ -71,7 +71,50 @@ impl<'a> Spec<'a> {
         st: &St,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
-        let left_val = self.listed(left, env, st)?;
+        let left_val = match self.or_declined(|s| s.listed(left, env, st))? {
+            Some(v) => v,
+            None => {
+                if let Some(xs) = self.loose_members(left, env, st)? {
+                    let kind = self.member_func_kind(st, left, env);
+                    let target = self.set_val(right, right_env, st)?;
+                    return self.loose_subset_of(&xs, (&target, kind), st, id);
+                }
+                self.listed(left, env, st)?
+            }
+        };
+        if !self.sorts_when_tested(st, right, right_env) {
+            return self.listed_subset_of((left, env, left_val), (right, right_env), st, id);
+        }
+        self.value_by(right, right_env, st, Demand::Evaluated)?;
+        let left_val = self.enumerable(left_val, id)?;
+        let empty = self.is_empty_set(&left_val, id)?;
+        self.cond(
+            empty,
+            |s| Ok(s.bool(true)),
+            |s| s.listed_subset_of((left, env, left_val.clone()), (right, right_env), st, id),
+        )
+    }
+
+    /// Whether TLC keeps `e` as a `UNION` lazily, whose sets it sorts only once it tests a
+    /// member, where sorting them may fail
+    pub(in crate::pipeline::specialize) fn sorts_when_tested(
+        &self,
+        st: &St,
+        e: &'a Expr,
+        env: &Env<'a>,
+    ) -> bool {
+        self.form(st, e, env) == SetClass::Lazy(LazyForm::BigUnion)
+            && !self.facts.effects.at(e.id()).any()
+    }
+
+    /// [`Self::subset_of`] of the set `left_val` the expression `left` gives
+    fn listed_subset_of(
+        &mut self,
+        (left, env, left_val): (&'a Expr, &Env<'a>, CoreVal),
+        (right, right_env): (&'a Expr, &Env<'a>),
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
         let known = self.computed_val(st, left, env, &left_val);
         let elem_kind = self.member_func_kind(st, left, env);
         let target = self.set_val(right, right_env, st)?;
@@ -94,6 +137,24 @@ impl<'a> Spec<'a> {
             CoreVal::Static(_) | CoreVal::Dynamic(..) => s.order_free(order_known, id, |s| {
                 s.all_members(left_val.clone(), &target, elem_kind, st, id)
             }),
+        });
+        self.unlisted = outer;
+        r
+    }
+
+    /// Whether each of `xs`, members in no known order, is in `target`
+    fn loose_subset_of(
+        &mut self,
+        xs: &[CanonValue],
+        (target, kind): (&SetVal<'a>, FuncKind),
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let outer = std::mem::replace(&mut self.unlisted, true);
+        let r = self.raising(self.raising.source_demoted(), |s| {
+            s.scanned(xs.len(), false, id, |s, i| {
+                s.member(CoreVal::Static(xs[i].clone()), target, kind, st, id)
+            })
         });
         self.unlisted = outer;
         r

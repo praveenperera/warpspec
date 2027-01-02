@@ -60,6 +60,9 @@ pub(super) enum Demand {
     Listed,
     /// A set TLC lists whole before it looks at any member, to compare, count or sort it
     Normalized,
+    /// A set TLC lists whole to sort it, as it does before it takes the first member of a bound
+    /// name's domain, which fails for any other value
+    Sorted,
     /// A set compared against another set of possibly the same structural lazy class
     /// (`FuncSet`, `RecordSet`, `Product`, `Subset`): TLC calls `isEmpty()` on all non-`SUBSET`
     /// lazy sets (failing on non-set operands), while `SubsetValue.isEmpty()` does not inspect
@@ -80,7 +83,7 @@ impl Demand {
     /// Whether TLC lists the set as soon as it has it
     pub(super) fn lists(self) -> bool {
         match self {
-            Self::Listed | Self::Normalized | Self::Assignment => true,
+            Self::Listed | Self::Normalized | Self::Sorted | Self::Assignment => true,
             Self::Value
             | Self::Evaluated
             | Self::SameKind
@@ -93,7 +96,7 @@ impl Demand {
     /// Whether TLC fails on a value that is no set, which a comparison may take
     pub(super) fn needs_set(self) -> bool {
         match self {
-            Self::Listed | Self::Assignment => true,
+            Self::Listed | Self::Sorted | Self::Assignment => true,
             Self::Normalized
             | Self::SameKind
             | Self::Value
@@ -107,7 +110,7 @@ impl Demand {
     /// Whether TLC lists the set to its end whatever its members are
     pub(super) fn lists_whole(self) -> bool {
         match self {
-            Self::Normalized => true,
+            Self::Normalized | Self::Sorted => true,
             Self::Value
             | Self::Evaluated
             | Self::Listed
@@ -122,7 +125,9 @@ impl Demand {
     /// Whether TLC immediately lists or tests emptiness of a non-`SUBSET` lazy set
     pub(super) fn tests_empty(self) -> bool {
         match self {
-            Self::Listed | Self::Normalized | Self::SameKind | Self::Assignment => true,
+            Self::Listed | Self::Normalized | Self::Sorted | Self::SameKind | Self::Assignment => {
+                true
+            }
             Self::Value
             | Self::Evaluated
             | Self::Truth(_)
@@ -141,6 +146,7 @@ impl Demand {
         match self {
             Self::Listed | Self::Assignment => Self::Listed,
             Self::Normalized => Self::Normalized,
+            Self::Sorted => Self::Sorted,
             Self::SameKind => Self::SameKind,
             Self::Evaluated => Self::Evaluated,
             Self::Value | Self::Truth(_) | Self::Invariant | Self::Injectivity(_) => Self::Value,
@@ -161,16 +167,23 @@ impl Demand {
                 Self::Value
                 | Self::Listed
                 | Self::Normalized
+                | Self::Sorted
                 | Self::SameKind
                 | Self::Truth(_)
                 | Self::Invariant,
-                Self::Value | Self::Evaluated | Self::Listed | Self::Normalized | Self::SameKind,
+                Self::Value
+                | Self::Evaluated
+                | Self::Listed
+                | Self::Normalized
+                | Self::Sorted
+                | Self::SameKind,
             ) => true,
             // once proven boolean on every reachable path, caller diagnostic text cannot fire
             (
                 Self::Value
                 | Self::Listed
                 | Self::Normalized
+                | Self::Sorted
                 | Self::SameKind
                 | Self::Truth(_)
                 | Self::Invariant,
@@ -442,6 +455,7 @@ impl<'a> Spec<'a> {
             | Demand::Evaluated
             | Demand::Listed
             | Demand::Normalized
+            | Demand::Sorted
             | Demand::SameKind
             | Demand::Assignment => Ok(v),
             Demand::Truth(what) => self.boolean(v, what, id),

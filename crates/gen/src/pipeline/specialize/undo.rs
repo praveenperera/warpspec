@@ -88,6 +88,19 @@ impl<'a> Spec<'a> {
         }
     }
 
+    /// What `f` gives, none where it declines, with its code taken back so that the caller can do
+    /// the same another way. A caller that has none runs `f` again: what TLC checks before the
+    /// point that declines must still come before it
+    pub(super) fn or_declined<T>(&mut self, f: impl Fn(&mut Self) -> R<T>) -> R<Option<T>> {
+        match self.probe(|s| f(s).map(Trial::Kept)) {
+            Ok(v) => Ok(Some(v)),
+            Err(Halt::Decline(_)) => Ok(None),
+            // the trial took its fault sites back with it
+            Err(Halt::Fails(_)) => f(self).map(Some),
+            Err(h @ Halt::Halted(_)) => Err(h),
+        }
+    }
+
     /// Keep a shared Init body only if it can run for every member. Charge the
     /// selected code to the model and never refund the separate trial allowance
     pub(super) fn init_trial<T>(
