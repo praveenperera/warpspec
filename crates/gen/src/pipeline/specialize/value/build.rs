@@ -569,15 +569,44 @@ impl<'a> Spec<'a> {
     ) -> R<CoreVal> {
         let dom = self.value(d, env, st)?;
         let rng = self.value(r, env, st)?;
+        let build =
+            |s: &mut Self, dom, rng| s.func_set_of([(dom, d), (rng, r)], id, env, st, normalize);
+        if self.always_sorted(&dom) && self.always_sorted(&rng) {
+            return build(self, dom, rng);
+        }
+        // TLC lists neither set where one of them is empty
+        let no_key = self.any_empty(std::slice::from_ref(&dom), id)?;
+        self.cond(
+            no_key,
+            |s| s.only_empty_function(id),
+            |s| {
+                let listed = rng.clone();
+                s.product_of(vec![rng], id, |s, _| build(s, dom, listed))
+            },
+        )
+    }
+
+    /// The set of the one function of no key
+    fn only_empty_function(&mut self, id: Option<ExprId>) -> R<CoreVal> {
+        let empty = self.op(self.tree.seq(Vec::new()), id)?;
+        self.op(self.tree.set(vec![empty]), id).map(CoreVal::Static)
+    }
+
+    /// `[dom -> rng]`, listing the values of both expressions
+    fn func_set_of(
+        &mut self,
+        [(dom, d), (rng, r)]: [(CoreVal, &'a Expr); 2],
+        id: Option<ExprId>,
+        env: &Env<'a>,
+        st: &St,
+        normalize: bool,
+    ) -> R<CoreVal> {
         let dom = self.enumerable(dom, id)?;
         // TLC's `SetOfFcnsValue` yields `{<<>>}` for an empty domain without enumerating `rng`
         if let CoreVal::Static(dc) = &dom
             && matches!(dc.node(), Node::Set(xs) if xs.is_empty())
         {
-            let empty_fn = self.op(self.tree.seq(Vec::new()), id)?;
-            return self
-                .op(self.tree.set(vec![empty_fn]), id)
-                .map(CoreVal::Static);
+            return self.only_empty_function(id);
         }
         let rng = self.enumerable(rng, id)?;
         if let (CoreVal::Static(dc), CoreVal::Static(rc)) = (&dom, &rng) {
@@ -649,28 +678,39 @@ impl<'a> Spec<'a> {
         let fields = ranked_fields(raw)?;
         let mut names = Vec::with_capacity(fields.len());
         let mut keys = Vec::with_capacity(fields.len());
-        let mut vals = Vec::with_capacity(fields.len());
+        let mut exprs = Vec::with_capacity(fields.len());
+        let mut sets = Vec::with_capacity(fields.len());
         for (_, (n, x, value)) in fields.iter() {
             names.push(*n);
             keys.push(self.string(*n)?);
-            let v = self.enumerable(value.clone(), id)?;
-            // TLC's `SetOfRcdsValue` stops enumerating once a field set is empty
-            if let CoreVal::Static(c) = &v
-                && matches!(c.node(), Node::Set(xs) if xs.is_empty())
-            {
-                return self.op(self.tree.set(Vec::new()), id).map(CoreVal::Static);
+            exprs.push(*x);
+            sets.push(value.clone());
+        }
+        self.product_of(sets, id, |s, sets| {
+            let vals = s.factors(sets, exprs, env, st);
+            if let Some(choices) = vals.iter().map(Factor::constant).collect() {
+                return s
+                    .build_static_product(keys, choices, "a set of records", id)
+                    .map(CoreVal::Static);
             }
-            vals.push(self.factor(v, x, env, st));
-        }
-        if let Some(choices) = vals.iter().map(Factor::constant).collect() {
-            return self
-                .build_static_product(keys, choices, "a set of records", id)
-                .map(CoreVal::Static);
-        }
-        self.dynamic_product(vals, id, move |s, members| {
-            let fields = names.iter().copied().zip(members).collect();
-            s.make_record(fields, id)
+            s.dynamic_product(vals, id, move |s, members| {
+                let fields = names.iter().copied().zip(members).collect();
+                s.make_record(fields, id)
+            })
         })
+    }
+
+    /// `sets`, the values of `exprs`, as the factors of one product
+    fn factors(
+        &self,
+        sets: Vec<CoreVal>,
+        exprs: impl IntoIterator<Item = &'a Expr>,
+        env: &Env<'a>,
+        st: &St,
+    ) -> Vec<Factor<CoreVal>> {
+        (sets.into_iter().zip(exprs))
+            .map(|(set, x)| self.factor(set, x, env, st))
+            .collect()
     }
 
     /// A Cartesian product `S1 \X ... \X Sn`, evaluating each factor once in order
@@ -682,31 +722,23 @@ impl<'a> Spec<'a> {
         st: &St,
     ) -> R<CoreVal> {
         let mut keys = Vec::with_capacity(xs.len());
-        let mut raw = Vec::with_capacity(xs.len());
+        let mut sets = Vec::with_capacity(xs.len());
         for (i, x) in xs.iter().enumerate() {
             let Ok(i) = i32::try_from(i + 1) else {
                 return unsupported("a product of more sets than 32-bit indices");
             };
             keys.push(self.tree.int(i));
-            raw.push(self.value(x, env, st)?);
+            sets.push(self.value(x, env, st)?);
         }
-        let mut vals = Vec::with_capacity(raw.len());
-        for (v, x) in raw.into_iter().zip(xs) {
-            let v = self.enumerable(v, id)?;
-            // TLC's `SetOfTuplesValue` stops enumerating once a factor is empty
-            if let CoreVal::Static(c) = &v
-                && matches!(c.node(), Node::Set(xs) if xs.is_empty())
-            {
-                return self.op(self.tree.set(Vec::new()), id).map(CoreVal::Static);
+        self.product_of(sets, id, |s, sets| {
+            let vals = s.factors(sets, xs, env, st);
+            if let Some(choices) = vals.iter().map(Factor::constant).collect() {
+                return s
+                    .build_static_product(keys, choices, "a product of sets", id)
+                    .map(CoreVal::Static);
             }
-            vals.push(self.factor(v, x, env, st));
-        }
-        if let Some(choices) = vals.iter().map(Factor::constant).collect() {
-            return self
-                .build_static_product(keys, choices, "a product of sets", id)
-                .map(CoreVal::Static);
-        }
-        self.dynamic_product(vals, id, move |s, members| s.make_seq(members, id))
+            s.dynamic_product(vals, id, move |s, members| s.make_seq(members, id))
+        })
     }
 
     /// Lists a static function, record or Cartesian product set over `keys` and `choices`
@@ -763,7 +795,9 @@ impl<'a> Spec<'a> {
         let elem = match &body.end {
             End::Yield(v) if varies(v) => Sort::Dynamic,
             End::Yield(v) => self.member_sort(std::slice::from_ref(v), id)?,
-            End::If { .. } | End::Raise(_) => {
+            // no member, or an error in the first
+            End::Raise(_) => Sort::Bottom,
+            End::If { .. } => {
                 return unsupported("a product set without a returning body");
             }
         };

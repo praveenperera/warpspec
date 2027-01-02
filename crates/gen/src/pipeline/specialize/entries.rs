@@ -925,10 +925,11 @@ impl<'a> Spec<'a> {
                 self.lists(bound, id)?;
             }
         }
+        let ordered = known || (self.one_at_most(&a.value) && self.one_at_most(&b.value));
         let possible = ca != Some(false) && (op != SetOp::Union || cb != Some(false));
         if !possible || !matches!(sa, Sort::Set(_) | Sort::Dynamic) {
             return self
-                .order_free(known, id, |s| s.set_op(op, a.value, b.value, reduces, id))
+                .order_free(ordered, id, |s| s.set_op(op, a.value, b.value, reduces, id))
                 .map(Evaluated::from);
         }
 
@@ -989,7 +990,7 @@ impl<'a> Spec<'a> {
                 })?;
             }
             let value =
-                self.order_free(known, id, |s| s.set_op(op, a.value, b.value, reduces, id))?;
+                self.order_free(ordered, id, |s| s.set_op(op, a.value, b.value, reduces, id))?;
             if needs_count && !counted {
                 self.lists(most, id)?;
             }

@@ -40,7 +40,8 @@ impl<'a> Spec<'a> {
         let elem_kind = self.member_func_kind(st, left, env);
         let target = self.set_val(right, env, st)?;
         let outer = std::mem::replace(&mut self.unlisted, !known);
-        let r = self.order_free(known, id, |s| {
+        let ordered = known || self.one_at_most(&left_val);
+        let r = self.order_free(ordered, id, |s| {
             // the set on the left tests each member, so its handler wraps what a test raises
             s.raising(s.raising.source_demoted(), |s| {
                 let member = sorts::elem(&sorts::of(&left_val));
@@ -225,7 +226,6 @@ impl<'a> Spec<'a> {
                 Some(_) | None => Ok(None),
             };
         }
-    }
         if let ExprKind::Call(op, args) = &s.kind
             && !self.facts.effects.op(*op).any()
             && let def = &self.input.program.ops[*op]
@@ -237,6 +237,7 @@ impl<'a> Spec<'a> {
             return self.listed_afresh(body, &at);
         }
         Ok(None)
+    }
 
     /// [`Self::member_of`] for the value `xv` of `x`
     fn value_member_of(

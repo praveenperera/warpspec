@@ -312,8 +312,8 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         if let Some([a, b]) = tested.pop_front() {
-            let a = self.any_empty(a, id)?;
-            let b = self.any_empty(b, id)?;
+            let a = self.any_empty(&a, id)?;
+            let b = self.any_empty(&b, id)?;
             let other = b.clone();
             return self.cond(
                 a,
@@ -329,28 +329,6 @@ impl<'a> Spec<'a> {
             equal = self.short(true, equal, |s| s.equal_parts(pair, st, id))?;
         }
         Ok(equal)
-    }
-
-    /// Whether one of `sets` has no member, tested left to right
-    fn any_empty(&mut self, sets: Vec<CoreVal>, id: Option<ExprId>) -> R<CoreVal> {
-        let none = self.tree.set(Vec::new());
-        let none = CoreVal::Static(self.op(none, id)?);
-        let mut found = self.bool(false);
-        for set in sets {
-            if let CoreVal::Static(c) = &set
-                && let Some(xs) = members(c)
-            {
-                let empty = self.bool(xs.is_empty());
-                found = self.short(false, found, |_| Ok(empty))?;
-                continue;
-            }
-            if !matches!(sorts::of(&set), Sort::Set(_)) || !self.always_sorted(&set) {
-                return unsupported("a lazy set over a part that may be no set TLC can sort");
-            }
-            let none = none.clone();
-            found = self.short(false, found, |s| s.eq(set, none, id))?;
-        }
-        Ok(found)
     }
 
     fn lazy_part(&mut self, (e, env): (&'a Expr, Env<'a>), st: &St) -> R<Part<'a>> {

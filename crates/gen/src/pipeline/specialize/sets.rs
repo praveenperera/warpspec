@@ -305,6 +305,66 @@ impl<'a> Spec<'a> {
                 | Sort::Seq(_)
                 | Sort::Tuple(_)
                 | Sort::Variants(_)
+    /// Whether one of `sets` has no member, asked left to right as TLC's `isEmpty` is: it fails
+    /// on a value that is no set, and sorts none of them
+    pub(super) fn any_empty(&mut self, sets: &[CoreVal], id: Option<ExprId>) -> R<CoreVal> {
+        let mut found = self.bool(false);
+        for set in sets {
+            found = self.short(false, found, |s| s.tells_empty(set, id))?;
+        }
+        Ok(found)
+    }
+
+    fn tells_empty(&mut self, set: &CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+        if let CoreVal::Static(c) = set
+            && let Node::Set(xs) | Node::Unsorted(xs) = c.node()
+        {
+            return Ok(self.bool(xs.is_empty()));
+        }
+        if self.always_sorted(set) {
+            // it is listed without an error exactly where it is a set
+            let set = self.enumerable(set.clone(), id)?;
+            return self.is_empty_set(&set, id);
+        }
+        if !self.always_a_set(set) || !self.has_arena() {
+            return unsupported("whether a value that may be no set TLC can sort is empty");
+        }
+        let none = CoreVal::Static(self.op(self.tree.set(Vec::new()), id)?);
+        self.on_arena(ArenaOp::IsEmptySet, [set.clone(), none], id)
+    }
+
+    /// The set TLC lists as a product of `sets`, which `build` gives from them: it is empty
+    /// where one of them is, and TLC sorts them only where none is
+    pub(super) fn product_of(
+        &mut self,
+        sets: Vec<CoreVal>,
+        id: Option<ExprId>,
+        build: impl FnOnce(&mut Self, Vec<CoreVal>) -> R<CoreVal>,
+    ) -> R<CoreVal> {
+        let none = CoreVal::Static(self.op(self.tree.set(Vec::new()), id)?);
+        if sets.iter().all(|set| self.always_sorted(set)) {
+            for set in &sets {
+                self.enumerable(set.clone(), id)?;
+                if matches!(set, CoreVal::Static(c) if matches!(c.node(), Node::Set(xs) if xs.is_empty()))
+                {
+                    return Ok(none);
+                }
+            }
+            return build(self, sets);
+        }
+        let empty = self.any_empty(&sets, id)?;
+        self.cond(
+            empty,
+            |_| Ok(none),
+            |s| {
+                for set in &sets {
+                    s.enumerable(set.clone(), id)?;
+                }
+                build(s, sets)
+            },
+        )
+    }
+
                 | Sort::Record(_)
                 | Sort::Function { .. },
             ) => self.fail(
