@@ -5,8 +5,8 @@ use warpspec_abi::{FaultCause, TrapReason};
 use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind};
 use warpspec_value::canon::{self, CanonValue, CheckError, ops};
 
+use super::super::entries::CardinalityCharge;
 use super::super::env::Env;
-use super::super::value::Demand;
 use super::super::{Fails, Halt, MAX_UNROLL, R, Spec, St, Trial, members, sorts};
 use crate::pipeline::core_ir::{CoreVal, FaultSite, SiteCause, stmts_need_runtime};
 
@@ -34,6 +34,10 @@ enum Joins {
 pub(in crate::pipeline::specialize) struct Loose {
     members: Vec<CanonValue>,
     sorts: Vec<(Sorts, Vec<CanonValue>)>,
+    /// What one walk of the set costs, none past 64 bits
+    charge: Option<CardinalityCharge>,
+    /// Whether TLC appends what it lists one entry at a time, which a literal does not
+    grows: bool,
 }
 
 /// When TLC sorts the members of an enumerated set that is the set itself or a part of it
@@ -63,11 +67,13 @@ pub(in crate::pipeline::specialize) enum Asked {
 }
 
 impl Loose {
-    /// The set that enumerates `members`
-    fn enumerated(members: Vec<CanonValue>) -> Self {
+    /// The literal of `entries` that enumerates `members`
+    fn enumerated(members: Vec<CanonValue>, entries: usize) -> Self {
         Loose {
             sorts: vec![(Sorts::Listed, members.clone())],
+            charge: Some(CardinalityCharge::listed(members.len(), entries)),
             members,
+            grows: false,
         }
     }
 
@@ -264,7 +270,7 @@ impl<'a> Spec<'a> {
                         Err(h @ Halt::Halted(_)) => return Err(h),
                     }
                 }
-                Ok(Trial::Proof(Some(Loose::enumerated(all))))
+                Ok(Trial::Proof(Some(Loose::enumerated(all, xs.len()))))
             });
         }
         if let ExprKind::Product(factors) = &e.kind {
@@ -289,17 +295,14 @@ impl<'a> Spec<'a> {
             let mut all: Vec<CanonValue> = Vec::new();
             let mut sorts = Vec::new();
             let mut values = Vec::with_capacity(parts.len());
+            let mut charge = Some(CardinalityCharge::EMPTY_UNION);
             for (i, part) in parts.iter().enumerate() {
-                let xs = match s.trial(|s| s.value_by(part, &env, st, Demand::Listed)) {
-                    Ok(CoreVal::Static(v)) => match members(&v) {
-                        Some(xs) => {
-                            let xs = xs.to_vec();
-                            values.push(v);
-                            xs
-                        }
-                        None => return Ok(None),
-                    },
-                    Ok(CoreVal::Dynamic(..)) | Err(Halt::Fails(_)) => return Ok(None),
+                let (xs, listing) = match s.trial(|s| s.charged_members(part, &env, st)) {
+                    Ok(Some((v, xs, listing))) => {
+                        values.push(v);
+                        (xs, Some(listing))
+                    }
+                    Ok(None) | Err(Halt::Fails(_)) => return Ok(None),
                     Err(Halt::Decline(_)) => match s.loose_members(part, &env, st)? {
                         Some(part) => {
                             let sorted = match (*op, eager) {
@@ -312,12 +315,13 @@ impl<'a> Spec<'a> {
                                 _ => Some(Sorts::Opened),
                             };
                             sorts.extend(sorted.into_iter().flat_map(|when| part.sorted_by(when)));
-                            part.members
+                            (part.members, part.charge)
                         }
                         None => return Ok(None),
                     },
                     Err(h @ Halt::Halted(_)) => return Err(h),
                 };
+                charge = charge.zip(listing).and_then(|(all, part)| all.sum(part));
                 let before = all.len();
                 for x in xs {
                     if all.contains(&x) {
@@ -354,6 +358,8 @@ impl<'a> Spec<'a> {
             Ok(Some(Loose {
                 members: all,
                 sorts,
+                charge,
+                grows: true,
             }))
         };
         self.probe(|s| match read(s) {
@@ -361,6 +367,23 @@ impl<'a> Spec<'a> {
             Err(Halt::Fails(_) | Halt::Decline(_)) => Ok(Trial::Proof(None)),
             Err(h @ Halt::Halted(_)) => Err(h),
         })
+    }
+
+    /// The value and the members of the set `e`, which the model tells, with what walking it costs
+    fn charged_members(
+        &mut self,
+        e: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+    ) -> R<Option<(CanonValue, Vec<CanonValue>, CardinalityCharge)>> {
+        let CoreVal::Static(set) = self.listed(e, env, st)? else {
+            return Ok(None);
+        };
+        let Some(xs) = members(&set).map(|xs| xs.to_vec()) else {
+            return Ok(None);
+        };
+        let charge = self.factor((), e, env, st).charge(xs.len() as u64);
+        Ok(Some((set, xs, charge)))
     }
 
     /// What TLC does looking for `x`, which is no member of `all`, in the set of those
@@ -386,25 +409,27 @@ impl<'a> Spec<'a> {
     fn loose_product(&mut self, factors: &'a [Expr], env: &Env<'a>, st: &St) -> R<Option<Loose>> {
         let mut told = Vec::with_capacity(factors.len());
         let mut sorts = Vec::new();
+        let mut charge = Some(CardinalityCharge::EMPTY_PRODUCT);
         for x in factors {
             let listed = self.probe(|s| {
-                Ok(Trial::Proof(match s.listed(x, env, st) {
-                    Ok(CoreVal::Static(set)) => members(&set).map(|xs| xs.to_vec()),
-                    Ok(CoreVal::Dynamic(..)) | Err(Halt::Fails(_) | Halt::Decline(_)) => None,
+                Ok(Trial::Proof(match s.charged_members(x, env, st) {
+                    Ok(listed) => listed.map(|(_, xs, charge)| (xs, Some(charge))),
+                    Err(Halt::Fails(_) | Halt::Decline(_)) => None,
                     Err(h @ Halt::Halted(_)) => return Err(h),
                 }))
             })?;
             let listed = match listed {
-                Some(xs) => Some(xs),
+                Some(listed) => Some(listed),
                 None => self.loose_members(x, env, st)?.map(|factor| {
                     sorts.extend(factor.sorts);
-                    factor.members
+                    (factor.members, factor.charge)
                 }),
             };
-            match listed {
-                Some(xs) => told.push(xs),
-                None => return Ok(None),
-            }
+            let Some((xs, listing)) = listed else {
+                return Ok(None);
+            };
+            told.push(xs);
+            charge = charge.zip(listing).and_then(|(all, factor)| all.product(factor));
         }
         let factors = told.iter().map(Vec::as_slice).collect();
         let Ok(rows) = ops::product_rows(factors, MAX_UNROLL, "a product of sets") else {
@@ -419,17 +444,29 @@ impl<'a> Spec<'a> {
         }
         let rows = rows.into_iter().map(|row| self.tree.seq(row));
         let members: Option<_> = rows.collect::<Result<_, _>>().ok();
-        Ok(members.map(|members| Loose { members, sorts }))
+        Ok(members.map(|members| Loose {
+            members,
+            sorts,
+            charge,
+            grows: true,
+        }))
     }
 
     /// The members of `set` in no order TLC gives them, once `asked` has TLC sort those it sorts
-    /// together, none where it may end the walk before it sorts some it cannot
+    /// together, none where it may end the walk before it sorts some it cannot. Declines where
+    /// that walk may pass what TLC lists, as the walk of a set one value holds does
     pub(in crate::pipeline::specialize) fn listed_loosely(
         &mut self,
         set: Loose,
         asked: Asked,
         id: Option<ExprId>,
     ) -> R<Option<Vec<CanonValue>>> {
+        match asked {
+            Asked::Nothing | Asked::First | Asked::Each if set.grows => {
+                self.charge_walk(set.charge, id)?;
+            }
+            Asked::Nothing | Asked::Empty | Asked::First | Asked::Each => {}
+        }
         for (when, members) in &set.sorts {
             match (when, asked) {
                 (Sorts::Made, _)

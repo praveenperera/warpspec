@@ -55,13 +55,13 @@ pub(super) struct CardinalityCharge {
 
 impl CardinalityCharge {
     /// The one context, or the one tuple, of no sets
-    const EMPTY_PRODUCT: Self = Self {
+    pub(super) const EMPTY_PRODUCT: Self = Self {
         members: 1,
         entries: 1,
     };
 
     /// The entries of no set
-    const EMPTY_UNION: Self = Self {
+    pub(super) const EMPTY_UNION: Self = Self {
         members: 0,
         entries: 0,
     };
@@ -74,8 +74,16 @@ impl CardinalityCharge {
         Self { members, entries }
     }
 
+    /// A literal of `entries` that hold this many `members`
+    pub(super) fn listed(members: usize, entries: usize) -> Self {
+        Self {
+            members: members as u64,
+            entries: entries as u64,
+        }
+    }
+
     /// Every combination of the entries of both, none past 64 bits
-    fn product(self, other: Self) -> Option<Self> {
+    pub(super) fn product(self, other: Self) -> Option<Self> {
         Some(Self {
             members: self.members.checked_mul(other.members)?,
             entries: self.entries.checked_mul(other.entries)?,
@@ -88,7 +96,7 @@ impl CardinalityCharge {
     }
 
     /// The entries of both, one after the other, none past 64 bits
-    fn sum(self, other: Self) -> Option<Self> {
+    pub(super) fn sum(self, other: Self) -> Option<Self> {
         Some(Self {
             members: self.members.checked_add(other.members)?,
             entries: self.entries.checked_add(other.entries)?,
@@ -170,7 +178,7 @@ impl<S> Factor<S> {
         }
     }
 
-    fn charge(&self, members: u64) -> CardinalityCharge {
+    pub(super) fn charge(&self, members: u64) -> CardinalityCharge {
         CardinalityCharge::of(members, self.walk)
     }
 }
@@ -463,8 +471,24 @@ fn copy_entries<T, E>(
 #[derive(Clone, Copy)]
 struct Narrowing {
     op: SetOp,
+    /// Whether TLC makes the set at once. It lists one it keeps lazily instead
+    at_once: bool,
     /// Whether TLC tests every member, whatever the tests before it gave
     every: bool,
+}
+
+impl Narrowing {
+    /// The set TLC makes at once, and the one it keeps, where it is asked for `d`.
+    /// `SetEnumValue.cap` and `diff` test every member, and so does listing a lazy set. Its
+    /// `isEmpty` ends at the first member left
+    fn eager_and_lazy(op: SetOp, d: Demand) -> (Self, Self) {
+        let narrowing = |at_once| Self {
+            op,
+            at_once,
+            every: at_once || d.lists_whole(),
+        };
+        (narrowing(true), narrowing(false))
+    }
 }
 
 impl<'a> Spec<'a> {
@@ -579,6 +603,16 @@ impl<'a> Spec<'a> {
             CardinalityCharge::EMPTY_PRODUCT,
             |charge, (factor, members)| charge.product(factor.charge(members?)),
         );
+        self.charge_walk(charge, id)
+    }
+
+    /// Charges a walk of a set TLC may keep lazily, which costs `charge`. One that repeats a
+    /// member does so at every later walk too
+    pub(super) fn charge_walk(
+        &mut self,
+        charge: Option<CardinalityCharge>,
+        id: Option<ExprId>,
+    ) -> R<()> {
         let listed = match charge.is_some_and(CardinalityCharge::repeats) {
             true => Listed::EachWalk,
             false => Listed::Once,
@@ -917,16 +951,7 @@ impl<'a> Spec<'a> {
         d: Demand,
         id: Option<ExprId>,
     ) -> R<Evaluated> {
-        // `cap` of a set TLC lists tests every member, and so does listing a `SetCapValue`.
-        // Its `isEmpty` ends at the first member left
-        let op = SetOp::Intersect;
-        let (eager, lazy) = (
-            Narrowing { op, every: true },
-            Narrowing {
-                op,
-                every: d.lists_whole(),
-            },
-        );
+        let (eager, lazy) = Narrowing::eager_and_lazy(SetOp::Intersect, d);
         let enumerate_lazy = |s: &mut Self, target_right: SetVal<'a>| -> R<Evaluated> {
             if d.is_evaluated() {
                 return s.discarded_set(id).map(Evaluated::from);
@@ -1058,15 +1083,7 @@ impl<'a> Spec<'a> {
             SetOp::Intersect => d.of_tested(),
             SetOp::Difference => self.opened((left, left_env), st, d, id)?,
         };
-        // `SetEnumValue.cap` and `diff` test every member, and so does listing a lazy set.
-        // Its `isEmpty` ends at the first member left
-        let (eager, lazy) = (
-            Narrowing { op, every: true },
-            Narrowing {
-                op,
-                every: d.lists_whole(),
-            },
-        );
+        let (eager, lazy) = Narrowing::eager_and_lazy(op, d);
         if op == SetOp::Intersect
             && (reduces[1] || d.tests_empty())
             && (ca == Some(false) || self.may_stay_lazy(left, left_env, st)?)
@@ -1586,12 +1603,20 @@ impl<'a> Spec<'a> {
 
     fn narrow_receiver(
         &mut self,
-        base: Evaluated,
+        mut base: Evaluated,
         target: SetVal<'a>,
         (expr, env, st): (&'a Expr, &Env<'a>, &St),
-        Narrowing { op, every }: Narrowing,
+        Narrowing { op, at_once, every }: Narrowing,
         id: Option<ExprId>,
     ) -> R<Evaluated> {
+        // TLC lists a set it keeps to narrow it, with the entries of every set that one lists
+        if matches!(base.raw, RawEntries::Unknown)
+            && self.value_class(st, expr, env).class.reduces() == Some(false)
+        {
+            let members = self.listed_most(&base.value, id)?;
+            self.charge_operands(op, [(members, false), (None, false)], id)?;
+            base.raw = self.entries.bound();
+        }
         let known = self.computed_val(st, expr, env, &base.value);
         let kind = self.member_func_kind(st, expr, env);
         let pure_op = id.is_none_or(|eid| !self.facts.effects.at(eid).any());
@@ -1624,7 +1649,7 @@ impl<'a> Spec<'a> {
             )
         });
         self.unlisted = outer;
-        Ok(self.survivors(base, result?, id)?.reducible(true))
+        Ok(self.survivors(base, result?, id)?.reducible(at_once))
     }
 
     fn survivors(&mut self, base: Evaluated, value: CoreVal, id: Option<ExprId>) -> R<Evaluated> {

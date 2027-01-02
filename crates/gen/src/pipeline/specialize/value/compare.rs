@@ -389,7 +389,7 @@ impl<'a> Spec<'a> {
             }
         }
         let [x, y] = sets;
-        let (x, y) = (self.set_size(x, id)?, self.set_size(y, id)?);
+        let (x, y) = (self.set_count(x, id)?, self.set_count(y, id)?);
         self.eq(x, y, id).map(Some)
     }
 
@@ -459,16 +459,6 @@ impl<'a> Spec<'a> {
             }
         }
         Ok(None)
-    }
-
-    fn set_size(&mut self, set: &CoreVal, id: Option<ExprId>) -> R<CoreVal> {
-        match set {
-            CoreVal::Static(c) => match members(c) {
-                Some(xs) => self.int(xs.len()),
-                None => unsupported("the size of a value that is no set"),
-            },
-            CoreVal::Dynamic(..) => self.cardinality(set.clone(), id),
-        }
     }
 
     /// Whether evaluating `e` shows nothing and raises at most an evaluation error, the class of
