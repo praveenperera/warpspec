@@ -27,7 +27,17 @@ fn assert_all_backends(what: &str, tla: &str, cfg: &str, others: &[(&str, &str)]
                 assert_eq!(code, Some(exit), "{at}: {v}");
                 assert_eq!(v["violation"]["property"], name, "{at}: {v}");
             }
-            _ => unreachable!("unexpected verdict kind for assert_all_backends"),
+            Verdict::ErrorTrace(exit, var, states) => {
+                assert_eq!(code, Some(exit), "{at}: {v}");
+                assert_eq!(v["violation"], serde_json::Value::Null, "{at}: {v}");
+                let trace = v["trace"].as_array().expect("a trace");
+                let values: Vec<_> = trace.iter().map(|s| s["tla"][var].as_str()).collect();
+                let want: Vec<_> = states.iter().map(|&s| Some(s)).collect();
+                assert_eq!(values, want, "{at}: {v}");
+            }
+            Verdict::Refused | Verdict::Unsupported => {
+                unreachable!("unexpected verdict kind for assert_all_backends")
+            }
         }
     }
 }
