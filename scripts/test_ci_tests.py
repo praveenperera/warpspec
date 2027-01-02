@@ -478,6 +478,7 @@ class FastLocal(unittest.TestCase):
                 patch.object(ci, "snapshot", return_value=({"README.md"}, "tree")) as tree, \
                 patch.object(ci.subprocess, "check_output", return_value=b"version") as version, \
                 patch.object(ci, "run_checks", return_value=True) as run, \
+                patch.object(ci, "run_beside", return_value=True), \
                 redirect_stdout(io.StringIO()) as output:
             ci.main(["fast-local"])
             ci.main(["fast-local"])
@@ -496,6 +497,38 @@ class FastLocal(unittest.TestCase):
             ci.main(["fast-local", "--paths", "scripts/ci_tests.py"])
             self.assertEqual(run.call_count, 12)
             self.assertEqual(output.getvalue().count("reused (unchanged)"), 1)
+
+    def test_a_local_check_of_the_sources_runs_beside_the_tests_and_fails_the_run(self):
+        seen = {"beside": [], "tests": []}
+
+        def checks(asked):
+            seen["tests"] += [c.name for c in asked]
+            return True
+
+        def beside(fails):
+            def run(check):
+                seen["beside"].append(check.name)
+                return check.name != fails
+            return run
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, CARGO_TARGET_DIR=tmp), \
+                patch.object(ci, "snapshot", return_value=({"crates/sema/src/lib.rs"}, "tree")), \
+                patch.object(ci.subprocess, "check_output", return_value=b"version"), \
+                patch.object(ci, "sliced", return_value=ci.Slice()), \
+                patch.object(ci, "run_checks", side_effect=checks), \
+                patch.object(ci, "require_answer"), \
+                redirect_stdout(io.StringIO()) as output:
+            for fails in ("kept-tests", "check-arch", "check-internal-ids"):
+                with patch.object(ci, "run_beside", side_effect=beside(fails)), self.assertRaises(SystemExit):
+                    ci.main(["fast-local"])
+            self.assertNotIn("passed", output.getvalue())
+            seen = {"beside": [], "tests": []}
+            with patch.object(ci, "run_beside", side_effect=beside(None)):
+                ci.main(["fast-local"])
+        self.assertEqual(sorted(seen["beside"]), ["check-arch", "check-internal-ids", "kept-tests"])
+        self.assertLessEqual({"preflight", "test", "ratchets", "clippy"}, set(seen["tests"]))
+        self.assertFalse(set(seen["tests"]) & set(ci.SOURCE_CHECKS))
+        self.assertIn("fast-local: passed", output.getvalue())
 
     def test_failure_is_visible_before_next_check_and_does_not_cancel_it(self):
         first = ci.Check("one", "crates/gen", ("fake", "a b"))

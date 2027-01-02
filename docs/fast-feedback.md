@@ -51,7 +51,9 @@ Pre-push and CI always run their checks independently of this stamp.
 
 Failures print the check, owner, exit status and reproduction command immediately.
 Independent checks continue. A failed preflight blocks test execution that
-depends on the policy. In `ci.yml`, `preflight` checks only the plan and its configuration, since
+depends on the policy. The checks that only read the sources (`check-arch`, `check-internal-ids`,
+`kept-tests` and `release-inventory`) run beside the tests at the lowest priority, and each prints
+its result when it ends. In `ci.yml`, `preflight` checks only the plan and its configuration, since
 every job waits for it. The tests of the scripts run beside the others in `script-tests`, on every
 pull request, and `ci-required` needs them. See [local audit limits](../xtask/README.md#select-soundness-tests).
 
