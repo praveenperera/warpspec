@@ -129,7 +129,7 @@ does not exist.
 | `rustc` comparison | `macos-rustc`, `rustc-check` 1–4 of 4, `rustc-cli` 1–4 of 4, `rustc-cross_product` 1 of 1, `rustc-tlc` 1 of 1, `windows-rustc` | The `soundness-audit` label asks for it | It builds one runner per spec and costs more than all other tests | `nightly-soundness.yml` `audit`: nightly on `master`; `release.yml` `soundness-audit`: version tag; `soundness-audit.yml` `platform-rustc`, `soundness-audit.yml` `shards`: by hand |
 | Full soundness audit | `soundness_audit` 1–18 of 18 | Always the fixed regressions and the modules the change selects | It adds 18 long jobs | `nightly-soundness.yml` `audit`: nightly on `master`; `release.yml` `soundness-audit`: version tag; `soundness-audit.yml` `shards`: by hand |
 | Release archives and packaged install | `build-linux`, `crates-smoke`, `upload-assets` | The change touches the release files, npm packages or manifests | They take about 20 minutes, and `master` checks them before any tag | `release.yml` `build-linux`, `release.yml` `crates-smoke`, `release.yml` `upload-assets`: push to `master` |
-| Kani, Miri and Lean | `miri-core`, `miri-tableau`, `verify` | The change touches a path the workflow lists | Each proves named crates or models | `kani.yml` `verify`, `lean.yml` `verify`, `miri.yml` `miri-core`, `miri.yml` `miri-tableau`: push to `master` that changes those paths or by hand |
+| Kani, Miri and Lean | `miri-core`, `miri-tableau`, `verify` | The change touches a crate that a Kani or Miri job builds, a cargo manifest or lockfile, the planner, or the Lean sources | Each proves named crates or models | `kani.yml` `verify`, `lean.yml` `verify`, `miri.yml` `miri-core`, `miri.yml` `miri-tableau`: push to `master` that changes those paths or by hand |
 | Answers of the previous release | `check` | Never | The build does not give every recorded answer yet, so each pull request would fail. `preflight` checks that no recorded answer changes | `nightly-soundness.yml` `kept-answers`: nightly on `master`; `release.yml` `kept-answers`: version tag |
 | Sentinel models and their TLC samples | `sentinel` | The change can reach the product, the models or `xtask` | A test, a script or documentation cannot change an answer of the product | `pr-fast-feedback.yml` `slice`: push to `master` |
 | Tests of the sentinel's grader | `sentinel_grader` | The change can reach `xtask`, a crate it builds from, or the models | The grader's tests run on fake checkers, so a change to the product alone cannot fail them | `pr-fast-feedback.yml` `slice`: push to `master` |
@@ -217,8 +217,8 @@ there would end the batch later. A `generator` job on each system runs the tests
 New cases get the suite median weight. Plan totals estimate serial work and
 exclude compilation and runner queues.
 
-macOS and Windows jobs start beside `quick-gate`, not after it, so a commit that fails the gate
-still uses their runners. Waiting would end every full batch about 6 minutes later.
+macOS, Windows and `host` jobs start beside `quick-gate`, not after it, so a commit that fails the
+gate still uses their runners. Waiting would end each of them about 5 minutes later.
 
 A job saves its dependency cache once everything is built, also when a test fails. GitHub keeps
 a branch's caches for that branch alone, except for those of `master`, which every branch reads.
@@ -234,7 +234,10 @@ python3 scripts/ci_timings.py RUN windows-cli 1 'windows \(cli .*'
 
 On a pull request, `failed-last` first runs the Linux tests that failed in the
 last failing run of the same branch. It waits for no other build, so a failure
-that remains shows early. The planned jobs still run every test they hold.
+that remains shows early. The planned jobs still run every test they hold. Each
+test runs with the command, settings and cache of the job that holds it, and the
+job fails unless exactly the named tests ran. A test that the sources no longer
+hold is left out with a notice, and so is one whose job has passed since.
 
 A failed shard emits a GitHub annotation and job summary while other shards
 continue. Reproduce on the reported platform at the same commit. Retry only
