@@ -2240,6 +2240,16 @@ fn checks_count_only_on_the_states_a_log_can_pass() {
                 ["invariant evaluation error"; 2],
             ),
             (
+                format!("Inv == IF x = {bad} THEN 5 ELSE TRUE"),
+                "INVARIANT Inv",
+                ["invariant evaluation error"; 2],
+            ),
+            (
+                format!("Inv == IF x = {bad} THEN \"no\" ELSE x # 77"),
+                "INVARIANT Inv",
+                ["invariant evaluation error"; 2],
+            ),
+            (
                 if line == 1 {
                     format!("Inv == x # {bad}")
                 } else {
@@ -2292,6 +2302,42 @@ fn checks_count_only_on_the_states_a_log_can_pass() {
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+/// An invariant that is a Boolean on no state fails only where the log meets a state, never on
+/// one a CONSTRAINT prunes or no line matches, though Init gives both
+#[test]
+fn an_invariant_that_is_never_a_boolean_fails_only_on_a_matched_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = "EXTENDS Naturals\nVARIABLE x\nInit == x \\in 0..1\nNext == UNCHANGED x\nKeep == x # 0\nInv == x + 1";
+    for (config, line, exit) in [
+        ("INVARIANT Inv", r#"{"x":0}"#, 22),
+        ("CONSTRAINT Keep\nINVARIANT Inv", r#"{"x":1}"#, 22),
+        ("CONSTRAINT Keep\nINVARIANT Inv", r#"{"x":0}"#, 20),
+        ("INVARIANT Inv", r#"{"x":9}"#, 20),
+    ] {
+        for backend in ["auto", "interp", "jit"] {
+            let what = format!("{config} {line} {backend}");
+            let (code, v) = case(
+                dir.path(),
+                body,
+                config,
+                &[line],
+                &["--no-stutter"],
+                backend,
+            );
+            assert_eq!(code, exit, "{what}: {v}");
+            assert_eq!(v["frontier"], 0, "{what}: {v}");
+            if exit == 22 {
+                let violation = &v["violation"];
+                assert_eq!(
+                    violation["kind"], "invariant evaluation error",
+                    "{what}: {v}"
+                );
+                assert_eq!(violation["line"], 1, "{what}: {v}");
             }
         }
     }

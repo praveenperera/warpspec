@@ -539,8 +539,8 @@ fn an_error_computing_a_later_successor_raises_in_the_replay() {
 
 /// With nothing else in the replay, breadth-first search exits 76 for an invariant's error
 /// on a later state, and `-continue` with the error's own class: 14 for a false `Assert`, 255
-/// for any other. A forced compiled search declines the cardinality of an infinite set and an
-/// invariant that is not a Boolean, which the default backend answers on the interpreter
+/// for any other. A forced compiled search declines the cardinality of an infinite set, which
+/// the default backend answers on the interpreter
 #[test]
 fn continue_exits_with_the_errors_own_class() {
     let errors = [
@@ -564,10 +564,68 @@ fn continue_exits_with_the_errors_own_class() {
     ];
     for (name, e, tlc) in errors {
         let mut own = case(name, "x' = 1", &[e], tlc);
-        if matches!(name, "OwnInfinite" | "OwnNotBoolean") {
+        if name == "OwnInfinite" {
             own.runs = ("TTRRRR", "TTRR");
         }
         assert_case(&own, Some((2, 2)));
+    }
+}
+
+/// An invariant that is no Boolean is an error of TLC's `Assert.fail` like any other, on a
+/// successor a constraint prunes too, where TLC's replay evaluates the invariant again. TLC
+/// tests the value once its evaluation has returned, so no expression is left on its call stack
+#[test]
+fn an_invariant_that_is_no_boolean_is_placed_in_the_replay() {
+    let pruned = |name, defs, cfg| Case {
+        defs,
+        cfg,
+        ..case(name, TWO, &["TRUE", "5"], (75, 75))
+    };
+    // 0 and 1 are kept, and 2, which raises, is generated but pruned
+    for c in [
+        pruned("PrunedNotBoolean", "Keep == x # 2", "CONSTRAINT Keep\n"),
+        pruned(
+            "ActionPrunedNotBoolean",
+            "Keep == x' # 2",
+            "ACTION_CONSTRAINT Keep\n",
+        ),
+    ] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (tla, cfg) = spec(&c);
+        let (p, f) = write_spec(dir.path(), c.name, &tla, &cfg);
+        for run in RUNS {
+            let at = format!("{} on {run}", c.name);
+            let (backend, extra) = run_args(run, dir.path());
+            let (code, v) = check(&p, &f, backend, &extra);
+            assert_eq!(code, Some(75), "{at}: {v}");
+            assert_eq!(v["error"]["kind"], "evaluation", "{at}: {v}");
+            assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
+            assert_eq!(xs(&v), [0, 2], "{at}: {v}");
+            let s = stopped(&v);
+            let counts = ["generated", "distinct", "depth"].map(|k| s[k].as_u64());
+            assert_eq!(counts, [3, 2, 2].map(Some), "{at}: {v}");
+        }
+        for backend in CONTINUE {
+            for (extra, reports) in [(None, 1), (Some("-continue"), 2)] {
+                let args: Vec<_> = extra.into_iter().chain([c.name]).collect();
+                let (code, text) = tlc(dir.path(), backend, &args);
+                let at = format!("{} {extra:?} on {backend}", c.name);
+                assert_eq!(code, Some(75), "{at}: {text}");
+                assert!(
+                    text.contains("    The error call stack is empty."),
+                    "{at}: {text}"
+                );
+                let named = text.matches("Evaluating invariant Inv failed.").count();
+                assert_eq!(named, reports, "{at}: {text}");
+            }
+        }
+    }
+    // of two siblings, the one TLC's replay meets gives the exit, whichever is no Boolean
+    for c in [
+        case("RaiseModuleThenNotBoolean", TWO, &[MODULE, "5"], (75, 75)),
+        case("RaiseNotBooleanThenModule", TWO, &["5", MODULE], (255, 255)),
+    ] {
+        assert_case(&c, Some((2, 3)));
     }
 }
 
