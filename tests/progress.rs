@@ -670,7 +670,7 @@ fn a_short_compiled_search_explains_the_restart_before_totals() {
     let text = read_to_string(path).unwrap();
     assert_eq!(status.code(), Some(0), "{text}");
     let notice = format!(
-        "Search restarted on the interpreter because a value left the JIT runner's encoding ({}). Counts start again at Init.",
+        "Search restarted on the interpreter because a value left the JIT runner's encoding ({}: integer exceeds the canonical width). Counts start again at Init.",
         warpspec_abi::TrapReason::Capacity.description()
     );
     assert_eq!(text.matches(&notice).count(), 1, "{args:?}: {text}");
