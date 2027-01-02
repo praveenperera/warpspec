@@ -727,3 +727,26 @@ test = "warpspec/upgrade::release_without_a_working_generator_is_refused"
 change = "deleted"
 code_gone = ["t"]
 reason = "The second binary, tla-gpu-gen, is no longer part of a release; the same rule for a broken or wrong-version warpspec is tested"
+
+[[replaced]]
+test = "xtask/lib::ratchet::tests::detects_deleted_test_function"
+change = "deleted"
+protected_by = ["xtask/lib::verify::kept_tests::tests::a_deleted_test_fails_by_name"]
+reason = "A file that loses one of its two tests fails by the lost one's name"
+
+[[replaced]]
+test = "xtask/lib::ratchet::tests::detects_weakened_answer_to_stop_and_disjunctive_branch"
+change = "deleted"
+protected_by = [
+    "xtask/lib::verify::kept_tests::tests::an_answer_that_became_a_refusal_fails",
+    "xtask/lib::verify::kept_tests::tests::a_test_that_also_accepts_a_stop_fails",
+]
+reason = "An expected exit or result that became a stop's fails, and so does a branch that accepts a stop beside the answer"
+
+[[replaced]]
+test = "xtask/lib::ratchet::tests::strengthening_or_adding_tests_passes"
+change = "deleted"
+protected_by = [
+    "xtask/lib::verify::kept_tests::tests::a_stop_that_became_an_answer_and_a_new_test_are_kept",
+]
+reason = "A test whose expected stop became an answer passes, and so does a new test beside it"

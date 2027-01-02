@@ -651,7 +651,7 @@ tests, so a file no target loads counts as deleted.
 | Result | Meaning |
 |---|---|
 | `DELETED` | No test has its name, its body, or a name its history leads to |
-| `NOT RUN` | It gained `#[ignore]` or a `cfg` condition |
+| `NOT RUN` | It gained `#[ignore]`, or a `cfg` condition that is not met on Linux, macOS or Windows, which the line names |
 | `WEAKENED` | An expected answer became a stop, checks were only removed, or a row of `specs/regress/manifest.json` or `results/tlc-suite/baseline.tsv` changed for the worse |
 
 The same rules hold for the helpers and tables tests share. To replace a test, add an entry to

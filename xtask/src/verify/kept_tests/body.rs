@@ -24,6 +24,10 @@ struct Row {
     only_for: BTreeSet<String>,
 }
 
+/// The exit codes of an answer that is no pass. A 0 is too often a count to read as one
+const ANSWER_EXITS: [&str; 9] = ["10", "11", "12", "13", "14", "75", "76", "77", "255"];
+const STOP_EXIT: &str = "1";
+
 /// What a row says the tool does
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Expects {
@@ -141,7 +145,34 @@ impl Body {
         if refused.is_empty() {
             refused.extend(refused_instead(&all, &all_now));
         }
+        let new = left(&all_now, &all);
+        let found =
+            (exits_now_stops(&gone, &new).into_iter()).chain(self.stops_also_accepted(&new));
+        for found in found {
+            let known = |now: &String| refused.iter().any(|r| r.now.contains(now));
+            if !found.now.iter().all(known) {
+                refused.push(found);
+            }
+        }
         (!refused.is_empty()).then_some(Weaker::AnswerBecameRefusal(refused))
+    }
+
+    /// The conditions of `new` that accept a stop of an input this body already had, whose answer
+    /// may still be accepted beside it
+    fn stops_also_accepted(&self, new: &[&Row]) -> Vec<Refused> {
+        let had = self.literals();
+        (new.iter())
+            .filter(|row| {
+                row.expects == Expects::Refusal
+                    && row.tokens[0] == "if"
+                    && row.about.iter().all(|input| had.contains(input.as_str()))
+            })
+            .map(|row| Refused {
+                inputs: row.about.iter().cloned().collect(),
+                gone: Vec::new(),
+                now: vec![row.text()],
+            })
+            .collect()
     }
 
     fn by_input(&self) -> BTreeMap<&str, Vec<&Row>> {
@@ -389,6 +420,25 @@ fn refused_instead(was: &[&Row], now: &[&Row]) -> Option<Refused> {
         gone: answers.into_iter().map(Row::text).collect(),
         now: refusals.into_iter().map(Row::text).collect(),
     })
+}
+
+/// The rows of `gone` that `new` still has but for an exit code of an answer, which is a stop's now
+fn exits_now_stops(gone: &[&Row], new: &[&Row]) -> Vec<Refused> {
+    let stops = |was: &Row, now: &Row| {
+        let mut changed = (was.tokens.iter().zip(&now.tokens)).filter(|(was, now)| was != now);
+        was.tokens.len() == now.tokens.len()
+            && changed.all(|(was, now)| ANSWER_EXITS.contains(&was.as_str()) && now == STOP_EXIT)
+    };
+    (gone.iter())
+        .filter_map(|was| {
+            let now = new.iter().find(|now| stops(was, now))?;
+            Some(Refused {
+                inputs: was.about.iter().cloned().collect(),
+                gone: vec![was.text()],
+                now: vec![now.text()],
+            })
+        })
+        .collect()
 }
 
 /// The strings of a row that name an input: not a field's name, nor what an `assert` compares
