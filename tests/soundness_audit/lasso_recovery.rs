@@ -40,7 +40,7 @@
 use serde_json::{Value, json};
 
 use crate::harness::AUTO_COLD;
-use crate::support::{check, write_spec};
+use crate::support::{check, check_every_run, totals, write_spec};
 
 /// TLC's answer for one spec: its exit, totals (generated, distinct), the values of `x` its
 /// trace or lasso shows as a JSON array, and what it prints, in order
@@ -773,14 +773,6 @@ fn shown(v: &Value) -> Vec<Value> {
     steps.iter().map(|s| s["vars"]["x"].clone()).collect()
 }
 
-/// Totals from a completed search or from where a search stopped
-fn totals(v: &Value) -> &Value {
-    [&v["stopped_bfs"], &v["compiled_bfs"]]
-        .into_iter()
-        .find(|t| !t.is_null())
-        .unwrap_or(&v["stats"])
-}
-
 #[test]
 fn lasso_recovery_and_view_successors_follow_tlc() {
     for case in CASES {
@@ -818,5 +810,275 @@ fn lasso_recovery_and_view_successors_follow_tlc() {
                 assert_eq!(v["error"]["kind"], "liveness_evaluation", "{at}: {v}");
             }
         }
+    }
+}
+
+/// What TLC's `CounterExample` holds of one failure
+struct Recorded {
+    name: &'static str,
+    cfg: &'static str,
+    exit: i32,
+    /// The states before the cycle and in it, where the failure is a lasso
+    lasso: Option<(usize, usize)>,
+    /// Generated and distinct states
+    counts: (u64, u64),
+    /// TLC's own lines
+    prints: &'static str,
+}
+
+const RECORDED_SPEC: &str = r#"---- MODULE M ----
+EXTENDS Naturals, TLC, TLCExt
+VARIABLE x
+Up == x < 2 /\ x' = x + 1
+Down(i) == x = 2 /\ x' = i
+Init == x = 0
+ToMiddle == Up \/ Down(1)
+ToFirst == Up \/ Down(0)
+Middle == Init /\ [][ToMiddle]_x /\ WF_x(ToMiddle)
+First == Init /\ [][ToFirst]_x /\ WF_x(ToFirst)
+Stutter == Init /\ [][Up]_x /\ WF_x(Up)
+Sits == Init /\ [][Up \/ Down(2)]_x
+Still == Init /\ [][x = 7 /\ x' = 8]_x
+Never == <>(x = 5)
+NotTwo == (~<>(x = 2)) /\ (<>[](x = 2))
+Small == x < 2
+Shown == [x |-> x, twice |-> 2 * x]
+Raises == [x |-> 4 \div (x - 1)]
+Steps == {<<e[1], e[2].name, e[2].location.beginLine, e[3]>> : e \in CounterExample.action}
+Post == /\ PrintT(Steps)
+        /\ PrintT(CounterExample.state)
+        /\ PrintT(ToTrace(CounterExample))
+        /\ PrintT({e[2] : e \in {d \in CounterExample.action : d[1][1] = 3}})
+====
+"#;
+
+/// TLC 2026.11.28's answers, one worker. A lasso's counterexample holds the raw states and one
+/// more step, its closing one, by the action that takes it; a finite violation's holds the
+/// ALIAS's records
+const RECORDED: &[Recorded] = &[
+    Recorded {
+        name: "back to the middle",
+        cfg: "SPECIFICATION Middle\nPROPERTY Never\nPOSTCONDITION Post\nCHECK_DEADLOCK FALSE\n",
+        exit: 13,
+        lasso: Some((1, 2)),
+        counts: (4, 3),
+        prints: r#"{ <<<<1, [x |-> 0]>>, "Up", 4, <<2, [x |-> 1]>>>>,
+  <<<<2, [x |-> 1]>>, "Up", 4, <<3, [x |-> 2]>>>>,
+  <<<<3, [x |-> 2]>>, "Down", 5, <<2, [x |-> 1]>>>> }
+{<<1, [x |-> 0]>>, <<2, [x |-> 1]>>, <<3, [x |-> 2]>>}
+<<[x |-> 0], [x |-> 1], [x |-> 2]>>
+{ [ name |-> "Down",
+    location |->
+        [ beginLine |-> 5,
+          beginColumn |-> 12,
+          endLine |-> 5,
+          endColumn |-> 26,
+          module |-> "M" ],
+    context |-> [i |-> 1],
+    parameters |-> <<"i">> ] }"#,
+    },
+    Recorded {
+        name: "back to the first state",
+        cfg: "SPECIFICATION First\nPROPERTY Never\nPOSTCONDITION Post\nCHECK_DEADLOCK FALSE\n",
+        exit: 13,
+        lasso: Some((0, 3)),
+        counts: (4, 3),
+        prints: r#"{ <<<<1, [x |-> 0]>>, "Up", 4, <<2, [x |-> 1]>>>>,
+  <<<<2, [x |-> 1]>>, "Up", 4, <<3, [x |-> 2]>>>>,
+  <<<<3, [x |-> 2]>>, "Down", 5, <<1, [x |-> 0]>>>> }
+{<<1, [x |-> 0]>>, <<2, [x |-> 1]>>, <<3, [x |-> 2]>>}
+<<[x |-> 0], [x |-> 1], [x |-> 2]>>
+{ [ name |-> "Down",
+    location |->
+        [ beginLine |-> 5,
+          beginColumn |-> 12,
+          endLine |-> 5,
+          endColumn |-> 26,
+          module |-> "M" ],
+    context |-> [i |-> 0],
+    parameters |-> <<"i">> ] }"#,
+    },
+    Recorded {
+        name: "stuttering after an action",
+        cfg: "SPECIFICATION Stutter\nPROPERTY Never\nPOSTCONDITION Post\nCHECK_DEADLOCK FALSE\n",
+        exit: 13,
+        lasso: Some((2, 1)),
+        counts: (3, 3),
+        prints: r#"{ <<<<1, [x |-> 0]>>, "Up", 4, <<2, [x |-> 1]>>>>,
+  <<<<2, [x |-> 1]>>, "Up", 4, <<3, [x |-> 2]>>>>,
+  <<<<3, [x |-> 2]>>, "Up", 4, <<3, [x |-> 2]>>>> }
+{<<1, [x |-> 0]>>, <<2, [x |-> 1]>>, <<3, [x |-> 2]>>}
+<<[x |-> 0], [x |-> 1], [x |-> 2]>>
+{ [ name |-> "Up",
+    location |->
+        [ beginLine |-> 4,
+          beginColumn |-> 7,
+          endLine |-> 4,
+          endColumn |-> 25,
+          module |-> "M" ] ] }"#,
+    },
+    Recorded {
+        name: "stuttering on an initial state",
+        cfg: "SPECIFICATION Still\nPROPERTY Never\nPOSTCONDITION Post\nCHECK_DEADLOCK FALSE\n",
+        exit: 13,
+        lasso: Some((0, 1)),
+        counts: (1, 1),
+        prints: r#"{<<<<1, [x |-> 0]>>, "UnnamedAction", 0, <<1, [x |-> 0]>>>>}
+{<<1, [x |-> 0]>>}
+<<[x |-> 0]>>
+{}"#,
+    },
+    Recorded {
+        name: "an ALIAS changes a lasso's rows, not its counterexample",
+        cfg: "SPECIFICATION Middle\nPROPERTY Never\nALIAS Shown\nPOSTCONDITION Post\nCHECK_DEADLOCK FALSE\n",
+        exit: 13,
+        lasso: Some((1, 2)),
+        counts: (4, 3),
+        prints: r#"{ <<<<1, [x |-> 0]>>, "Up", 4, <<2, [x |-> 1]>>>>,
+  <<<<2, [x |-> 1]>>, "Up", 4, <<3, [x |-> 2]>>>>,
+  <<<<3, [x |-> 2]>>, "Down", 5, <<2, [x |-> 1]>>>> }
+{<<1, [x |-> 0]>>, <<2, [x |-> 1]>>, <<3, [x |-> 2]>>}
+<<[x |-> 0], [x |-> 1], [x |-> 2]>>
+{ [ name |-> "Down",
+    location |->
+        [ beginLine |-> 5,
+          beginColumn |-> 12,
+          endLine |-> 5,
+          endColumn |-> 26,
+          module |-> "M" ],
+    context |-> [i |-> 1],
+    parameters |-> <<"i">> ] }"#,
+    },
+    Recorded {
+        name: "an ALIAS that raises on a lasso",
+        cfg: "SPECIFICATION Middle\nPROPERTY Never\nALIAS Raises\nPOSTCONDITION Post\nCHECK_DEADLOCK FALSE\n",
+        exit: 13,
+        lasso: Some((1, 2)),
+        counts: (4, 3),
+        prints: r#"{ <<<<1, [x |-> 0]>>, "Up", 4, <<2, [x |-> 1]>>>>,
+  <<<<2, [x |-> 1]>>, "Up", 4, <<3, [x |-> 2]>>>>,
+  <<<<3, [x |-> 2]>>, "Down", 5, <<2, [x |-> 1]>>>> }
+{<<1, [x |-> 0]>>, <<2, [x |-> 1]>>, <<3, [x |-> 2]>>}
+<<[x |-> 0], [x |-> 1], [x |-> 2]>>
+{ [ name |-> "Down",
+    location |->
+        [ beginLine |-> 5,
+          beginColumn |-> 12,
+          endLine |-> 5,
+          endColumn |-> 26,
+          module |-> "M" ],
+    context |-> [i |-> 1],
+    parameters |-> <<"i">> ] }"#,
+    },
+    Recorded {
+        name: "a finite temporal violation",
+        cfg: "SPECIFICATION Sits\nPROPERTY NotTwo\nPOSTCONDITION Post\nCHECK_DEADLOCK FALSE\n",
+        exit: 12,
+        lasso: None,
+        counts: (4, 3),
+        prints: r#"{ <<<<1, [x |-> 0]>>, "Up", 4, <<2, [x |-> 1]>>>>,
+  <<<<2, [x |-> 1]>>, "Up", 4, <<3, [x |-> 2]>>>> }
+{<<1, [x |-> 0]>>, <<2, [x |-> 1]>>, <<3, [x |-> 2]>>}
+<<[x |-> 0], [x |-> 1], [x |-> 2]>>
+{}"#,
+    },
+    Recorded {
+        name: "an ALIAS a finite temporal violation records",
+        cfg: "SPECIFICATION Sits\nPROPERTY NotTwo\nALIAS Shown\nPOSTCONDITION Post\nCHECK_DEADLOCK FALSE\n",
+        exit: 12,
+        lasso: None,
+        counts: (4, 3),
+        prints: r#"{ <<<<1, [x |-> 0, twice |-> 0]>>, "Up", 4, <<2, [x |-> 1, twice |-> 2]>>>>,
+  <<<<2, [x |-> 1, twice |-> 2]>>, "Up", 4, <<3, [x |-> 2, twice |-> 4]>>>> }
+{ <<1, [x |-> 0, twice |-> 0]>>,
+  <<2, [x |-> 1, twice |-> 2]>>,
+  <<3, [x |-> 2, twice |-> 4]>> }
+<<[x |-> 0, twice |-> 0], [x |-> 1, twice |-> 2], [x |-> 2, twice |-> 4]>>
+{}"#,
+    },
+    Recorded {
+        name: "an ALIAS that raises on a finite temporal violation",
+        cfg: "SPECIFICATION Sits\nPROPERTY NotTwo\nALIAS Raises\nPOSTCONDITION Post\nCHECK_DEADLOCK FALSE\n",
+        exit: 12,
+        lasso: None,
+        counts: (4, 3),
+        prints: r#"{<<<<1, [x |-> -4]>>, "Up", 4, <<2, [x |-> 1, _ALIASEvalError |-> "The second argument of \\div is 0."]>>>>, <<<<2, [x |-> 1, _ALIASEvalError |-> "The second argument of \\div is 0."]>>, "Up", 4, <<3, [x |-> 4]>>>>}
+{<<1, [x |-> -4]>>, <<2, [x |-> 1, _ALIASEvalError |-> "The second argument of \\div is 0."]>>, <<3, [x |-> 4]>>}
+<<[x |-> -4], [x |-> 1, _ALIASEvalError |-> "The second argument of \\div is 0."], [x |-> 4]>>
+{}"#,
+    },
+    Recorded {
+        name: "an invariant with a split Next",
+        cfg: "SPECIFICATION Middle\nINVARIANT Small\nPOSTCONDITION Post\nCHECK_DEADLOCK FALSE\n",
+        exit: 12,
+        lasso: None,
+        counts: (3, 3),
+        prints: r#"{ <<<<1, [x |-> 0]>>, "Up", 4, <<2, [x |-> 1]>>>>,
+  <<<<2, [x |-> 1]>>, "Up", 4, <<3, [x |-> 2]>>>> }
+{<<1, [x |-> 0]>>, <<2, [x |-> 1]>>, <<3, [x |-> 2]>>}
+<<[x |-> 0], [x |-> 1], [x |-> 2]>>
+{}"#,
+    },
+    Recorded {
+        name: "an invariant under an ALIAS",
+        cfg: "SPECIFICATION Middle\nINVARIANT Small\nALIAS Shown\nPOSTCONDITION Post\nCHECK_DEADLOCK FALSE\n",
+        exit: 12,
+        lasso: None,
+        counts: (3, 3),
+        prints: r#"{ <<<<1, [x |-> 0, twice |-> 0]>>, "Up", 4, <<2, [x |-> 1, twice |-> 2]>>>>,
+  <<<<2, [x |-> 1, twice |-> 2]>>, "Up", 4, <<3, [x |-> 2, twice |-> 4]>>>> }
+{ <<1, [x |-> 0, twice |-> 0]>>,
+  <<2, [x |-> 1, twice |-> 2]>>,
+  <<3, [x |-> 2, twice |-> 4]>> }
+<<[x |-> 0, twice |-> 0], [x |-> 1, twice |-> 2], [x |-> 2, twice |-> 4]>>
+{}"#,
+    },
+];
+
+/// A POSTCONDITION that read a temporal violation's `CounterExample`, or the actions of a Next
+/// that TLC splits, stopped the check with no answer
+#[test]
+fn a_postcondition_reads_the_counterexample_tlc_records() {
+    for case in RECORDED {
+        for (run, code, v) in check_every_run(RECORDED_SPEC, case.cfg, &[], &[]) {
+            let at = format!("{} on {run:?}: {v}", case.name);
+            assert_eq!(code, Some(case.exit), "{at}");
+            let totals = totals(&v);
+            assert_eq!(totals["generated"], case.counts.0, "{at}");
+            assert_eq!(totals["distinct"], case.counts.1, "{at}");
+            let printed: Vec<&str> = v["prints"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{at}"))
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            assert_eq!(printed.join("\n"), case.prints, "{at}");
+            let violation = &v["violation"];
+            match case.lasso {
+                Some((stem, cycle)) => {
+                    assert_eq!(violation["property"], "Never", "{at}");
+                    let lasso = json!({"stem": stem, "cycle": cycle});
+                    assert_eq!(violation["lasso"], lasso, "{at}");
+                    assert_eq!(json!(shown(&v)), states(case.cfg, stem + cycle), "{at}");
+                }
+                None => {
+                    let property = if case.cfg.contains("Small") {
+                        "Small"
+                    } else {
+                        "NotTwo"
+                    };
+                    assert_eq!(violation["property"], property, "{at}");
+                    assert_eq!(json!(shown(&v)), states(case.cfg, 3), "{at}");
+                }
+            }
+        }
+    }
+}
+
+/// The values of `x` in the first `n` states, which `Raises` shows its own way
+fn states(cfg: &str, n: usize) -> Value {
+    match cfg.contains("Raises") {
+        true => json!([-4, 1, 4]),
+        false => json!((0..n).collect::<Vec<_>>()),
     }
 }

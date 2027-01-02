@@ -12,7 +12,6 @@ use warpspec_syntax::lower::Ast;
 
 use super::super::effects::is_random_subset;
 use super::super::options::{FinalizerOwner, Options};
-use super::super::possible::ProgramCheck;
 use super::super::program::{
     FrozenProgram, LoadMode, OnFull, Program, PropPart, SlotBound, SpecInfo,
 };
@@ -113,10 +112,9 @@ impl Scheduled<'_> {
             let WrittenConstraints { state, action } = &constraints;
             state.lowered().chain(action.lowered())
         };
-        let dumps_trace = command_checks
-            .iter()
-            .any(|c| matches!(c, ProgramCheck::TraceDump(_)));
-        let sites = (opts.coverage || dumps_trace)
+        // a trace dump writes where each step's action is, and a POSTCONDITION may read it
+        let reads_steps = !command_checks.is_empty() || !postconditions.is_empty();
+        let sites = (opts.coverage || reads_steps)
             .then(|| {
                 let init = spec_init_names.as_ref().and_then(|names| names.first());
                 let init = init.map(|n| {

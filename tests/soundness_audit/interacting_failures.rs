@@ -511,12 +511,11 @@ Post == /\ PrintT(<<"POST", Stats.distinct, Stats.generated, Stats.queue, Stats.
 /// never reaches `Late`. Its POSTCONDITION reads the statistics and counterexample of that
 /// stop: `<<"POST", 3, 3, 1, 2, 2>>`, which holds. Every run gives them too, `--no-trace`
 /// included, which drops only the report's trace, and so does the TLC adapter, in TLC's order.
-/// Under `Split`, which TLC answers alike, warpspec does not know the record of each action TLC
-/// splits `Next` into, so reading the counterexample stops the check with no part of an answer
+/// Under `Split`, whose steps TLC records by the disjunct that takes them, the answer is the same
 #[test]
 fn a_continued_deadlock_gives_its_postcondition_the_stop() {
     let post = "<<\"POST\", 3, 3, 1, 2, 2>>";
-    for next in ["Grow", "Raise"] {
+    for next in ["Grow", "Raise", "Split"] {
         let cfg = format!("INIT Init\nNEXT {next}\nINVARIANT Early Late\nPOSTCONDITION Post\n");
         for traced in [true, false] {
             let mut extra = vec!["--continue", "--threads", "1"];
@@ -565,14 +564,6 @@ fn a_continued_deadlock_gives_its_postcondition_the_stop() {
             }
             assert!(!text.contains("Late"), "{at}");
         }
-    }
-
-    let split = "INIT Init\nNEXT Split\nINVARIANT Early Late\nPOSTCONDITION Post\n";
-    for (run, code, v) in check_every_run(STOP_STATS, split, &[], &["--continue", "--threads", "1"])
-    {
-        let at = format!("Split on {run:?}: {v}");
-        let why = "TLCExt!CounterExample's action record of an action TLC's split of Next gives";
-        assert_finalizer_unsupported(&at, code, &v, why);
     }
 }
 

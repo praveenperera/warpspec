@@ -450,6 +450,14 @@ fn visit_fixture_runs(
     }
 }
 
+/// Totals from a completed search or from where a search stopped
+pub fn totals(v: &Value) -> &Value {
+    [&v["stopped_bfs"], &v["compiled_bfs"]]
+        .into_iter()
+        .find(|t| !t.is_null())
+        .unwrap_or(&v["stats"])
+}
+
 /// The exit code and report of checking module `M`, written with `tla` and `cfg` beside the
 /// modules `others`, with the extra flags `extra` on every [`Run`], in [`Run::ALL`]'s order,
 /// with tier 0 on as a user's check runs

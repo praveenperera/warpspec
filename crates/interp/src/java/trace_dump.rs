@@ -5,15 +5,12 @@ use warpspec_tlc_value::file::{FileWriter, Identity, Unopened};
 use warpspec_tlc_value::order::fields_in_tlc_order;
 
 use super::JavaNative;
-use super::counterexample::{StepAction, unnamed_action};
-use crate::action::LabelArgs;
 use crate::check::CheckError;
 use crate::diag::{TraceDump, TraceFormat};
 use crate::error::{Fault, R};
 use crate::eval::Machine;
 use crate::execution::Behavior;
 use crate::finalize::DumpWrite;
-use crate::load::SpecEntry;
 use crate::value::Value;
 
 impl TraceFormat {
@@ -51,7 +48,7 @@ impl Machine<'_> {
         let budget = self.budget();
         let i = &self.prog.interner;
         // the command line's POSTCONDITIONs run before the one that writes the spec
-        let trace = self.recorded(behavior, false, |action| self.dumped_action(action))?;
+        let trace = self.recorded(behavior, false)?;
         let written = match &dump.format {
             TraceFormat::Json => {
                 let mut names = Vec::new();
@@ -146,65 +143,5 @@ impl Machine<'_> {
         })
         .map(|result| result != Value::FALSE)
         .map_err(|f| unwritten(path, f))
-    }
-
-    /// TLC's record of the action a dumped step took: its name, where it is, and the values
-    /// it was called with
-    fn dumped_action(&self, action: StepAction<'_>) -> R<Value> {
-        let refuse = |why: String| Fault::unsupported(format!("a trace dump whose step {why}"));
-        let StepAction::Taken(Some(label)) = action else {
-            // a stutter on an initial state, which no action reached
-            return self.spec_entry_record(&unnamed_action());
-        };
-        let sites = self.prog.sites.as_ref();
-        let site = sites.and_then(|s| s.action(&label.name));
-        let body = || {
-            let action = self
-                .actions
-                .get()?
-                .get(usize::try_from(label.split).ok()?)?;
-            self.prog.locations.get(&action.predicate().0.id())
-        };
-        // TLC places a step through an INSTANCE at the INSTANCE
-        let at = site.as_ref().and_then(|s| s.instance).or_else(body);
-        let at =
-            at.ok_or_else(|| refuse(format!("takes {}, which has no known location", label.name)))?;
-        let entry = self.spec_entry_record(&SpecEntry {
-            name: label.name.to_string(),
-            loc: at.clone(),
-        })?;
-        let args = match &label.args {
-            None => return Ok(entry),
-            Some(LabelArgs::Values(args)) => args,
-            Some(LabelArgs::WithOperator(_)) => {
-                return Err(refuse(format!(
-                    "takes {}, which was called with an operator",
-                    label.name
-                )));
-            }
-        };
-        let params = site
-            .map(|s| s.params)
-            .filter(|p| p.len() == args.len())
-            .ok_or_else(|| {
-                refuse(format!(
-                    "takes {}, whose parameters are not known",
-                    label.name
-                ))
-            })?;
-        let Value::Rec(fields, _) = &entry else {
-            return Err(Fault::Internal("an action entry that is no record".into()));
-        };
-        let i = &self.prog.interner;
-        let budget = self.budget();
-        let context = params.iter().map(|p| i.atom(p)).zip(args.iter().cloned());
-        let names = params.iter().map(|p| Value::Str(i.atom(p))).collect();
-        let mut fields: Vec<_> = fields_in_tlc_order(fields).cloned().collect();
-        fields.push((
-            i.atom("context"),
-            Value::insertion_record(context.collect(), budget)?,
-        ));
-        fields.push((i.atom("parameters"), Value::tuple(budget.items(names)?)));
-        Value::insertion_record(fields, budget)
     }
 }

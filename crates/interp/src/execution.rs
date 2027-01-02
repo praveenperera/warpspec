@@ -197,11 +197,9 @@ pub(crate) enum Counterexample {
     Empty,
     /// The trace to the failure, as TLC's counterexample records it
     States(Behavior),
-    /// A temporal property's lasso, whose action records the interpreter does not keep
-    Lasso,
-    /// A safety-temporal violation's trace, which TLC's liveness checker records under the
-    /// ALIAS with action records the interpreter does not keep
-    SafetyPrefix,
+    /// A simulated behavior's lasso under an ALIAS, where TLC's liveness checker looks for the
+    /// cycle among states the ALIAS replaced and misses it
+    SimulatedAlias,
     /// The worker's ALIAS raised on a state, where TLC keeps an `_ALIASEvalError` record
     /// the interpreter does not build
     Unreadable,

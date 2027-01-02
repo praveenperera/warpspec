@@ -73,6 +73,8 @@ fn printed(r: &FinalReport) -> (Vec<String>, Vec<Vec<String>>, Vec<String>) {
 /// The fixtures the interpreter finalizes as TLC does
 const MATCHED: &[&str] = &[
     "boom",
+    "cycle",
+    "cycle",
     "default",
     "dp",
     "emptyCx",
@@ -85,6 +87,8 @@ const MATCHED: &[&str] = &[
     "init",
     "lateconstant",
     "live",
+    "live3",
+    "live3",
     "long2",
     "never",
     "noninitdead",
@@ -98,6 +102,10 @@ const MATCHED: &[&str] = &[
     "picked",
     "recover",
     "repeated",
+    "stem",
+    "stemstut",
+    "stem",
+    "stemstut",
     "storedorder",
     "storedview",
     "totals",
@@ -131,18 +139,13 @@ fn each_fixture_prints_shows_and_counts_what_tlc_does() {
     }
 }
 
-/// The fixtures whose finalizers read what the interpreter does not keep: TLCExt's
-/// CounterExample of a lasso ends in a closing step the interpreter does not keep, an ALIAS
+/// The fixtures whose finalizers read what the interpreter does not keep: an ALIAS
 /// raised on a state TLC rebuilt reads a Trace TLC cannot look up, and PickSuccessor with a
 /// FALSE guard asks interactively. Each leaves the check with no answer instead of answering
 /// unlike TLC: the search stops, or the POSTCONDITION that reads it is refused
 #[test]
 fn what_the_interpreter_cannot_finalize_as_tlc_stops_the_check() {
     for (name, why) in [
-        ("cycle", "lasso"),
-        ("stem", "lasso"),
-        ("stemstut", "lasso"),
-        ("live3", "lasso"),
         ("solo", "_ALIASEvalError"),
         ("long", "_ALIASEvalError"),
         ("triple", "_ALIASEvalError"),

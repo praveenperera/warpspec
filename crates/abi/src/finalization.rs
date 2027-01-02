@@ -1525,6 +1525,24 @@ impl WorkerWalkFailure {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NoValues;
 
+impl<'r> WitnessEnd<'r, NoValues> {
+    /// The same end whose counterexample holds `values`, where the printer's own ALIAS rows
+    /// are what it records
+    pub fn holding<C>(self, values: C) -> WitnessEnd<'r, C> {
+        match self {
+            Self::Ready(ce) => WitnessEnd::Ready(Counterexample {
+                kind: ce.kind,
+                values,
+                postconditions: ce.postconditions,
+                executor: ce.executor,
+                brand: PhantomData,
+            }),
+            Self::Failed(f) => WitnessEnd::Failed(f),
+            Self::NotScheduled => WitnessEnd::NotScheduled,
+        }
+    }
+}
+
 impl RowSink for NoValues {
     type Row = core::convert::Infallible;
     fn push(&mut self, row: Self::Row) {

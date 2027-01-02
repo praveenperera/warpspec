@@ -3,17 +3,18 @@
 
 use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, JavaNative};
 
-use crate::action::Label;
+use crate::action::{Label, LabelArgs};
 use crate::error::{Fault, R};
 use crate::eval::{Ctx, Env, Machine, St};
 use crate::execution::{Behavior, Context, Counterexample, Final, TraceBinding};
 use crate::finalize::ClosingAction;
 use crate::load::{SpecEntry, SpecLoc};
 use crate::value::{Atom, Value};
+use warpspec_tlc_value::order::fields_in_tlc_order;
 
 /// The action a counterexample records for one step
 #[derive(Clone, Copy)]
-pub(super) enum StepAction<'a> {
+enum StepAction<'a> {
     /// The one that took it, none where the search did not keep it
     Taken(Option<&'a Label>),
     /// TLC's `Action.UNKNOWN`
@@ -37,6 +38,10 @@ pub(crate) fn unnamed_action() -> SpecEntry {
 /// Why a counterexample whose ALIAS raised is refused
 const UNREADABLE: &str = "a counterexample on whose state the worker's ALIAS raised, which TLC \
                           keeps as an _ALIASEvalError record";
+
+/// Why the counterexample of a simulated lasso under an ALIAS is refused
+const SIMULATED_ALIAS: &str = "the counterexample of a simulated lasso under an ALIAS, whose \
+                               cycle TLC's liveness checker misses";
 
 impl<'p> Machine<'p> {
     /// `TLCExt!Trace`: the states up to the one being evaluated, as the printer, the worker's
@@ -125,23 +130,11 @@ impl<'p> Machine<'p> {
             Context::Postcondition(Final {
                 counterexample: Counterexample::States(behavior),
                 ..
-            }) => self.recorded(behavior, self.prog.generate_spec_te, |label| {
-                self.action_record(label)
-            }),
+            }) => self.recorded(behavior, self.prog.generate_spec_te),
             Context::Postcondition(Final {
-                counterexample: Counterexample::Lasso,
+                counterexample: Counterexample::SimulatedAlias,
                 ..
-            }) => Err(Fault::unsupported(
-                "TLCExt!CounterExample of a temporal property's lasso, whose closing step \
-                 the interpreter does not keep",
-            )),
-            Context::Postcondition(Final {
-                counterexample: Counterexample::SafetyPrefix,
-                ..
-            }) => Err(Fault::unsupported(
-                "TLCExt!CounterExample of a safety-temporal violation's trace, which TLC's \
-                 liveness checker records under the ALIAS",
-            )),
+            }) => Err(Fault::unsupported(SIMULATED_ALIAS)),
             Context::Postcondition(Final {
                 counterexample: Counterexample::Unreadable,
                 ..
@@ -164,15 +157,10 @@ impl<'p> Machine<'p> {
     }
 
     /// TLC's `CounterExample` over `behavior` (`tlc2.value.impl.CounterExample`): each state
-    /// numbered from 1, each step as the action `record` gives it between its two states, and
+    /// numbered from 1, each step as its action's record between its two states, and
     /// `console |-> FALSE` where the worker that reads it did not report the failure. `spec_te`
     /// says TLC's trace-exploration spec read it first
-    pub(super) fn recorded(
-        &self,
-        behavior: &Behavior,
-        spec_te: bool,
-        record: impl Fn(StepAction<'_>) -> R<Value>,
-    ) -> R<Value> {
+    pub(super) fn recorded(&self, behavior: &Behavior, spec_te: bool) -> R<Value> {
         let i = &self.prog.interner;
         let budget = self.budget();
         let states = behavior.states();
@@ -197,7 +185,11 @@ impl<'p> Machine<'p> {
             (states.len() - 1, action, c.to)
         });
         for (from, action, to) in taken.chain(close) {
-            let step = budget.items(vec![numbered(from)?, record(action)?, numbered(to)?])?;
+            let step = budget.items(vec![
+                numbered(from)?,
+                self.action_record(action)?,
+                numbered(to)?,
+            ])?;
             budget.push(&mut steps, Value::tuple(step))?;
         }
         // TLC constructs CounterExample unnormalized as [action, state] (+ console when
@@ -223,32 +215,66 @@ impl<'p> Machine<'p> {
     }
 
     /// TLC's record of the action a counterexample's step took, `RecordValue(Action)`: its
-    /// name and where its definition is, from TLC's split of Next where the interpreter
-    /// knows it
+    /// name, where it is, and the values it was called with
     fn action_record(&self, action: StepAction<'_>) -> R<Value> {
-        let refuse =
-            |why: &str| Fault::unsupported(format!("TLCExt!CounterExample's action record {why}"));
+        let refuse = |why: String| Fault::unsupported(format!("a counterexample whose step {why}"));
         let label = match action {
             StepAction::Unnamed => return self.spec_entry_record(&unnamed_action()),
-            StepAction::Taken(label) => {
-                label.ok_or_else(|| refuse("of a step whose action the search did not keep"))?
+            StepAction::Taken(Some(label)) => label,
+            StepAction::Taken(None) => {
+                return Err(refuse("takes an action the search did not keep".into()));
             }
         };
-        // TLC adds the context and parameters of an action that has them
-        if label.args.is_some() {
-            return Err(refuse(&format!("of {}, which has parameters", label.name)));
-        }
-        let entries = self.prog.spec_info.actions.as_deref().ok_or_else(|| {
-            refuse("of an action TLC's split of Next gives, which the interpreter does not know")
+        let sites = self.prog.sites.as_ref();
+        let site = sites.and_then(|s| s.action(&label.name));
+        let body = || {
+            let action = self
+                .actions
+                .get()?
+                .get(usize::try_from(label.split).ok()?)?;
+            self.prog.locations.get(&action.predicate().0.id())
+        };
+        // TLC places a step through an INSTANCE at the INSTANCE
+        let at = site.as_ref().and_then(|s| s.instance).or_else(body);
+        let at =
+            at.ok_or_else(|| refuse(format!("takes {}, which has no known location", label.name)))?;
+        let entry = self.spec_entry_record(&SpecEntry {
+            name: label.name.to_string(),
+            loc: at.clone(),
         })?;
-        let mut named = entries.iter().filter(|e| *e.name == *label.name);
-        match (named.next(), named.next()) {
-            (Some(entry), None) => self.spec_entry_record(entry),
-            _ => Err(refuse(&format!(
-                "of {}, which is not one action of TLC's split of Next",
-                label.name
-            ))),
-        }
+        let args = match &label.args {
+            None => return Ok(entry),
+            Some(LabelArgs::Values(args)) => args,
+            Some(LabelArgs::WithOperator(_)) => {
+                return Err(refuse(format!(
+                    "takes {}, which was called with an operator",
+                    label.name
+                )));
+            }
+        };
+        let params = site
+            .map(|s| s.params)
+            .filter(|p| p.len() == args.len())
+            .ok_or_else(|| {
+                refuse(format!(
+                    "takes {}, whose parameters are not known",
+                    label.name
+                ))
+            })?;
+        let Value::Rec(fields, _) = &entry else {
+            return Err(Fault::Internal("an action entry that is no record".into()));
+        };
+        let i = &self.prog.interner;
+        let budget = self.budget();
+        let context = params.iter().map(|p| i.atom(p)).zip(args.iter().cloned());
+        let names = params.iter().map(|p| Value::Str(i.atom(p))).collect();
+        let mut fields: Vec<_> = fields_in_tlc_order(fields).cloned().collect();
+        fields.push((
+            i.atom("context"),
+            Value::insertion_record(context.collect(), budget)?,
+        ));
+        fields.push((i.atom("parameters"), Value::tuple(budget.items(names)?)));
+        Value::insertion_record(fields, budget)
     }
 
     /// The state record `rec` of the trace rebuilt as a new record, unnormalized in the
@@ -297,17 +323,9 @@ impl<'p> Machine<'p> {
                     self.budget().items(behavior.states().to_vec())?,
                 )),
                 Context::Postcondition(Final {
-                    counterexample: Counterexample::Lasso,
+                    counterexample: Counterexample::SimulatedAlias,
                     ..
-                }) => Err(Fault::unsupported(
-                    "TLCExt!ToTrace of a temporal property's lasso",
-                )),
-                Context::Postcondition(Final {
-                    counterexample: Counterexample::SafetyPrefix,
-                    ..
-                }) => Err(Fault::unsupported(
-                    "TLCExt!ToTrace of a safety-temporal violation's trace",
-                )),
+                }) => Err(Fault::unsupported(SIMULATED_ALIAS)),
                 Context::Postcondition(Final {
                     counterexample: Counterexample::Unreadable,
                     ..
