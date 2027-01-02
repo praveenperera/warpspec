@@ -13,8 +13,7 @@ use warpspec_host::models;
 #[cfg(feature = "sweep")]
 include!(env!("TLA_SWEEP_MODELS"));
 
-/// The repository's models. A request names an installed model by its name and artifact, and
-/// these answer for any artifact
+/// The repository's models, which answer a packed request whatever artifact it names
 #[cfg(not(feature = "sweep"))]
 struct Models;
 
@@ -23,7 +22,11 @@ impl Registry for Models {
     const NAMES: &'static [&'static str] = generated::Models::NAMES;
 
     fn with<F: WithModel>(name: &str, f: F) -> warpspec_host::ModelResult<F::Out> {
-        generated::Models::with(name.split_once(':').map_or(name, |(model, _)| model), f)
+        generated::Models::with(name, f)
+    }
+
+    fn name_of(installed: &str) -> &str {
+        installed.split_once(':').map_or(installed, |(model, _)| model)
     }
 }
 

@@ -216,8 +216,8 @@ mod tests {
         // TLC finds a violation in each: Inv in SeqCapEnabled's initial state, where ENABLED
         // tests Len(Append(s, 1)) of a sequence at its cap, and each Prop on the step the
         // CONSTRAINT prunes, where the check reads Append(s, 1) past the cap, its length or its
-        // last element. The checker cannot hold that value, so the claim says so rather than
-        // judge the cut-short one and pass
+        // last element. The checker cannot hold that value, so the claim says so, or that these
+        // models have no ordered walk to report the cut, rather than judge the cut-short one
         use warpspec_abi::wire::claim::{
             BfsExit, EngineStop, InitExit, InitFault, InitialCheck, Predicate, Search, SearchExit, Stop,
         };
@@ -227,8 +227,10 @@ mod tests {
         fn stops<P: Spec>() {
             let exit = claim::<P>(&request::<P>(Search::Bfs), &crate::Storage::default()).unwrap();
             let outcome = exit.claim().outcome();
-            let encoding = matches!(outcome, SearchExit::Stopped(EngineStop { reason: Stop::Encoding { .. }, .. }));
-            assert!(encoding, "{}: {outcome:?}", P::meta().name);
+            let SearchExit::Stopped(EngineStop { reason: Stop::Internal { message }, .. }) = outcome else {
+                panic!("{}: {outcome:?}", P::meta().name);
+            };
+            assert_eq!(message.as_str(), "missing original build evidence", "{}", P::meta().name);
         }
         let _runtime = crate::rt::test_support::runtime_alone();
         let exit = claim::<seq_cap_enabled::Params>(&request::<seq_cap_enabled::Params>(Search::Bfs), &crate::Storage::default()).unwrap();
