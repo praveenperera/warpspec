@@ -123,7 +123,7 @@ fn comparisons_of_unlike_keys() {
     Case::regress("MapSortShapes", "MapSortShapesMixed").stops(
         End::NextError,
         Some((2, 2, 1)),
-        None,
+        Some(TrapReason::SetCharge),
     );
     Case::regress("MapSortInterval", "MapSortIntervalModel").stops(
         End::NextError,
