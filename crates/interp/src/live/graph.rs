@@ -451,6 +451,7 @@ impl<'p> Recorder<'p> {
             m,
             plan: &self.plan,
             solution: &self.plan.schedule.solutions[si],
+            orbits: self.nodes == Nodes::Orbits,
             edges: None,
             kept: Kept {
                 recorded: self.recorded.as_ref(),
@@ -701,6 +702,7 @@ impl<'p> Recorder<'p> {
                 m,
                 plan,
                 solution,
+                orbits: *nodes == Nodes::Orbits,
                 edges: Some(RevisitEdges {
                     off,
                     dst,
