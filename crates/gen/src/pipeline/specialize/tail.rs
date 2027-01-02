@@ -97,7 +97,7 @@ impl<'a> Spec<'a> {
             open: false,
         };
         let outer = self.unfolded.replace(tried);
-        let value = self.attempt(
+        let value = self.undoable(
             |s| s.outermost(call, st, d),
             |s, _| s.unfolded.as_ref().is_some_and(|u| u.open),
         );
@@ -157,7 +157,7 @@ impl<'a> Spec<'a> {
             return Ok(None);
         }
         loop {
-            let value = self.attempt(
+            let value = self.undoable(
                 |s| s.run_calls(&run, st, d),
                 |_, value| {
                     !run.settled() || run.unfit.get() || matches!(value, Err(Halt::Decline(_)))

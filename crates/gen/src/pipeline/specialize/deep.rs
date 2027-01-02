@@ -218,7 +218,7 @@ impl<'a> Spec<'a> {
     fn in_stages(&mut self, first: Known<'a>, st: &St) -> R<Evaluated> {
         loop {
             let mut settled = Ok(false);
-            let value = self.attempt(
+            let value = self.undoable(
                 |s| s.known_body(&first, st),
                 |s, value| {
                     let (past, next) = s.deeper();

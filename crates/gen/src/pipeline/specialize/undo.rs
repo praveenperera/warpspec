@@ -84,7 +84,7 @@ impl<'a> Spec<'a> {
     }
 
     /// Runs `f` on the current path, and takes back what it did where `undo` says so
-    pub(super) fn attempt<T>(
+    pub(super) fn undoable<T>(
         &mut self,
         f: impl FnOnce(&mut Self) -> R<T>,
         undo: impl FnOnce(&mut Self, &R<T>) -> bool,

@@ -215,7 +215,7 @@ impl<'a> Spec<'a> {
         if x.is_empty() || y.is_empty() {
             return Ok(None);
         }
-        let Some(row) = self.row([&then, &els], &x, &y, st) else {
+        let Some(row) = self.joined_row([&then, &els], &x, &y, st) else {
             return Ok(None);
         };
         let joined = self.cond(
@@ -228,7 +228,7 @@ impl<'a> Spec<'a> {
 
     /// What the paths that arrived leave with, none where they assigned different variables or
     /// no register holds both of their values
-    fn row(
+    fn joined_row(
         &self,
         regions: [&Action; 2],
         x: &[St<'a>],
