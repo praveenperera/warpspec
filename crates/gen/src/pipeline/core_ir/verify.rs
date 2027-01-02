@@ -163,17 +163,37 @@ enum Region {
     State,
     /// A liveness atom over a step, which reads both its states
     Edge,
-    /// The search for an ENABLED's witness from the current state
-    Witness,
+    /// The search for an ENABLED's witness, met in a region of this kind
+    Witness(Searched),
+}
+
+/// What an ENABLED's search takes from the region it is met in: the stage its faults are raised
+/// in, and whether there is a stored state to read
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Searched {
+    Init,
+    InitConstraint,
+    Stored,
+    Constraint,
 }
 
 impl Region {
+    fn witness(self) -> Region {
+        Region::Witness(match self {
+            Region::InitBody => Searched::Init,
+            Region::InitJudge(_) => Searched::InitConstraint,
+            Region::NextBody | Region::State | Region::Edge => Searched::Stored,
+            Region::NextJudge => Searched::Constraint,
+            Region::Witness(from) => from,
+        })
+    }
+
     fn phase(self) -> EffectPhase {
         match self {
             Region::InitBody => EffectPhase::Init,
             Region::InitJudge(_) => EffectPhase::InitCheck,
             Region::NextBody | Region::NextJudge => EffectPhase::Successor,
-            Region::State | Region::Edge | Region::Witness => EffectPhase::State,
+            Region::State | Region::Edge | Region::Witness(_) => EffectPhase::State,
         }
     }
 
@@ -183,9 +203,10 @@ impl Region {
             | Region::NextBody
             | Region::State
             | Region::Edge
-            | Region::Witness => stage == FaultStage::Next,
+            | Region::Witness(Searched::Init | Searched::Stored) => stage == FaultStage::Next,
             Region::InitJudge(index) => index.is_some() && stage == FaultStage::Constraint,
-            Region::NextJudge => {
+            Region::Witness(Searched::InitConstraint) => stage == FaultStage::Constraint,
+            Region::NextJudge | Region::Witness(Searched::Constraint) => {
                 matches!(stage, FaultStage::Constraint | FaultStage::ActionConstraint)
             }
         }
@@ -193,12 +214,14 @@ impl Region {
 
     fn reads_state(self) -> bool {
         match self {
-            Region::InitBody | Region::InitJudge(_) => false,
+            Region::InitBody
+            | Region::InitJudge(_)
+            | Region::Witness(Searched::Init | Searched::InitConstraint) => false,
             Region::NextBody
             | Region::NextJudge
             | Region::State
             | Region::Edge
-            | Region::Witness => true,
+            | Region::Witness(Searched::Stored | Searched::Constraint) => true,
         }
     }
 
@@ -209,7 +232,7 @@ impl Region {
             | Region::NextJudge
             | Region::State
             | Region::Edge
-            | Region::Witness => Region::NextJudge,
+            | Region::Witness(_) => Region::NextJudge,
         }
     }
 }
@@ -771,7 +794,7 @@ impl Verifier<'_> {
                     self.define(*acc, sort)?;
                 }
                 Stmt::Witness { dst, search } => {
-                    self.scoped(|v| v.action(&search.body, Region::Witness))?;
+                    self.scoped(|v| v.action(&search.body, r.witness()))?;
                     self.define(*dst, &search.seek.sort())?;
                 }
             }
@@ -1146,8 +1169,8 @@ impl Verifier<'_> {
     fn action(&mut self, a: &Action, r: Region) -> V {
         match a {
             Action::Disabled => Ok(()),
-            Action::Found if r == Region::Witness => Ok(()),
-            Action::Generate(_) if r == Region::Witness => Err(CoreVerifyError::Witness),
+            Action::Found if matches!(r, Region::Witness(_)) => Ok(()),
+            Action::Generate(_) if matches!(r, Region::Witness(_)) => Err(CoreVerifyError::Witness),
             Action::Found => Err(CoreVerifyError::Witness),
             Action::Raise(site) => self.site(*site, r),
             Action::Do(stmts, rest) => {

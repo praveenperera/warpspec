@@ -9,9 +9,10 @@ use super::super::entries::Evaluated;
 use super::super::env::{
     Bound, Callable, Env, FrameId, LazyArgument, LookupCtx, Named, NamedKey, lookup,
 };
-use super::super::{Halt, MAX_UNFOLD, Mode, R, Spec, St, static_bool, unsupported};
+use super::super::outcome::Fails;
+use super::super::{Binding, Halt, MAX_UNFOLD, Mode, R, Spec, St, static_bool, unsupported};
 use super::Demand;
-use crate::pipeline::core_ir::{Action, CoreExpr, CoreVal, Seek, Stmt};
+use crate::pipeline::core_ir::{Action, CoreExpr, CoreVal, FaultSiteId, Seek, Stmt};
 use crate::pipeline::types::{DeclineReason, TrapReason};
 
 /// A form whose value is that of the arm or body it enters, under the same demand
@@ -90,14 +91,21 @@ impl<'a> Entered<'a> {
 enum EnabledState {
     /// The one stored state the unprimed variables are read from
     Stored,
-    /// The state an action starts from. Its successors are searched from no assigned variable,
-    /// which an intermediate state of the action would assign, and its effects not repeated
+    /// The state an action starts from, which may be between two composed actions. Its effects
+    /// are not repeated
     ActionSource,
+    /// The stored state an ACTION_CONSTRAINT judges a step from
+    StepSource,
+    /// The state the walk has assigned so far: Init's, a successor a CONSTRAINT judges, or the
+    /// second state of an action's step
+    Assigned,
     /// The least image of a stored state under SYMMETRY, which is not the state itself
     LeastImage,
-    /// A state still being assigned, a successor the search has not stored, or the second
-    /// state of a step
-    NotStored,
+    /// The second state of a step between two stored states
+    StepEnd,
+    /// The successor an ENABLED's own search assigns. How TLC holds its values is known to that
+    /// search alone
+    Witness,
 }
 
 impl EnabledState {
@@ -106,12 +114,10 @@ impl EnabledState {
             Mode::View if symmetry => Self::LeastImage,
             Mode::State | Mode::View | Mode::Atom | Mode::Edge => Self::Stored,
             Mode::Next | Mode::Witness => Self::ActionSource,
-            Mode::Init
-            | Mode::Candidate
-            | Mode::Step
-            | Mode::Primed
-            | Mode::WitnessPrime
-            | Mode::Post => Self::NotStored,
+            Mode::Step => Self::StepSource,
+            Mode::Init | Mode::Candidate | Mode::Primed => Self::Assigned,
+            Mode::Post => Self::StepEnd,
+            Mode::WitnessPrime => Self::Witness,
         }
     }
 }
@@ -163,18 +169,76 @@ impl<'a> Spec<'a> {
     }
 
     pub(super) fn enabled_value(&mut self, a: &'a Expr, env: &Env<'a>, st: &St) -> R<CoreVal> {
-        let why = match EnabledState::of(st.mode, self.input.plan.symmetry.is_some()) {
+        let outside = "an ENABLED outside a predicate over a stored state";
+        let from = match EnabledState::of(st.mode, self.input.plan.symmetry.is_some()) {
             EnabledState::Stored => return self.enabled(a, None, env),
-            EnabledState::ActionSource => {
-                if self.intermediate.is_none() && !self.facts.effects.at(a.id()).any() {
-                    return self.enabled(a, None, env);
-                }
-                "an ENABLED outside a predicate over a stored state"
-            }
-            EnabledState::LeastImage => "an ENABLED in a VIEW under SYMMETRY",
-            EnabledState::NotStored => "an ENABLED outside a predicate over a stored state",
+            EnabledState::ActionSource => self.intermediate.clone(),
+            EnabledState::StepSource => None,
+            EnabledState::Assigned => Some(self.assigned_source(st)),
+            EnabledState::LeastImage => return unsupported("an ENABLED in a VIEW under SYMMETRY"),
+            EnabledState::StepEnd => Some(self.step_end()),
+            EnabledState::Witness => return unsupported(outside),
         };
-        unsupported(why)
+        if self.facts.effects.at(a.id()).any() {
+            return unsupported(outside);
+        }
+        let previous = std::mem::replace(&mut self.intermediate, from);
+        // a name holds what it read from the previous source
+        let names = std::mem::take(&mut self.names);
+        let found = self.enabled(a, None, env);
+        self.names = names;
+        self.intermediate = previous;
+        found
+    }
+
+    /// The variables `st` has assigned, as the state an ENABLED searches from. The value of the
+    /// ENABLED may depend on each of them
+    fn assigned_source(&mut self, st: &St) -> St<'a> {
+        let vars = self.vars();
+        if let Some(reads) = self.primed_reads.last_mut() {
+            (0..vars).for_each(|v| reads.record_slot(v));
+        }
+        let primed = st.primed[..vars]
+            .iter()
+            .map(|x| Some(Binding::Stored.bind(x.as_ref()?.observe().clone())))
+            .collect();
+        St {
+            mode: Mode::Next,
+            primed,
+        }
+    }
+
+    /// The second state of a step between two stored states, as the state an ENABLED searches from
+    fn step_end(&mut self) -> St<'a> {
+        let primed = (0..self.vars())
+            .map(|v| Some(Binding::Stored.bind(self.read_post(VarId::from_index(v)))))
+            .collect();
+        St {
+            mode: Mode::Next,
+            primed,
+        }
+    }
+
+    /// An unprimed `v` where an action or an ENABLED starts from a state that is not the stored
+    /// one, none where it starts from that
+    pub(in crate::pipeline::specialize) fn source_value(
+        &mut self,
+        v: VarId,
+        e: &Expr,
+    ) -> Option<R<CoreVal>> {
+        let source = self.intermediate.as_ref()?;
+        let held = (source.primed[v.index()].as_ref()).map(|x| x.observe().clone());
+        Some(match held {
+            Some(x) => Ok(x),
+            None => self.fail(
+                FaultCause::UndefinedIdent,
+                format!(
+                    "In evaluation, the identifier {} is either undefined or not an operator",
+                    self.input.program.var_name(v)
+                ),
+                Some(e.id()),
+            ),
+        })
     }
 
     /// A dominating value with the same evaluation context and primed reads
@@ -336,11 +400,7 @@ impl<'a> Spec<'a> {
 
     pub(super) fn read_var(&mut self, v: VarId, st: &St, e: &Expr) -> R<CoreVal> {
         match st.mode {
-            Mode::Next if let Some(mid) = &self.intermediate => Ok(mid.primed[v.index()]
-                .as_ref()
-                .expect("complete intermediate")
-                .observe()
-                .clone()),
+            Mode::Next | Mode::Witness if let Some(x) = self.source_value(v, e) => x,
             Mode::Post => Ok(self.read_post(v)),
             Mode::Init | Mode::Candidate | Mode::Primed | Mode::WitnessPrime => {
                 self.assigned(v, st, e)
@@ -563,7 +623,10 @@ impl<'a> Spec<'a> {
         env: &Env<'a>,
     ) -> R<CoreVal> {
         let search = self.witnesses(act, sub, env)?;
-        Ok(self.witness(Seek::Any, search))
+        match settled(&search, Seek::Any) {
+            Some(Settled::Raise(site)) => Err(Halt::Fails(Fails::Raise(site))),
+            Some(Settled::Found(_)) | None => Ok(self.witness(Seek::Any, search)),
+        }
     }
 
     /// What `seek` asks of the witnesses of `search`
@@ -572,15 +635,9 @@ impl<'a> Spec<'a> {
         seek: Seek,
         search: Action,
     ) -> CoreVal {
-        let known = match search {
-            Action::Found => Some(true),
-            Action::Disabled => Some(false),
-            Action::Raise(_)
-            | Action::Do(..)
-            | Action::Choose(_)
-            | Action::If { .. }
-            | Action::ForEach { .. }
-            | Action::Generate(_) => None,
+        let known = match settled(&search, seek) {
+            Some(Settled::Found(found)) => Some(found),
+            Some(Settled::Raise(_)) | None => None,
         };
         match (known, seek) {
             (Some(found), Seek::Any) => self.bool(found),
@@ -597,5 +654,35 @@ impl<'a> Spec<'a> {
                 CoreVal::Dynamic(dst, seek.sort())
             }
         }
+    }
+}
+
+/// What the walk of a search comes to in every state
+enum Settled {
+    Found(bool),
+    Raise(FaultSiteId),
+}
+
+/// What the walk of `search` comes to, where that is known with no state. It stops at the first
+/// witness for [`Seek::Any`]
+fn settled(search: &Action, seek: Seek) -> Option<Settled> {
+    match search {
+        Action::Found => Some(Settled::Found(true)),
+        Action::Disabled => Some(Settled::Found(false)),
+        Action::Raise(site) => Some(Settled::Raise(*site)),
+        Action::Choose(alts) if seek == Seek::Any => {
+            for a in alts {
+                match settled(a, seek)? {
+                    Settled::Found(false) => {}
+                    end @ (Settled::Found(true) | Settled::Raise(_)) => return Some(end),
+                }
+            }
+            Some(Settled::Found(false))
+        }
+        Action::Do(..)
+        | Action::Choose(_)
+        | Action::If { .. }
+        | Action::ForEach { .. }
+        | Action::Generate(_) => None,
     }
 }

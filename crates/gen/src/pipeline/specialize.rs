@@ -315,7 +315,8 @@ pub(crate) struct Spec<'a> {
     narrowed: HashMap<TempId, Rc<[CanonValue]>>,
     /// The value of each variable no step changes, where the initial states agree on it
     fixed: HashMap<VarId, CanonValue>,
-    /// Unprimed source while specializing a right operand.
+    /// The state an action or an ENABLED reads unprimed variables from where that is not the
+    /// stored one: between two composed actions, or what the walk has assigned so far
     intermediate: Option<St<'a>>,
     /// The most elements an `Append` or `\o` so far gives, as [`Registers::joined`] counts them
     joined: u32,
@@ -478,6 +479,8 @@ impl<'a> Spec<'a> {
             return false;
         }
         match mode {
+            // TLC has not fingerprinted a state it has still to finish or to keep
+            Mode::Next | Mode::Witness if self.intermediate.is_some() => false,
             Mode::Next | Mode::Step | Mode::Edge => true,
             Mode::Witness if self.phase == EffectPhase::Successor => true,
             Mode::Witness if self.phase != EffectPhase::State => false,

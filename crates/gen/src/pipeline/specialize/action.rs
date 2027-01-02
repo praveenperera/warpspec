@@ -286,6 +286,11 @@ impl<'a> Spec<'a> {
         self.region(|s| s.act(e, env, Rc::new(Cont::Done), st))
     }
 
+    /// Whether an action, not an ENABLED within one, walks from the state between two composed ones
+    fn composing(&self, st: &St<'a>) -> bool {
+        st.mode == Mode::Next && self.intermediate.is_some()
+    }
+
     /// The search for a witness of `ENABLED act`, or `ENABLED <<act>>_sub`, from the current
     /// state, as `Tool.enabled` walks it: the alternatives in order, still enumerated after
     /// the last assignment
@@ -350,7 +355,7 @@ impl<'a> Spec<'a> {
                 false => unsupported("a new assignment inside a universal action loop"),
             },
             Cont::Changed(v, env, rest) => {
-                if self.intermediate.is_some() {
+                if self.composing(&st) {
                     return unsupported("an action subscript evaluated on an intermediate state");
                 }
                 let same = self.action_comparison(v, env, &st)?;
@@ -1126,7 +1131,7 @@ impl<'a> Spec<'a> {
                 .collect()
         };
         let Some(statics) = static_domains(&domains) else {
-            if self.intermediate.is_some() {
+            if self.composing(&st) {
                 return unsupported("a dynamic universal on an intermediate state");
             }
             if let ([bind], [Domain::Interval { lo, hi }]) = (binds, domains.as_slice())
@@ -1338,14 +1343,7 @@ impl<'a> Spec<'a> {
         }
         for (i, part) in parts.iter().enumerate().skip(at) {
             let (slot, now) = match part {
-                Part::Variable(v) if let Some(mid) = &self.intermediate => (
-                    *v,
-                    mid.primed[v.index()]
-                        .as_ref()
-                        .expect("complete intermediate")
-                        .value
-                        .clone(),
-                ),
+                Part::Variable(v) if let Some(x) = self.source_value(*v, e) => (*v, x?),
                 Part::Variable(v) => {
                     let sort = self.var_sort(*v);
                     let now = match self.fixed.get(v) {
@@ -1359,7 +1357,7 @@ impl<'a> Spec<'a> {
                     self.value(f.sub, env, &st)?,
                 ),
                 Part::Whole(x, env) => {
-                    if self.intermediate.is_some() {
+                    if self.composing(&st) {
                         return unsupported("UNCHANGED of an expression on an intermediate state");
                     }
                     let same = self.action_comparison(x, env, &st)?;

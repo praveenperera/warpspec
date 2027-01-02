@@ -23,8 +23,7 @@ use crate::support::{check, modes, write_spec};
 const ALL: &[&str] = &["interp", AUTO_COLD, "jit", "rustc"];
 /// Without the rustc runner, which compiles the JIT's program again for each storage mode
 const JIT: &[&str] = &["interp", AUTO_COLD, "jit"];
-/// The engines that evaluate an ENABLED in a CONSTRAINT or Init, inside a composition under
-/// another ENABLED, or under a prime. A compiled engine stops there
+/// The engines that evaluate a composition under an ENABLED. A compiled engine stops there
 const INTERPRETED: &[&str] = &["interp", AUTO_COLD];
 
 /// What a check must answer
@@ -36,8 +35,9 @@ enum Want {
     /// that counts up to it from 0
     Breaks(&'static str, i64),
     /// Exit 13 for the action PROPERTY, in the step whose second state `x` holds this value in,
-    /// the last of the trace that counts up to it from 0
-    Steps(&'static str, i64),
+    /// the last of the trace that counts up to it from 0; without liveness exit 0 with distinct
+    /// and generated states
+    Steps(&'static str, i64, u64, u64),
     /// Exit 13 for the temporal PROPERTY, by the behavior that takes `x` through these values
     /// and then repeats from the state of this number, from 1, or stutters there where it is the
     /// last; without liveness exit 0 with distinct and generated states
@@ -81,7 +81,14 @@ fn assert_answer(
                     assert_eq!((code, &v["result"]), (Some(0), &"ok".into()), "{at}");
                     assert_eq!(counts(&v), (distinct, generated, depth), "{at}");
                 }
-                Want::Breaks(violated, last) | Want::Steps(violated, last) => {
+                Want::Live(.., distinct, generated) | Want::Steps(.., distinct, generated)
+                    if skipped =>
+                {
+                    assert_eq!(code, Some(0), "{at}");
+                    let (d, g, _) = counts(&v);
+                    assert_eq!((d, g), (distinct, generated), "{at}");
+                }
+                Want::Breaks(violated, last) | Want::Steps(violated, last, ..) => {
                     let exit = if matches!(want, Want::Steps(..)) {
                         13
                     } else {
@@ -93,11 +100,6 @@ fn assert_answer(
                     let trace = v["trace"].as_array().expect("a trace");
                     let held: Vec<Value> = trace.iter().map(|s| s["tla"]["x"].clone()).collect();
                     assert_eq!(held, counting, "{at}");
-                }
-                Want::Live(_, _, _, distinct, generated) if skipped => {
-                    assert_eq!(code, Some(0), "{at}");
-                    let (d, g, _) = counts(&v);
-                    assert_eq!((d, g), (distinct, generated), "{at}");
                 }
                 Want::Live(property, held, back, ..) => {
                     assert_eq!(code, Some(13), "{at}");
@@ -561,11 +563,11 @@ Con == x < 2 /\\ P(x)!Hides /\\ (LET A == x' = 1 IN ENABLED A)",
             "a primed use in a property",
             "Init == x = 0\nNext == x < 5 /\\ x' = x + 1\nL == [][P(x)!Low => P(x)!Low']_x",
             "INIT Init\nNEXT Next\nPROPERTY L\nCHECK_DEADLOCK FALSE\n",
-            Want::Steps("L", 2),
+            Want::Steps("L", 2, 6, 6),
         ),
     ] {
         let main = format!("VARIABLE x\n{PARAM}{body}");
-        assert_answer(what, &main, cfg, &others, INTERPRETED, want);
+        assert_answer(what, &main, cfg, &others, JIT, want);
     }
 }
 
@@ -588,7 +590,7 @@ Next == x < 2 /\\ ((x' = x + 1 /\\ {p}!CanGo) \\cdot ({p}!Low /\\ x' = x + 1))"
             &main,
             STEPS,
             &others,
-            INTERPRETED,
+            JIT,
             Want::Passes(2, 3, 2),
         );
         let main = format!(
