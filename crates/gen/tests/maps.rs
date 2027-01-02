@@ -17,12 +17,8 @@ const CHECKED: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
 
 #[test]
 fn functions_on_a_growing_interval() {
-    Case::regress("MapZSeq", "MapZSeq").declines(End::Pass, (547, 667, 5), Decline::Identity);
-    Case::regress("MapZSeq", "MapZSeqTrace").declines(
-        violated("Bad"),
-        (277, 280, 3),
-        Decline::Identity,
-    );
+    Case::regress("MapZSeq", "MapZSeq").compiles(End::Pass, (547, 667, 5));
+    Case::regress("MapZSeq", "MapZSeqTrace").compiles(violated("Bad"), (277, 280, 3));
 }
 
 #[test]
