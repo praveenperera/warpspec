@@ -305,6 +305,32 @@ fn each_value_that_outgrows_its_room_is_named() {
             "seq_len",
             "Append",
         ),
+        // either arm of a choice makes the value the variable stores
+        (
+            "SeqChosen",
+            "VARIABLE q\n\
+             Init == q = <<>>\n\
+             Next == q' = IF Len(q) % 2 = 0 THEN Append(q, Len(q)) ELSE Append(q, 0)",
+            "seq_len",
+            "Append",
+        ),
+        (
+            "SeqChosenInRec",
+            "VARIABLE r\n\
+             Init == r = [log |-> <<>>, n |-> 0]\n\
+             Next == r' = [log |-> IF Len(r.log) % 2 = 0 THEN Append(r.log, Len(r.log))\n\
+             \x20                 ELSE Append(r.log, 0), n |-> 1]",
+            "seq_len",
+            "Append",
+        ),
+        (
+            "IntInRec",
+            "VARIABLE r\n\
+             Init == r = [a |-> 1, n |-> TRUE]\n\
+             Next == r' = [r EXCEPT !.a = @ + 1]",
+            "int",
+            "r",
+        ),
     ] {
         let (tla, cfg) = write_case(
             &dir,

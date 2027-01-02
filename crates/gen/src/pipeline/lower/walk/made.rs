@@ -5,10 +5,11 @@ use std::collections::HashMap;
 use warpspec_sema::hir::VarId;
 use warpspec_value::canon::{CanonValue, Node};
 
+use crate::pipeline::core_ir::visit::{Seen, Visit};
 use crate::pipeline::core_ir::{
-    Collect, CoreBinOp, CoreExpr, CoreProgram, CoreUnOp, CoreVal, SetOp, SetSource, TempId,
+    Block, Collect, CoreBinOp, CoreExpr, CoreProgram, CoreUnOp, CoreVal, End, SetOp, SetSource,
+    TempId,
 };
-use crate::pipeline::lower::rep::{Seen, visit_program};
 use crate::pipeline::lower::state::Field;
 
 /// An operator whose result is a longer sequence than an operand
@@ -120,40 +121,84 @@ impl Making {
 #[derive(Debug, Default)]
 pub struct Made(HashMap<TempId, Making>);
 
-impl Made {
-    /// What `p` says, whose variables are stored as `fields`
-    pub fn by(p: &CoreProgram, fields: &[Field]) -> Self {
-        let mut made = HashMap::new();
-        let mut parts = HashMap::new();
-        let mut stored = Vec::new();
-        visit_program(p, &mut |seen| match seen {
+/// The walk of a program [`Made::by`] takes
+#[derive(Default)]
+struct Values {
+    made: HashMap<TempId, Making>,
+    parts: HashMap<TempId, Vec<Part>>,
+    /// The value each successor gives a variable
+    next: Vec<(TempId, usize)>,
+}
+
+impl Values {
+    /// Binds `dst` to what `operator` makes of the values it holds
+    fn bind(
+        &mut self,
+        dst: TempId,
+        operator: &'static str,
+        lengthens: Option<Lengthens>,
+        held: Vec<Part>,
+    ) {
+        let lengthens = lengthens.or_else(|| {
+            one(held
+                .iter()
+                .filter_map(|part| match self.made.get(&part.id) {
+                    Some(Making::Value { lengthens, .. }) => *lengthens,
+                    Some(Making::Stored { .. } | Making::View) | None => None,
+                }))
+        });
+        let value = Making::Value {
+            operator,
+            lengthens,
+            home: None,
+        };
+        self.made.insert(dst, value);
+        self.parts.insert(dst, held);
+    }
+}
+
+impl Visit<'_> for Values {
+    fn seen(&mut self, event: Seen<'_>) {
+        match event {
             Seen::Let(dst, _, e) => {
-                let held = held(e);
                 let lengthens = match e {
                     CoreExpr::Binary(CoreBinOp::Append, ..) => Some(Lengthens::Append),
                     CoreExpr::Binary(CoreBinOp::Concat, ..) => Some(Lengthens::Concat),
-                    _ => one(held.iter().filter_map(|part| match made.get(&part.id) {
-                        Some(Making::Value { lengthens, .. }) => *lengthens,
-                        Some(Making::Stored { .. } | Making::View) | None => None,
-                    })),
+                    _ => None,
                 };
-                let value = Making::Value {
-                    operator: operator(e),
-                    lengthens,
-                    home: None,
-                };
-                made.insert(dst, value);
-                parts.insert(dst, held);
+                self.bind(dst, operator(e), lengthens, held(e));
             }
-            Seen::State(i, CoreVal::Dynamic(id, _)) => {
-                stored.push((*id, VarId::from_index(i), fields.get(i)));
-            }
-            Seen::State(..)
+            Seen::State(i, CoreVal::Dynamic(id, _)) => self.next.push((*id, i)),
+            Seen::State(_, CoreVal::Static(_))
             | Seen::Producer(..)
             | Seen::Coerce(..)
             | Seen::Key(_)
             | Seen::Val(..) => {}
-        });
+        }
+    }
+
+    fn joined(&mut self, dst: TempId, arms: [&Block; 2]) {
+        let mut held = Vec::new();
+        for arm in arms {
+            yielded(arm, &mut held);
+        }
+        self.bind(dst, UNNAMED, None, held);
+    }
+}
+
+impl Made {
+    /// What `p` says, whose variables are stored as `fields`
+    pub fn by(p: &CoreProgram, fields: &[Field]) -> Self {
+        let mut values = Values::default();
+        values.search(p);
+        let Values {
+            mut made,
+            parts,
+            next,
+        } = values;
+        let mut stored: Vec<_> = (next.into_iter())
+            .map(|(id, i)| (id, VarId::from_index(i), fields.get(i)))
+            .collect();
         let mut homes: HashMap<TempId, Option<Home>> = HashMap::new();
         while let Some((id, variable, field)) = stored.pop() {
             let home = Home {
@@ -195,6 +240,21 @@ impl Made {
         Making::Stored {
             variable,
             lengthens,
+        }
+    }
+}
+
+/// Adds the temporaries `b` can yield
+fn yielded(b: &Block, out: &mut Vec<Part>) {
+    match &b.end {
+        End::Yield(CoreVal::Dynamic(id, _)) => out.push(Part {
+            id: *id,
+            step: Step::Same,
+        }),
+        End::Yield(CoreVal::Static(_)) | End::Raise(_) => {}
+        End::If { then, els, .. } => {
+            yielded(then, out);
+            yielded(els, out);
         }
     }
 }
@@ -242,6 +302,9 @@ fn held(e: &CoreExpr) -> Vec<Part> {
     }
 }
 
+/// What is said of a value whose operator has no name
+const UNNAMED: &str = "an expression";
+
 /// The operator of `e` as TLA+ writes it, in words where it has no name
 fn operator(e: &CoreExpr) -> &'static str {
     match e {
@@ -273,7 +336,7 @@ fn operator(e: &CoreExpr) -> &'static str {
         | CoreExpr::Select { .. }
         | CoreExpr::First(_)
         | CoreExpr::Convert { .. }
-        | CoreExpr::Arena { .. } => "an expression",
+        | CoreExpr::Arena { .. } => UNNAMED,
     }
 }
 
