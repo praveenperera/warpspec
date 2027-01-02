@@ -402,6 +402,7 @@ mod tests {
                 | TrapReason::SetCharge
                 | TrapReason::MixedKinds
                 | TrapReason::RecursionDepth
+                | TrapReason::CoupledSymmetry
                 | TrapReason::UnsupportedBuiltin => false,
             };
             let outgrown = Outgrown::of(&encoding(Some(reason)));

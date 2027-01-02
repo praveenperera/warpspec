@@ -14,12 +14,6 @@ use super::choice::{Arm, Choice};
 use crate::pipeline::analysis::{LazySet, SetClass, SetForm};
 use crate::pipeline::core_ir::{CoreVal, SetOp, Sort};
 
-/// What is told of a set by its form
-type TellForm<'t, 'a, T> = dyn Fn(&mut Spec<'a>, &SetForm<'a, Env<'a>>) -> R<Told<'a, T>> + 't;
-
-/// What is told of a set as written, in the frames it is evaluated in
-type TellSet<'t, 'a, T> = dyn Fn(&mut Spec<'a>, &'a Expr, &Env<'a>) -> R<Told<'a, T>> + 't;
-
 /// What `Value.isFinite` gives
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Finite {

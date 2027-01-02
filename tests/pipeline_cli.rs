@@ -138,63 +138,75 @@ Next == x' \in Z \cup {1}"#,
     }
 }
 
+/// The compiler cannot tell what TLC does here, so no compiled search answers. Where an initial
+/// state already meets it, the interpreter's error there is TLC's answer on every backend
 #[test]
 fn an_empty_interval_function_cannot_prove_record_nonmembership() {
     let dir = tempfile::tempdir().unwrap();
     let spec = dir.path().join("Interval.tla");
     fs::write(
-        &spec,
-        r#"---- MODULE Interval ----
-EXTENDS Integers
-VARIABLE x
-Init == x = 0
-Next == x' = IF x = 0 THEN 1 ELSE x
-Inv == x \in 0..1 /\ ([i \in 2..1 |-> x] \notin [a: {0}])
-===="#,
-    )
-    .unwrap();
-    fs::write(
         spec.with_extension("cfg"),
         "INIT Init NEXT Next INVARIANT Inv",
     )
     .unwrap();
-    for backend in active_backends(&["jit", "rustc", "auto"]) {
-        let out = tier0(&[
-            "check",
-            "--json",
-            "--cpu",
-            "--cpu-backend",
-            backend,
-            spec.to_str().unwrap(),
-        ])
-        .env("WARPSPEC_CACHE_DIR", cache_dir())
-        .output()
-        .unwrap();
-        let result = json(&out);
-        assert_eq!(result["prints"], json!([]), "{backend}: {result}");
-        assert!(result["violation"].is_null() && result["lasso_trace"].is_null());
-        if backend == "auto" {
-            assert_eq!(out.status.code(), Some(75), "{backend}: {result}");
-            assert_eq!(result["result"], "error");
-            assert_eq!(result["error"]["kind"], "evaluation");
-            assert_eq!(result["error"]["invariant"], "Inv");
-            assert_counts(&result, 1, 1, 1);
-            assert_eq!(search_counts(&result)["queue"], 1);
-            let trace = result["trace"].as_array().unwrap();
-            assert_eq!(trace.len(), 1);
-            assert_eq!(trace[0]["vars"], json!({"x": 0}));
-            continue;
-        }
-        assert_eq!(out.status.code(), Some(1), "{backend}: {result}");
-        assert_eq!(result["result"], "stopped");
-        assert_eq!(result["error"]["kind"], "generation");
-        assert_eq!(result["error"]["reason"], "unsupported");
-        assert_eq!(
-            result["error"]["message"],
-            "identity-sensitive: testing an empty function whose domain may be an interval against a record set"
+    let untold = "identity-sensitive: testing an empty function whose domain may be an interval \
+                  against a record set";
+    for (first, exit, states) in [(r"x \in 0..1 /\", 75, 1_u64), (r"x = 0 \/", 76, 2)] {
+        let tla = format!(
+            r#"---- MODULE Interval ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x' = IF x = 0 THEN 1 ELSE x
+Inv == {first} ([i \in 2..1 |-> x] \notin [a: {{0}}])
+===="#
         );
-        assert!(result["trace"].is_null());
-        assert_eq!(result.get("stats"), Some(&Value::Null));
+        fs::write(&spec, tla).unwrap();
+        for backend in active_backends(&["jit", "rustc", "auto"]) {
+            let out = tier0(&[
+                "check",
+                "--json",
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                spec.to_str().unwrap(),
+            ])
+            .env("WARPSPEC_CACHE_DIR", cache_dir())
+            .output()
+            .unwrap();
+            let result = json(&out);
+            let at = format!("{first} {backend}: {result}");
+            assert_eq!(result["prints"], json!([]), "{at}");
+            assert!(result["violation"].is_null() && result["lasso_trace"].is_null());
+            if backend != "auto" && states == 2 {
+                assert_eq!(out.status.code(), Some(1), "{at}");
+                assert_eq!(result["result"], "stopped", "{at}");
+                assert!(result["trace"].is_null(), "{at}");
+                assert_eq!(result.get("stats"), Some(&Value::Null), "{at}");
+                continue;
+            }
+            assert_eq!(out.status.code(), Some(exit), "{at}");
+            assert_eq!(result["result"], "error", "{at}");
+            assert_eq!(result["error"]["kind"], "evaluation", "{at}");
+            assert_eq!(result["error"]["invariant"], "Inv", "{at}");
+            // the interpreter's own counts, whichever engine was asked for
+            for count in ["generated", "distinct", "depth"] {
+                assert_eq!(result["stopped_bfs"][count], states, "{at}");
+            }
+            let trace = result["trace"].as_array().unwrap();
+            assert_eq!(trace.len(), states as usize, "{at}");
+            for (x, state) in trace.iter().enumerate() {
+                assert_eq!(state["vars"], json!({"x": x}), "{at}");
+            }
+            assert_eq!(result["stopped_bfs"]["queue"], 2 - states, "{at}");
+            if backend != "auto" {
+                let declined = json!(format!(
+                    "The interpreter checked the initial states alone: {untold}"
+                ));
+                let notes = result["notes"].as_array().unwrap();
+                assert!(notes.contains(&declined), "{at}");
+            }
+        }
     }
 }
 

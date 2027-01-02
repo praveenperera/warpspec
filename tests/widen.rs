@@ -4,7 +4,7 @@
 #[path = "support/harness.rs"]
 mod harness;
 
-use harness::{AUTO_COLD, counts, json, run};
+use harness::{AUTO_COLD, counts, json, run, stdout};
 use serde_json::{Value, json as value};
 use std::path::{Path, PathBuf};
 

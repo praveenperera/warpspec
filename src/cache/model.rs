@@ -64,6 +64,7 @@ impl CachedModel {
         let JitMeta {
             made_strings,
             layout,
+            guesses,
             live,
             checks_liveness,
             int_bits,
