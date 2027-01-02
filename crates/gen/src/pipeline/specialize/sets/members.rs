@@ -40,7 +40,7 @@ impl<'a> Spec<'a> {
         let left_val = self.value(left, env, st)?;
         let known = self.computed_val(st, left, env, &left_val);
         let elem_kind = self.member_func_kind(st, left, env);
-        let target = self.set_val(right, env, st)?;
+        let target = self.tested_set(right, env, st)?;
         let outer = std::mem::replace(&mut self.unlisted, !known);
         let r = self.order_free(known, id, |s| {
             // the set on the left tests each member, so its handler wraps what a test raises

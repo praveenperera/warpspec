@@ -894,6 +894,9 @@ impl<'a> Spec<'a> {
             return self.narrow_receiver(b, (target, acts), (right, env, st), op, id);
         }
         let a = self.operand(left, env, st)?;
+        if op != SetOp::Union && reduces[0] && self.never_sorts(right, env, st)? {
+            return self.narrow_by(a, right, (left, env, st), op, id);
+        }
         let b = self.operand(right, env, st)?;
         let ca = ca.or(a.reduces.then_some(true));
         let cb = cb.or(b.reduces.then_some(true));
@@ -1165,7 +1168,7 @@ impl<'a> Spec<'a> {
                 |s| s.narrow_by(base, no, at, op, id),
             );
         }
-        let target = self.set_val(other, env, st)?;
+        let target = self.tested_set(other, env, st)?;
         self.narrow_receiver(base, (target, acts), at, op, id)
     }
 

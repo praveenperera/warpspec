@@ -308,7 +308,12 @@ impl<'a> Spec<'a> {
         self.demanded(made?, d, id)
     }
 
-    fn each_value(&mut self, xs: &'a [Expr], env: &Env<'a>, st: &St<'a>) -> R<Vec<CoreVal>> {
+    pub(super) fn each_value(
+        &mut self,
+        xs: &'a [Expr],
+        env: &Env<'a>,
+        st: &St<'a>,
+    ) -> R<Vec<CoreVal>> {
         xs.iter().map(|x| self.value(x, env, st)).collect()
     }
 

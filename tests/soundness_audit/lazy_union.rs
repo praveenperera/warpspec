@@ -2001,6 +2001,44 @@ fn empty_union_preserves_shared_built_and_lazy_alias_identity() {
     }
 }
 
+/// TLC tests a member against the written members of a set in their order and sorts none of them,
+/// so a set of a number and a string serves until a test passes all its numbers. TLC 2026.11.28
+/// gives each line and exit code
+#[test]
+fn a_test_against_a_written_set_never_sorts_it() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    for (name, value, line) in [
+        ("MixCap", r#"{1} \cap {1, "a"}"#, Some("{1}")),
+        ("MixDiff", r#"{1} \ {1, "a"}"#, Some("{}")),
+        ("MixSub", r#"{1} \subseteq {1, "a"}"#, Some("TRUE")),
+        ("MixCapRun", r#"{x, 2} \cap {x, 2, "a"}"#, Some("{0, 2}")),
+        ("MixCapErr", r#"{1, 2} \cap {1, "a"}"#, None),
+        ("MixDiffErr", r#"{1, 2} \ {"a", 1}"#, None),
+    ] {
+        let defs = format!("Init == x = 0\nNext == x = 0 /\\ x' = 1 /\\ PrintT({value})");
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &spec_tlc(name, "x", &defs),
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        );
+        for backend in crate::gen_error_class::EVERY_BACKEND {
+            let (code, v) = check(&tla, &cfg, backend, &[]);
+            let at = format!("{name} {backend}: {v}");
+            let want = if line.is_some() { 0 } else { 75 };
+            assert_eq!(code, Some(want), "{at}");
+            assert_eq!(v["prints"], json!(line.as_slice()), "{at}");
+            let reached = if line.is_some() { 2 } else { 1 };
+            let totals = crate::harness::closing(&v);
+            assert_eq!(
+                (&totals["distinct"], &totals["generated"]),
+                (&json!(reached), &json!(reached)),
+                "{at}"
+            );
+        }
+    }
+}
+
 /// TLC's `SetEnumValue.cap` and `diff` test the receiver's entries as they are stored, in written
 /// order with their repeats, until an operation sorts them in place. TLC 2026.11.28 gives each
 /// count and line here. A compiled search answers where the syntax tells the order

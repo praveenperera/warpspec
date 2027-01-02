@@ -51,6 +51,8 @@ pub(crate) enum Decline {
     InitReadsCheck,
     /// `ToString` of a record TLC may hold in the order it was built or sorted by name
     HeldRecord,
+    /// A step meets a value TLC may hold in the order it was built or sorted
+    HeldOrder,
     /// It calls this operator (`Module!Name`), which TLC computes in Java, with no known order
     /// for its operands
     JavaMethod(&'static str),
@@ -78,6 +80,7 @@ impl Decline {
             Self::HeldRecord => {
                 "ToString of a record that TLC may hold, and write, as it was built".to_string()
             }
+            Self::HeldOrder => "result depends on TLC's Java set enumeration order".to_string(),
             Self::JavaMethod(name) => {
                 format!("{name}, a Java method without a proven operand plan")
             }
