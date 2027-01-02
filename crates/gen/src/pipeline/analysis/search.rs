@@ -20,7 +20,12 @@ pub(in crate::pipeline) enum CaptureSlot<'a> {
 /// One lexical frame, with no unrepresentable deferred binding or failed admission left
 pub(in crate::pipeline) enum Capture<'a> {
     Slots(Vec<CaptureSlot<'a>>),
-    Definitions(&'a LetGroup),
+    /// A LET's definitions, as the LET binds them where it is enumerated or evaluated
+    /// ([`LetGroup::bound`])
+    Definitions {
+        group: &'a LetGroup,
+        walked: bool,
+    },
 }
 
 /// The predicate and its frames, in the order in which to push them
@@ -67,7 +72,9 @@ enum PreparedFrame<'a> {
         depth: usize,
         bindings: Vec<PreparedSlot<'a>>,
     },
-    Definitions(&'a LetGroup),
+    /// A LET's definitions, as the LET binds them where it is enumerated or evaluated
+    /// ([`LetGroup::bound`])
+    Definitions { group: &'a LetGroup, walked: bool },
 }
 
 /// Startup actions and invariants with deferred bindings resolved, ready for call-graph
@@ -90,7 +97,7 @@ fn framed<'a>(mut exprs: Vec<&'a Expr>, frames: &[PreparedFrame<'a>]) -> Vec<&'a
     fn collect<'a>(frames: &[PreparedFrame<'a>], out: &mut Vec<&'a Expr>) {
         for frame in frames {
             match frame {
-                PreparedFrame::Definitions(group) => {
+                PreparedFrame::Definitions { group, .. } => {
                     out.extend(group.defs.iter().map(|d| &d.body));
                 }
                 PreparedFrame::Slots { bindings, .. } => {
@@ -237,15 +244,20 @@ fn resolve_deferred<'a>(
             frame.first()
             && let Some(&group) = input.let_groups.get(first_id)
             && group.defs.len() == frame.len()
-            && frame.iter().zip(&group.defs).all(|(binding, def)| {
-                matches!(
-                    binding,
-                    CapturedBinding::Deferred(DeferredBinding::Definition(id))
-                        if *id == def.body.id()
-                )
+            && let Some(walked) = [true, false].into_iter().find(|walked| {
+                frame
+                    .iter()
+                    .zip(group.bound(*walked))
+                    .all(|(binding, def)| {
+                        matches!(
+                            binding,
+                            CapturedBinding::Deferred(DeferredBinding::Definition(id))
+                                if *id == def.body.id()
+                        )
+                    })
             })
         {
-            frames.push(PreparedFrame::Definitions(group));
+            frames.push(PreparedFrame::Definitions { group, walked });
             continue;
         }
         let mut slots = Vec::with_capacity(frame.len());
@@ -287,7 +299,9 @@ fn admit_frames<'a>(
     let mut frames = Vec::with_capacity(prepared.len());
     for frame in prepared {
         match frame {
-            PreparedFrame::Definitions(group) => frames.push(Capture::Definitions(group)),
+            PreparedFrame::Definitions { group, walked } => {
+                frames.push(Capture::Definitions { group, walked });
+            }
             PreparedFrame::Slots { depth, bindings } => {
                 let mut slots = Vec::with_capacity(bindings.len());
                 for (index, binding) in bindings.into_iter().enumerate() {

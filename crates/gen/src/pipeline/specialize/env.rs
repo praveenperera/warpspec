@@ -244,11 +244,23 @@ impl<'a> Spec<'a> {
 }
 
 impl Evaluation {
-    pub(super) fn bind<'a>(self, ids: &mut FrameAlloc, g: &'a LetGroup, env: &Env<'a>) -> Env<'a> {
+    fn bind<'a>(self, ids: &mut FrameAlloc, g: &'a LetGroup, env: &Env<'a>) -> Env<'a> {
+        self.bind_as(self == Evaluation::ActionLet, ids, g, env)
+    }
+
+    /// The frame of `g`, which TLC enumerated or evaluated as `walked` says. Startup also
+    /// enumerates a LET of a property, whose definitions may still share their values
+    pub(super) fn bind_as<'a>(
+        self,
+        walked: bool,
+        ids: &mut FrameAlloc,
+        g: &'a LetGroup,
+        env: &Env<'a>,
+    ) -> Env<'a> {
         frame(
             ids,
             env,
-            g.defs.iter().map(Bound::Let).collect(),
+            g.bound(walked).map(Bound::Let).collect(),
             Source::Unknown,
             self,
         )
@@ -283,7 +295,7 @@ pub(super) fn push_untracked_from<'a>(
 
 /// `env` with an untracked LET frame for read-only shape analysis (`ShapeFrames`)
 pub(super) fn let_frame_untracked<'a>(g: &'a LetGroup, env: &Env<'a>) -> Env<'a> {
-    push_untracked(env, g.defs.iter().map(Bound::Let).collect())
+    push_untracked(env, g.bound(false).map(Bound::Let).collect())
 }
 
 /// Assigns deterministic [`FrameId`]s to any untracked frames reachable from `env` so

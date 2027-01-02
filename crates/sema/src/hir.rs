@@ -48,6 +48,18 @@ pub struct LetGroup {
     pub defs: Vec<LetDef>,
 }
 
+impl LetGroup {
+    /// The definition each slot of the LET's frame binds, in order, where `walked` tells
+    /// whether Init, Next or a temporal formula enters the LET as it is enumerated rather than
+    /// evaluated ([`LetDef::evaluated_as`])
+    pub fn bound(&self, walked: bool) -> impl Iterator<Item = &LetDef> {
+        self.defs.iter().map(move |d| match d.evaluated_as {
+            Some(of) if !walked => &self.defs[of as usize],
+            Some(_) | None => d,
+        })
+    }
+}
+
 /// One LET definition
 #[derive(Debug)]
 pub struct LetDef {
@@ -66,6 +78,19 @@ pub struct LetDef {
     pub recursive: bool,
     /// How the enclosing instance binds this definition
     pub instance: warpspec_syntax::lower::InstanceRole,
+    /// The definition of the group this one is a copy of, read as an ENABLED around its uses
+    /// primes variables apart, where the group's frame binds the original in its place when
+    /// the LET is evaluated. TLC keeps a definition without parameters in the context of a LET
+    /// it evaluates, and reads one of a LET it enumerates where it is used
+    pub evaluated_as: Option<u32>,
+}
+
+impl LetDef {
+    /// Whether the definition's name stands for its body wherever it is read: it takes no
+    /// parameters, does not reach itself and is the one definition its slot binds
+    pub fn names_one_expression(&self) -> bool {
+        self.params.is_empty() && !self.recursive && self.evaluated_as.is_none()
+    }
 }
 
 /// `LAMBDA x, y : e`, or an operator symbol passed as an argument

@@ -135,8 +135,14 @@ impl<'a> Infer<'a, '_> {
                         )
                         .map(next),
                     Some((Slot::Let(d), at)) => {
-                        let (body, inner) = self.enter(Callee::Let(d, at), args, cx)?;
-                        self.called(body, inner).map(next)
+                        let ways = [Some(d), self.evaluated(d, at)];
+                        let made = (ways.into_iter().flatten())
+                            .filter_map(|d| {
+                                let (body, inner) = self.enter(Callee::Let(d, at), args, cx)?;
+                                self.called(body, inner)
+                            })
+                            .collect();
+                        self.either(made).map(next)
                     }
                     Some((Slot::Op(c), _)) => {
                         let (body, inner) = self.enter(c, args, cx)?;

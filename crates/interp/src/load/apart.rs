@@ -384,8 +384,9 @@ impl<'l, 'a> Stated<'l, 'a> {
                 return false;
             }
             Some(Lexical::Let(d, within)) => {
-                // a LET definition with no parameters keeps the context of the LET
-                if under && !d.params.is_empty() && self.used.insert(std::ptr::from_ref(d)) {
+                // one with no parameters keeps the context of the LET where TLC evaluates it, and
+                // is read here where TLC enumerates it
+                if under && self.used.insert(std::ptr::from_ref(d)) {
                     let inner = self.names.split_off(within);
                     if let DefScope::Inside(f) = self.scope {
                         self.roots.push((&d.body, f.clone()));

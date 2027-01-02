@@ -74,6 +74,7 @@ impl<'a> Resolver<'a> {
                             LocalEntry::LetDef {
                                 arities,
                                 wrapped,
+                                native: true,
                                 branched,
                             },
                             Some(body),
@@ -82,6 +83,7 @@ impl<'a> Resolver<'a> {
                             LocalEntry::LetDef {
                                 arities,
                                 wrapped,
+                                native: false,
                                 branched,
                             },
                             None,
@@ -92,6 +94,7 @@ impl<'a> Resolver<'a> {
                     LocalEntry::LetDef {
                         arities,
                         wrapped,
+                        native: false,
                         branched,
                     },
                     None,
@@ -142,6 +145,7 @@ impl<'a> Resolver<'a> {
                         || (d.name.ends_with(warpspec_syntax::lower::FUNCTION_APP)
                             && warpspec_syntax::lower::pinst::mentions(&d.body, &d.name)),
                     instance: hir_instance,
+                    evaluated_as: None,
                 }
             })
             .collect();
@@ -184,6 +188,7 @@ impl<'a> Resolver<'a> {
                 uses_cfg_replace,
                 recursive: of.recursive,
                 instance: of.instance,
+                evaluated_as: of.params.is_empty().then_some(copy.of),
             });
         }
         self.fresh = fresh;

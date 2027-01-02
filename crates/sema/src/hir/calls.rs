@@ -204,6 +204,10 @@ impl<'w, 'p, H: CallHost> Walk<'w, 'p, H> {
                 let Frame::Definitions(facts) = &mut self.frames[depth] else {
                     unreachable!("the frame this LET pushed");
                 };
+                let mut fact = fact;
+                if let Some(of) = d.evaluated_as {
+                    fact.join(&facts[of as usize]);
+                }
                 grown |= facts[i] != fact;
                 facts[i] = fact;
             }

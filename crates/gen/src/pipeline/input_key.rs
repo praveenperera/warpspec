@@ -339,6 +339,7 @@ impl<F: FnMut(&[u8])> InputEncoder<'_, F> {
             self.tag(u8::from(d.uses_cfg_replace));
             self.tag(u8::from(d.recursive));
             self.bytes(format!("{:?}", d.instance).as_bytes());
+            self.num(d.evaluated_as.map_or(0, |of| u64::from(of) + 1));
         }
     }
 

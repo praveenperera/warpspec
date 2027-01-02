@@ -87,10 +87,12 @@ enum LocalEntry {
     /// An operator parameter
     OpParam,
     /// A LET definition with its parameter arities, whether TLC wraps its body in a
-    /// `SubstInNode`, and the parameters it takes twice ([`Branched`])
+    /// `SubstInNode`, whether a Java method stands in for it, and the parameters it takes
+    /// twice ([`Branched`])
     LetDef {
         arities: Rc<[u32]>,
         wrapped: bool,
+        native: bool,
         branched: Rc<[u32]>,
     },
     /// A LET-instantiated Java-overridden operator, inlined where applied like
@@ -355,11 +357,13 @@ impl<'a> Resolver<'a> {
         self.branch = self.branches;
     }
 
-    /// The slot the operator `name`, which `slot` binds as `entry`, is read from here. TLC
-    /// evaluates an operator argument and a LET operator with parameters where they are used,
-    /// so an ENABLED between the binder and the use primes their variables apart: the
-    /// argument comes in a parameter of its own ([`Branched`]), and the LET operator is
-    /// copied beside itself
+    /// The slot `name`, which `slot` binds as `entry`, is read from here. TLC evaluates an
+    /// operator argument and a LET operator with parameters where they are used, and a LET
+    /// definition without parameters too where it enumerates the LET, so an ENABLED between
+    /// the binder and the use primes their variables apart: the argument comes in a parameter
+    /// of its own ([`Branched`]), and the LET definition is copied beside itself, which a LET
+    /// TLC evaluates binds as the original where it takes no parameters
+    /// ([`LetDef::evaluated_as`](crate::hir::LetDef))
     fn operator_slot(
         &mut self,
         name: &str,
@@ -380,7 +384,9 @@ impl<'a> Resolver<'a> {
             return Ok(past(k));
         }
         match entry {
-            LocalEntry::LetDef { arities, .. } if !arities.is_empty() => {
+            // a Java method reads only its arguments
+            LocalEntry::LetDef { native: true, .. } => Ok(slot),
+            LocalEntry::LetDef { native: false, .. } => {
                 // it reads the same where nothing around it is read apart
                 if frame.fresh == self.fresh && outer.iter().all(|f| f.branched.is_empty()) {
                     return Ok(slot);
@@ -396,10 +402,7 @@ impl<'a> Resolver<'a> {
                 "the operator parameter {name}, read under an ENABLED where the loader did not \
                  look for it"
             ))),
-            LocalEntry::Val
-            | LocalEntry::LetDef { .. }
-            | LocalEntry::LetNative { .. }
-            | LocalEntry::LetRefused(_) => Ok(slot),
+            LocalEntry::Val | LocalEntry::LetNative { .. } | LocalEntry::LetRefused(_) => Ok(slot),
         }
     }
 
@@ -523,13 +526,16 @@ impl<'a> Resolver<'a> {
                     ExprKind::Local(slot),
                     Reference::direct(),
                 )),
-                LocalEntry::LetDef { wrapped, .. } => mark_var(Expr::with_reference(
-                    ExprKind::Local(slot),
-                    Reference {
-                        entry: entry_for(wrapped, false, origin),
-                        synthetic_args,
-                    },
-                )),
+                LocalEntry::LetDef { wrapped, .. } => match self.operator_slot(name, slot, &e) {
+                    Ok(slot) => mark_var(Expr::with_reference(
+                        ExprKind::Local(slot),
+                        Reference {
+                            entry: entry_for(wrapped, false, origin),
+                            synthetic_args,
+                        },
+                    )),
+                    Err(refused) => refused,
+                },
             };
         }
         let found = match read(self.g.references) {

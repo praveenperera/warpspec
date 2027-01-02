@@ -259,6 +259,7 @@ impl<'a> Resolver<'a> {
                     arities,
                     wrapped,
                     branched,
+                    native: _,
                 } => {
                     let slot = match self.operator_slot(name, slot, &e) {
                         Ok(slot) => slot,

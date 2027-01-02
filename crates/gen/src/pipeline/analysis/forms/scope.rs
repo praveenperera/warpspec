@@ -290,7 +290,7 @@ impl<'a> ShapeFrames<'a> for Scope<'a> {
         match &at.0.as_ref()?.0 {
             Layer::Let(g) => {
                 let d = g.defs.get(slot.idx as usize)?;
-                (d.params.is_empty() && !d.recursive).then(|| (&d.body, at.clone()))
+                d.names_one_expression().then(|| (&d.body, at.clone()))
             }
             Layer::Arguments(args, caller) => Some((args.get(slot.idx as usize)?, caller.clone())),
             Layer::Captured(slots) => match slots.get(slot.idx as usize)? {
@@ -312,6 +312,7 @@ impl<'a> ShapeFrames<'a> for Scope<'a> {
             Layer::Let(g) => g
                 .defs
                 .get(slot.idx as usize)
+                .filter(|d| d.evaluated_as.is_none())
                 .map_or(Local::Value, |d| Local::Let(d, at.clone())),
             Layer::Arguments(args, caller) => args
                 .get(slot.idx as usize)

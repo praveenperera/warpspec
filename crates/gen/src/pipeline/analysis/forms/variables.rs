@@ -405,7 +405,7 @@ impl<'a> Scan<'a, '_> {
                     .collect();
                 s.push(Layer::Captured(bound))
             }
-            Capture::Definitions(g) => self.group(g, &s),
+            Capture::Definitions { group: g, .. } => self.group(g, &s),
         })
     }
 

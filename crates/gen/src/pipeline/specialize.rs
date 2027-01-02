@@ -686,7 +686,9 @@ impl<'a> Spec<'a> {
                     };
                     self.push_env_from(&env, bound, source)
                 }
-                Capture::Definitions(group) => origin.bind(&mut self.frames, group, &env),
+                Capture::Definitions { group, walked } => {
+                    origin.bind_as(*walked, &mut self.frames, group, &env)
+                }
             };
         }
         Ok(env)

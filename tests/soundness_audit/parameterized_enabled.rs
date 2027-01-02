@@ -6,7 +6,8 @@
 //!
 //! TLC evaluates an operator argument, and a LET operator with parameters, where it is used.
 //! One written outside an ENABLED and used inside it is primed apart there too, while a value
-//! argument and a LET definition without parameters keep the context they were written in.
+//! argument keeps the context it was written in. A LET definition without parameters does so
+//! where TLC evaluates the LET, and is read where it is used where TLC enumerates it.
 //!
 //! Each case runs on the interpreter, a cold default check, the JIT and the rustc runner, and
 //! on the compiled ones under `--compact` and `--spill`, with TLC's exit code, counts and trace
@@ -1012,5 +1013,87 @@ fn stateful_instances_and_scoped_values_answer_as_tlc_does() {
                 }
             }
         }
+    }
+}
+
+/// Definitions without parameters read inside an ENABLED. `Pair` and its kin need two variables
+/// apart, and `Clash` and its kin need two values of one
+const LETS: &str = r"VARIABLES c, d
+Pair == LET S == c' = 1 /\ d' = 2 IN ENABLED S
+Named == LET S == c' = 1 /\ d' = 2  T == S IN ENABLED T
+Deeper == LET S == c' = 1 /\ d' = 2 IN LET T == S IN ENABLED T
+Twice == LET S == c' = 1 /\ d' = 2 IN ENABLED S /\ ENABLED (S /\ c = c)
+Chosen == c >= 0 /\ LET S == c' = 1 /\ d' = 2 IN ENABLED S
+Clash == LET S == c' = 1 IN ENABLED (S /\ c' = 2)
+Taken == LET S == c' = 1  F(v) == ENABLED (S /\ c' = v) IN F(2)
+Within == LET S == c' = 1  F(v) == S /\ c' = v IN ENABLED F(2)
+PairAlways == LET S == c' = 1 /\ d' = 2  T == S IN []ENABLED T
+ClashAlways == LET S == c' = 1 IN []ENABLED (S /\ c' = 2)";
+
+/// TLC evaluates a LET with its definitions in the context of the LET, so an invariant's reads
+/// `c'` as the substituted `x'`. It enumerates a LET of Next or of a temporal formula without
+/// binding them, so each is read where it is used, apart. WarpSpec read them as an
+/// invariant does everywhere, which made `Pair` false and `Clash` true in a guard of Next
+#[test]
+fn a_let_definition_is_read_apart_where_its_let_is_enumerated() {
+    let others = [("D", LETS)];
+    for (instance, name) in [
+        ("I == INSTANCE D WITH c <- x, d <- x", "I"),
+        (PARAM.trim_end(), "P(x)"),
+    ] {
+        let assert = |used: &str, next: &str, check: &str, want| {
+            let main = format!("VARIABLE x\n{instance}\nInit == x = 0\nNext == {next}\n{used}");
+            let what = format!("{used} with {next} through {name}");
+            assert_answer(&what, &main, &format!("{STEPS}{check}"), &others, JIT, want);
+        };
+        let count = "x < 2 /\\ x' = x + 1";
+        for (apart, enumerated, evaluated) in [
+            ("Pair", true, false),
+            ("Named", true, false),
+            ("Deeper", true, false),
+            ("Twice", true, false),
+            ("Chosen", true, false),
+            ("Clash", false, true),
+            ("Taken", false, true),
+            ("Within", false, true),
+        ] {
+            let guard = format!("{name}!{apart} /\\ {count}");
+            let steps = if enumerated { 3 } else { 1 };
+            assert("", &guard, "", Want::Passes(steps, steps, steps));
+            // once the step is assigned, TLC evaluates the rest
+            let after = format!("{count} /\\ {name}!{apart}");
+            let steps = if evaluated { 3 } else { 1 };
+            assert("", &after, "", Want::Passes(steps, steps, steps));
+            let want = match evaluated {
+                true => Want::Passes(3, 3, 3),
+                false => Want::Breaks("Inv", 0),
+            };
+            let inv = format!("Inv == {name}!{apart}");
+            assert(&inv, count, "INVARIANT Inv\n", want);
+        }
+        let always = format!("Always == {name}!PairAlways");
+        let property = "PROPERTY Always\n";
+        assert(&always, count, property, Want::Passes(3, 3, 3));
+    }
+}
+
+/// The same definitions where the INSTANCE substitutes an expression, which TLC cannot assign:
+/// in Next it reads them apart and answers, and in an invariant it raises (exit 75).
+/// WarpSpec raised in both
+#[test]
+fn a_let_definition_over_a_substituted_expression_is_read_apart() {
+    let with = "P(k) == INSTANCE D WITH c <- k + 1, d <- k";
+    let others = [("D", LETS)];
+    let main = format!(
+        "VARIABLE x\n{with}\nInit == x = 0\nNext == P(x)!Pair /\\ x < 2 /\\ x' = x + 1
+Inv == P(x)!Pair"
+    );
+    assert_answer("Next", &main, STEPS, &others, ALL, Want::Passes(3, 3, 3));
+    for &backend in JIT {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let cfg = format!("{STEPS}INVARIANT Inv\n");
+        let (tla, cfg) = spec(dir.path(), &main, &cfg, &others);
+        let (code, v) = check(&tla, &cfg, backend, &[]);
+        assert_eq!(code, Some(75), "{backend}: {v}");
     }
 }

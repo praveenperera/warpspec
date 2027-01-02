@@ -103,7 +103,7 @@ impl<'a> Infer<'a, '_> {
             }
             (ExprKind::Local(slot) | ExprKind::CallLocal(slot, _), _) => {
                 match self.lookup(cx.env, *slot) {
-                    Some((Slot::Let(d), at)) if d.params.is_empty() && !d.recursive => {
+                    Some((Slot::Let(d), at)) if d.names_one_expression() => {
                         within(self, &d.body, Cx { env: at, ..cx })
                     }
                     Some((Slot::Lazy(scoped), _)) => within(
@@ -583,7 +583,7 @@ impl<'a> Infer<'a, '_> {
             };
             match self.lookup(s.env, slot) {
                 Some((Slot::Lazy(inner), _)) => s = inner,
-                Some((Slot::Let(d), at)) if d.params.is_empty() && !d.recursive => {
+                Some((Slot::Let(d), at)) if d.names_one_expression() => {
                     s = Scoped {
                         expr: &d.body,
                         env: at,

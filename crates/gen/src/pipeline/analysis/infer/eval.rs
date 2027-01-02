@@ -65,7 +65,16 @@ impl<'a> Infer<'a, '_> {
                             ..cx
                         },
                     ),
-                    Some((Slot::Let(d), at)) => self.call(Callee::Let(d, at), args, cx),
+                    Some((Slot::Let(d), at)) => {
+                        let read = self.call(Callee::Let(d, at), args, cx);
+                        match self.evaluated(d, at) {
+                            None => read,
+                            Some(original) => {
+                                let other = self.call(Callee::Let(original, at), args, cx);
+                                self.s.join(read, other)
+                            }
+                        }
+                    }
                     Some((Slot::Op(c), _)) => self.call(c, args, cx),
                     None => Shapes::DYNAMIC,
                 }
@@ -674,7 +683,9 @@ impl<'a> Infer<'a, '_> {
                 self.constructor(body, env, depth)
             }
             ExprKind::Local(slot) => match self.lookup(env, *slot)? {
-                (Slot::Let(d), at) if d.params.is_empty() => self.constructor(&d.body, at, depth),
+                (Slot::Let(d), at) if d.params.is_empty() && d.evaluated_as.is_none() => {
+                    self.constructor(&d.body, at, depth)
+                }
                 (Slot::Lazy(scoped), _) => self.constructor(scoped.expr, scoped.env, depth),
                 (Slot::Let(_) | Slot::Shape(_) | Slot::Op(_), _) => None,
             },

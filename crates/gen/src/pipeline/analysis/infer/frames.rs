@@ -117,6 +117,17 @@ impl<'a> Infer<'a, '_> {
         self.push(env, site, g.defs.iter().map(Slot::Let).collect())
     }
 
+    /// The definition a LET that is evaluated binds in the slot of `d`, which the frame `at`
+    /// binds as a LET that is enumerated does; inference does not tell the two apart and
+    /// admits what either gives ([`LetDef::evaluated_as`])
+    pub(super) fn evaluated(&self, d: &LetDef, at: EnvId) -> Option<&'a LetDef> {
+        let of = d.evaluated_as?;
+        match self.frames.get(at.0 as usize)?.slots.get(of as usize)? {
+            Slot::Let(original) => Some(original),
+            Slot::Shape(_) | Slot::Lazy(_) | Slot::Op(_) => None,
+        }
+    }
+
     pub(super) fn captured(&mut self, action_idx: usize, frames: &[Capture<'a>]) -> EnvId {
         self.captured_with(frames, &|frame_idx| {
             BinderSite::Capture(action_idx, frame_idx)
@@ -152,7 +163,7 @@ impl<'a> Infer<'a, '_> {
                             .collect();
                         self.push(env, site, slots)
                     }
-                    Capture::Definitions(g) => self.let_frame(g, env, site),
+                    Capture::Definitions { group: g, .. } => self.let_frame(g, env, site),
                 }
             })
     }
