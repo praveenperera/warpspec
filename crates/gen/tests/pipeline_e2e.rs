@@ -283,10 +283,10 @@ fn liveness_counterexample_shows_alias() {
 #[test]
 fn resource_limit_falls_back_in_auto_and_stops_when_forced() {
     let dir = tempfile::tempdir().unwrap();
-    let spec = dir.path().join("BigFnSet.tla");
+    let spec = dir.path().join("BigPowerSet.tla");
     std::fs::write(
         &spec,
-        "---- MODULE BigFnSet ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 3\nInvBig == \\E f \\in [1..4 -> 1..9] : f[1] = x + 1\n====\n",
+        "---- MODULE BigPowerSet ----\nEXTENDS Naturals, FiniteSets\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 3\nInvBig == \\E s \\in SUBSET (1..17) : Cardinality(s) = x + 1\n====\n",
     )
     .unwrap();
     std::fs::write(
