@@ -339,7 +339,7 @@ fn an_empty_bag_ignores_an_update_at_any_key() {
         ("SetToBag(1..0)", true),
         ("SetToBag(3..k)", true),
         ("(SetToBag(3..k) (+) EmptyBag)", false),
-        ("(SetToBag({k}) (-) SetToBag({k}))", false),
+        ("(SetToBag({k}) (-) SetToBag({k}))", true),
         ("BagUnion({})", true),
     ] {
         let inv = update(bag);
