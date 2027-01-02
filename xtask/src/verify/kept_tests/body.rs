@@ -147,7 +147,7 @@ impl Body {
         }
         let new = left(&all_now, &all);
         let found =
-            (exits_now_stops(&gone, &new).into_iter()).chain(self.stops_also_accepted(&new));
+            (exits_now_stops(&gone, &new).into_iter()).chain(self.stops_also_accepted(&gone, &new));
         for found in found {
             let known = |now: &String| refused.iter().any(|r| r.now.contains(now));
             if !found.now.iter().all(known) {
@@ -158,14 +158,17 @@ impl Body {
     }
 
     /// The conditions of `new` that accept a stop of an input this body already had, whose answer
-    /// may still be accepted beside it
-    fn stops_also_accepted(&self, new: &[&Row]) -> Vec<Refused> {
+    /// may still be accepted beside it. One that edits a condition of `gone` and is no wider
+    /// accepts nothing more
+    fn stops_also_accepted(&self, gone: &[&Row], new: &[&Row]) -> Vec<Refused> {
         let had = self.literals();
-        (new.iter())
+        let accepts_stop = |row: &&&Row| row.expects == Expects::Refusal && row.tokens[0] == "if";
+        let mut before: Vec<_> = gone.iter().filter(accepts_stop).collect();
+        (new.iter().filter(accepts_stop))
+            .filter(|row| row.about.iter().all(|input| had.contains(input.as_str())))
             .filter(|row| {
-                row.expects == Expects::Refusal
-                    && row.tokens[0] == "if"
-                    && row.about.iter().all(|input| had.contains(input.as_str()))
+                let edited = before.iter().position(|was| was.is_narrowed_into(row));
+                edited.map(|at| before.swap_remove(at)).is_none()
             })
             .map(|row| Refused {
                 inputs: row.about.iter().cloned().collect(),
@@ -472,6 +475,13 @@ fn is_value(token: &str) -> bool {
 }
 
 impl Row {
+    /// Whether the condition `now` keeps every part of this one and adds no alternative
+    fn is_narrowed_into(&self, now: &Self) -> bool {
+        let count = |row: &Self, token: &str| row.tokens.iter().filter(|t| *t == token).count();
+        (self.tokens.iter()).all(|token| count(self, token) <= count(now, token))
+            && count(self, "|") == count(now, "|")
+    }
+
     fn text(&self) -> String {
         self.tokens.join(" ")
     }

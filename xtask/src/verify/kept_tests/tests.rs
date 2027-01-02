@@ -201,6 +201,39 @@ fn a_test_that_also_accepts_a_stop_fails() {
 }
 
 #[test]
+fn an_edited_condition_fails_only_where_it_accepts_more_stops() {
+    let source = |condition: &str| {
+        inventory(&format!(
+            r#"
+            #[test]
+            fn listings() {{
+                let (code, v) = check(backend);
+                if {condition} {{ assert_declined(&v); }} else {{ assert_eq!(code, Some(12)); }}
+            }}
+            "#
+        ))
+    };
+    let was = source("BACKENDS.contains(&backend) && let Some(reason) = decline");
+    for same in [
+        "BACKENDS.all.contains(&backend) && let Some(reason) = decline",
+        "BACKENDS.contains(&backend) && !storage && let Some(reason) = decline",
+    ] {
+        assert_eq!(
+            problems(&was, &source(same), &BTreeMap::new()),
+            [],
+            "{same}"
+        );
+    }
+    for wider in [
+        "let Some(reason) = decline",
+        "(BACKENDS.contains(&backend) || storage) && let Some(reason) = decline",
+    ] {
+        let problem = only(problems(&was, &source(wider), &BTreeMap::new()));
+        assert_eq!(problem.test, id("listings"), "{wider}");
+    }
+}
+
+#[test]
 fn a_stop_that_became_an_answer_and_a_new_test_are_kept() {
     let source = |code: &str, result: &str, more: &str| {
         inventory(&format!(
