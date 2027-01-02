@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use warpspec_sema::hir::{ConstId, Expr, ExprId, ExprKind, Literal, Name, OpId};
-use warpspec_sema::plan::{CfgOp, CheckPlan, ResolvedProgram};
+use warpspec_sema::plan::{CheckPlan, ResolvedProgram};
 use warpspec_sema::projection::ViewProjection;
 
 use super::options::AfterAssigned;
@@ -145,16 +145,6 @@ impl std::ops::Deref for Program {
 }
 
 impl Program {
-    /// The ALIAS whose value TLC labels each node of this run's DOT graph with, evaluating it
-    /// once for each state it finds, as it writes the node. None where the run draws no graph:
-    /// a list of states shows their variables
-    pub(crate) fn node_alias(&self) -> Option<&CfgOp> {
-        match self.dump.as_ref()?.format {
-            crate::diag::DumpFormat::Dot { .. } => self.plan.alias.as_ref(),
-            crate::diag::DumpFormat::States => None,
-        }
-    }
-
     /// One machine's program over `frozen`, whose interner starts with the strings the machine
     /// that froze `store` had interned, in their order, which keeps every string this machine
     /// meets in the same TLC order. Its caches start empty, for `store` to fill once the

@@ -30,7 +30,7 @@ use warpspec_abi::check_order::{CheckMode, ContinueExitPolicy};
 
 use crate::action::Label;
 use crate::check::{CheckError, Ending, InitStep, PrintAt, PrintPhase, Stats, Stop, Verdict, stop};
-use crate::diag::{ContinueFailure, ContinueKind, TraceDump, TraceFormat};
+use crate::diag::{ContinueFailure, ContinueKind, DumpFormat, TraceDump, TraceFormat};
 use crate::error::{Fault, R};
 use crate::eval::{Ctx, Machine, St};
 use crate::execution::{Behavior, Context, Counterexample, Final, Frame, NodeLabel, TraceBinding};
@@ -1016,6 +1016,18 @@ fn aliased_row(
             kind: DisplayKind::EvalError,
             ..show_record(m.prog, m.budget(), &eval_error_fields(m, state, message)?)?
         }),
+    }
+}
+
+impl Program {
+    /// The ALIAS whose value TLC labels each node of this run's DOT graph with, evaluating it
+    /// once for each state it finds, as it writes the node. None where the run draws no graph:
+    /// a list of states shows their variables
+    pub(crate) fn node_alias(&self) -> Option<&CfgOp> {
+        match self.dump.as_ref()?.format {
+            DumpFormat::Dot { .. } => self.plan.alias.as_ref(),
+            DumpFormat::States => None,
+        }
     }
 }
 

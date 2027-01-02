@@ -48,7 +48,7 @@ impl std::str::FromStr for GraphDetail {
 
 /// How a row of the log ends
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RowEnd {
+pub enum StepsEnd {
     /// Every successor of the state passed
     Settled,
     /// The search stopped in the row, whose steps are all listed
@@ -78,7 +78,7 @@ pub enum Entry<'a> {
     Pruned { action: usize },
     /// The state being expanded has no more successors. The states are expanded in the order
     /// they were found
-    End(RowEnd),
+    End(StepsEnd),
 }
 
 /// What a whole log adds up to
@@ -90,8 +90,8 @@ pub struct GraphTotals {
     pub successors: u64,
     /// States expanded, the one the search stopped in included
     pub expanded: u64,
-    /// How the last row ended, [`RowEnd::Settled`] where there is none
-    pub end: RowEnd,
+    /// How the last row ended, [`StepsEnd::Settled`] where there is none
+    pub end: StepsEnd,
 }
 
 impl GraphTotals {
@@ -103,7 +103,7 @@ impl GraphTotals {
         };
         self.distinct == t.distinct
             && t.initial.checked_add(self.successors) == Some(t.generated)
-            && (self.end != RowEnd::Settled) == stopped
+            && (self.end != StepsEnd::Settled) == stopped
     }
 }
 
@@ -125,7 +125,7 @@ impl<E> From<InvalidGraph> for Unread<E> {
     }
 }
 
-const ENDS: [RowEnd; 3] = [RowEnd::Settled, RowEnd::Stopped, RowEnd::Raised];
+const ENDS: [StepsEnd; 3] = [StepsEnd::Settled, StepsEnd::Stopped, StepsEnd::Raised];
 const INTERMEDIATES: u64 = 3;
 const ROOT: u64 = 4;
 /// The first step: three tags an action, for a new state, a known one and a pruned one
@@ -191,15 +191,15 @@ impl GraphWriter {
 
     /// The state being expanded has no more steps. It also generated `intermediates` states
     /// that were only part of one
-    pub fn end(&mut self, intermediates: u64, end: RowEnd) {
+    pub fn end(&mut self, intermediates: u64, end: StepsEnd) {
         if intermediates > 0 {
             self.number(INTERMEDIATES);
             self.number(intermediates);
         }
         self.number(match end {
-            RowEnd::Settled => 0,
-            RowEnd::Stopped => 1,
-            RowEnd::Raised => 2,
+            StepsEnd::Settled => 0,
+            StepsEnd::Stopped => 1,
+            StepsEnd::Raised => 2,
         });
     }
 
@@ -316,7 +316,7 @@ impl GraphLog {
             distinct: 0,
             successors: 0,
             expanded: 0,
-            end: RowEnd::Settled,
+            end: StepsEnd::Settled,
         };
         let mut in_row = false;
         while !bytes.0.as_slice().is_empty() {
@@ -334,7 +334,7 @@ impl GraphLog {
                 continue;
             }
             if !in_row {
-                if totals.end != RowEnd::Settled || totals.expanded >= totals.distinct {
+                if totals.end != StepsEnd::Settled || totals.expanded >= totals.distinct {
                     return Err(InvalidGraph("a step from no state").into());
                 }
                 totals.expanded += 1;
@@ -346,7 +346,7 @@ impl GraphLog {
                     in_row = false;
                     totals.end = end;
                     each(Entry::End(end))?;
-                    u64::from(end == RowEnd::Raised)
+                    u64::from(end == StepsEnd::Raised)
                 }
                 INTERMEDIATES => bytes.number()?,
                 _ => {
@@ -412,9 +412,9 @@ mod tests {
         w.new_state(0, &[0, 7, 300]);
         assert!(w.seen(200, Some(0)));
         w.pruned(1);
-        w.end(5, RowEnd::Settled);
+        w.end(5, StepsEnd::Settled);
         assert!(w.seen(1, Some(2)));
-        w.end(0, RowEnd::Raised);
+        w.end(0, StepsEnd::Raised);
         w.finish()
     }
 
@@ -456,12 +456,12 @@ mod tests {
                         discovery: edges.then_some(0)
                     },
                     Entry::Pruned { action: 1 },
-                    Entry::End(RowEnd::Settled),
+                    Entry::End(StepsEnd::Settled),
                     Entry::Seen {
                         action: 1,
                         discovery: edges.then_some(2)
                     },
-                    Entry::End(RowEnd::Raised),
+                    Entry::End(StepsEnd::Raised),
                 ]
                 .map(|e| std::format!("{e:?}"))
             );
@@ -470,7 +470,7 @@ mod tests {
                 distinct: 3,
                 successors: 10,
                 expanded: 2,
-                end: RowEnd::Raised,
+                end: StepsEnd::Raised,
             };
             assert_eq!(totals, want);
         }
@@ -500,9 +500,10 @@ mod tests {
         // totals tell from the whole one
         let whole = read(&log, 3, 201).unwrap().1;
         for cut in 0..log.bytes().len() {
-            match read(&GraphLog::received(log.bytes()[..cut].to_vec()), 3, 201) {
-                Ok((_, totals)) => assert_ne!(totals, whole),
-                Err(InvalidGraph(_)) => {}
+            // a log cut between two entries reads as a shorter one
+            if let Ok((_, totals)) = read(&GraphLog::received(log.bytes()[..cut].to_vec()), 3, 201)
+            {
+                assert_ne!(totals, whole);
             }
         }
         assert_eq!(

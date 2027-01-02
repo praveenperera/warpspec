@@ -6,7 +6,7 @@ use color_eyre::eyre::Result;
 use warpspec_abi::check_order::{CheckMode, Fate, InitPropCheck};
 use warpspec_abi::packed::{DecodedInvCode, DecodedPrunedCode, InvFailureKind, decode_inv_code, decode_pruned_code};
 use warpspec_abi::walk::EmissionCounter;
-use warpspec_abi::wire::graph::RowEnd;
+use warpspec_abi::wire::graph::StepsEnd;
 use warpspec_abi::wire::claim::{
     Admission, Candidate, Check, ConstraintKind, Emission, Event, ExpansionFault, Fault as ClaimFault, InitialCheck,
     Occurrence, Predicate, Stop, SuccessorCheck, TrapStage, Visit,
@@ -528,11 +528,19 @@ impl<P: Spec> Expansion<'_, P> {
         }
         if let Some(graph) = &mut self.seen.graph {
             graph.end(self.rows.log.intermediates, match &self.row.stop {
-                None => RowEnd::Settled,
+                None => StepsEnd::Settled,
                 Some(RowStop::Fault(
                     ExpansionFault::Constraint { .. } | ExpansionFault::Check(SuccessorCheck::View { .. }),
-                )) => RowEnd::Raised,
-                Some(_) => RowEnd::Stopped,
+                )) => StepsEnd::Raised,
+                Some(
+                    RowStop::Fault(_)
+                    | RowStop::Storage(_)
+                    | RowStop::Encoding { .. }
+                    | RowStop::Unchecked
+                    | RowStop::Damaged(_)
+                    | RowStop::Refusal(_)
+                    | RowStop::Trap(_),
+                ) => StepsEnd::Stopped,
             });
         }
         self.row

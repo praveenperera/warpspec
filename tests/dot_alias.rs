@@ -104,7 +104,7 @@ impl Case {
     }
 }
 
-const CASES: [Case; 15] = [
+const CASES: [Case; 16] = [
     Case::plain("plain", "Plain"),
     Case::plain("single", "Single"),
     // no record, so TLC shows the variables
@@ -165,6 +165,12 @@ const CASES: [Case; 15] = [
         ..Case::plain("running", "Running")
     },
     // TLC labels no state the CONSTRAINT prunes, and ranks none that only leads to such states
+    Case {
+        cfg: "CONSTRAINT Below\n",
+        distinct: 3,
+        generated: 8,
+        ..Case::plain("constrained", "Level")
+    },
     Case {
         cfg: "CONSTRAINT Below\n",
         distinct: 3,
