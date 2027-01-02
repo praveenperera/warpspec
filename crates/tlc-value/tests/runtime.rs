@@ -2,8 +2,8 @@
 use warpspec_tlc_value::order::settle_listed;
 use warpspec_tlc_value::{
     Budget, Dom, FilterFailure, Interner, Items, Lazy, Normalization, Origin,
-    RuntimeClass as Class, SetSource, Value, Value::Int, Walk, bags, cmp, eq, formats, member,
-    module_argument, stdlib, tlc_ext,
+    RuntimeClass as Class, SetSource, Value, Value::Int, Walk, bags, cmp, eq, formats, fun_sorted,
+    member, module_argument, stdlib, tlc_ext,
 };
 use warpspec_value::{Fault, FaultClass};
 const NEWLINE: &str = if cfg!(windows) { "\r\n" } else { "\n" };
@@ -166,7 +166,7 @@ fn snapshots_and_normalized_identity_are_distinct() {
                     .unwrap();
             entries.push((rec, Int(99)));
         }
-        let f = Value::on_normalized_domain(entries, Dom::Listed, B).unwrap();
+        let f = fun_sorted(entries, Dom::Listed, B).unwrap();
         let last = Int(tuples - 1);
         assert_eq!(f.apply(&tuple(vec![last.clone()]), B).unwrap(), Some(last));
     }

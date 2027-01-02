@@ -97,3 +97,43 @@ fn a_domain_startup_cannot_sort_is_asked_member_by_member() {
         ("MixedPlain", plain, STEP, both, End::FailsOr(PAIRS, 1)),
     ]);
 }
+
+/// TLC sorts the keys once more when it builds the function, by other comparisons than sorting the
+/// domain made: the least key is asked about every other, and each later one about its neighbor
+#[test]
+fn building_a_function_sorts_its_keys_again() {
+    let pair = r"F == [k \in {[a |-> 0], <<1, 2>>} |-> 0]";
+    let recursive = r"F[k \in {[a |-> 0], <<1, 2>>}] == IF TRUE THEN 0 ELSE F[<<1, 2>>]";
+    let three = r"F == [k \in {<<>>, [a |-> 0], <<1, 2>>} |-> 0]";
+    let model = r"F == [k \in {m, [a |-> 0], <<1, 2>>} |-> 0]";
+    let update = "[F EXCEPT ![[a |-> 0]] = 1] # F";
+    let two = r"[j \in {1}, k \in {<<>>, [a |-> 0], <<1, 2>>} |-> x] = [j \in {1}, k \in {<<>>, [a |-> 0], <<1, 2>>} |-> x]";
+    let two_fail = r"[j \in {1}, k \in {[a |-> 0], <<1, 2>>} |-> x] = [j \in {1}, k \in {[a |-> 0], <<1, 2>>} |-> x]";
+    check(&[
+        ("BuiltPair", pair, STEP, "F = F", End::FailsOr(PAIRS, 1)),
+        (
+            "BuiltRecursive",
+            recursive,
+            STEP,
+            "F = F",
+            End::FailsOr(PAIRS, 1),
+        ),
+        ("BuiltUpdate", pair, STEP, update, End::FailsOr(PAIRS, 1)),
+        (
+            "BuiltThree",
+            three,
+            STEP,
+            "F = F /\\ F[[a |-> 0]] = 0",
+            End::Passes(2),
+        ),
+        ("BuiltModel", model, STEP, "F = F", End::Passes(2)),
+        ("BuiltBounds", "", STEP, two, End::PassesOr(PAIRS, 2)),
+        (
+            "BuiltBoundsFail",
+            "",
+            STEP,
+            two_fail,
+            End::FailsOr(PAIRS, 1),
+        ),
+    ]);
+}

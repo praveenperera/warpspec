@@ -41,6 +41,7 @@ mod lazy;
 mod member;
 mod receiver;
 mod report;
+mod shape;
 mod size;
 mod sort;
 #[cfg(test)]
@@ -52,8 +53,10 @@ use warpspec_value::error::Fault;
 use warpspec_value::error::R;
 use warpspec_value::kind::LIST_LIMIT;
 
+use crate::function::{KeyWalk, sort_built};
 use convert::normalize_in_place;
 use items::no_values;
+use shape::sort_alike;
 use sort::{ConcreteOrder, concrete_order, permute};
 
 pub use budget::{Budget, Cancel, Cutoff, TICKS_PER_CLOCK, TICKS_PER_MEMORY, ValueSources};
@@ -337,9 +340,12 @@ impl Value {
         Ok(Value::tuple(budget.items(xs)?))
     }
 
-    /// Build over an already normalized set enumeration without comparing its keys again
-    pub fn on_normalized_domain(
+    /// The function `FcnLambdaValue.toFcnRcd` builds of `kv`, its keys distinct and in the order
+    /// `walk` gives. TLC sorts the keys again whatever order the domain holds, by other
+    /// comparisons than sorting the domain made, so this can raise where the domain sorted
+    pub fn built_function(
         mut kv: Vec<(Value, Value)>,
+        walk: KeyWalk,
         dom: Dom,
         budget: Budget<'_>,
     ) -> R<Value> {
@@ -347,6 +353,11 @@ impl Value {
             normalize_in_place(k, budget)?;
             normalize_in_place(v, budget)?;
         }
+        let kv = match (sort_alike(kv.iter().map(|(k, _)| k), budget)?, walk) {
+            (true, KeyWalk::Sorted) => kv,
+            (true, KeyWalk::Domain) => return Self::fun(kv, dom, budget),
+            (false, KeyWalk::Sorted | KeyWalk::Domain) => sort_built(kv, budget)?,
+        };
         fun_sorted(kv, dom, budget)
     }
 
