@@ -1277,6 +1277,18 @@ pub const ENV_VAR_OWNERS: &[EnvVarOwner] = &[
         why: "owns live host adapter PATH and TLA+ IOEnv lookups",
     },
     EnvVarOwner {
+        file: "crates/reference/src/config.rs",
+        why: "owns CARGO_HOME and the environment cargo inherits for a reference build",
+    },
+    EnvVarOwner {
+        file: "crates/reference/src/rustc/mod.rs",
+        why: "owns CARGO and the build variables a reference build must not inherit",
+    },
+    EnvVarOwner {
+        file: "crates/reference/src/store.rs",
+        why: "owns RUSTC for the compiler version a stored reference build is keyed by",
+    },
+    EnvVarOwner {
         file: "crates/sema/src/order.rs",
         why: "owns reading the whole environment for the compiler's System.getenv order",
     },

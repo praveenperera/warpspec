@@ -298,7 +298,7 @@ fn execute(
     }
     let (claim, regs, seen) = exit.into_parts();
     if let SearchExit::Stopped(stop) = claim.outcome() {
-        let reason = super::claim_decline(&stop.reason, output)?;
+        let reason = super::claim_decline(&stop.reason, exec_model.places(), output)?;
         let reason = super::name_symmetry(&ready, reason);
         return retry(ready, reason, output);
     }
@@ -314,19 +314,19 @@ fn execute(
         && let WalkEnd::Init(WalkInit::Check {
             failure:
                 InitialCheck::Invariant {
+                    which,
                     predicate: Predicate::EncodingOverflow { reason },
                     ..
                 },
             ..
         }) = &exit.end
     {
-        let why = "initial invariant outside the compiled encoding".into();
+        let stage = Some(TrapStage::Invariant);
+        let trap = reason.map(|trap| exec_model.places().trap(trap, stage));
+        let why = report::invariant_overflow(which.name.as_str(), trap.as_ref());
         return retry(
             ready,
-            Fallback::new(
-                FallbackKind::encoding(*reason, Some(TrapStage::Invariant)),
-                why,
-            ),
+            Fallback::new(FallbackKind::encoding(*reason, stage), why),
             output,
         );
     }

@@ -135,7 +135,6 @@ impl Unprobed {
         } else if let Some(barred) = needs_compiled(asked) {
             Some(Self::Barred(barred))
         } else if matches!(compile.max_temps, Some(GenerationLimit::Requested(_)))
-            || compile.locks_capacity()
             || compile.max_code_bytes.is_some()
         {
             Some(Self::CompileBudget)

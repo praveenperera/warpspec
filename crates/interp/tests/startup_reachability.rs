@@ -7,8 +7,8 @@ mod effects;
 use std::path::{Path, PathBuf};
 
 use warpspec_interp::{
-    CompileDecline, Limits, Options, Recorded, Report, RunConfig, StartupOutcome, Stop, Verdict,
-    check_with, startup,
+    CompileDecline, Limits, OpaqueHolder, Options, Recorded, Report, RunConfig, StartupOutcome,
+    Stop, Verdict, WholeReader, check_with, startup,
 };
 
 /// A directory of its own for one spec, removed when the test ends
@@ -108,20 +108,23 @@ fn refusal(report: Result<Report, Stop>) -> String {
 /// as a reader of a function just where something that runs uses it
 #[test]
 fn a_definition_nothing_runs_never_makes_a_function_look_shared() {
-    for (name, reader, shared) in [
-        ("none", "", "G[0, 0, 0] = 1 + 0 * n"),
+    for (name, by, reader, shared) in [
+        ("none", None, "", "G[0, 0, 0] = 1 + 0 * n"),
         (
             "parameters",
+            Some("K"),
             "K(y) == [G EXCEPT ![<<0, 0, 0>>] = y]",
             "K(1)[0, 0, 0] = 1 + 0 * n",
         ),
         (
             "recursive",
+            Some("R"),
             "RECURSIVE R(_)\nR(y) == IF y = 0 THEN G ELSE R(y - 1)",
             "R(1)[0, 0, 0] = 1 + 0 * n",
         ),
         (
             "function",
+            Some("F"),
             "F[y \\in 0..n] == IF y = 0 THEN G ELSE F[y - 1]",
             "F[0][0, 0, 0] = 1 + 0 * n",
         ),
@@ -136,7 +139,12 @@ fn a_definition_nothing_runs_never_makes_a_function_look_shared() {
             Dir::new(&format!("{name}_{tag}"), &[("M", &text)], &cfg).decline(2)
         };
         assert_eq!(declined("unread", ""), None, "{name}");
-        let want = (!reader.is_empty()).then_some(CompileDecline::OpaqueValue);
+        let want = by.map(|by| {
+            CompileDecline::OpaqueValue(OpaqueHolder::Definition {
+                name: "G".into(),
+                reader: Some(WholeReader::Definition(by.into())),
+            })
+        });
         assert_eq!(declined("read", "Shared"), want, "{name}");
     }
 }

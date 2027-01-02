@@ -39,6 +39,7 @@ pub mod product {
     pub(crate) mod sany;
     pub(crate) mod sany_xml;
     pub(crate) mod tlc;
+    pub(crate) mod trap;
     pub(crate) mod upgrade;
 }
 pub(crate) use product::runner::proc;

@@ -10,7 +10,7 @@ use super::super::state::expand_mask;
 
 use super::super::rep::{Keys, Rep, SetRep, index};
 use super::super::stop::{LR, bug};
-use super::{Ctx, u64v};
+use super::{At, Ctx, u64v};
 use crate::pipeline::core_ir::{CoreUnOp, CoreVal, Sort};
 use crate::pipeline::specialize::sorts;
 
@@ -315,9 +315,9 @@ impl Ctx<'_> {
                             parts.push(self.coerce_in(b, part, r, &slot_sort(j), e)?);
                         }
                         match spec.pack {
-                            Some(id) => u
-                                .seq_pack(id)
-                                .pack_elems(b, &parts, &|b, ok| self.guard_fail(b, ok, None)),
+                            Some(id) => u.seq_pack(id).pack_elems(b, &parts, &|b, ok, room| {
+                                self.guard_fail(b, ok, At::Room(room))
+                            }),
                             None => Ok(Rep::seq(e, spec.cap, parts, u)?),
                         }
                     }

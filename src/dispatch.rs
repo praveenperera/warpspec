@@ -21,9 +21,10 @@ use crate::{
     progress, report,
     request::{Backend, Cpu, Mode, Request},
     tlc::tool::UserOutput,
+    trap::Places,
 };
 use std::{num::NonZeroU64, process::ExitCode, sync::Arc};
-use warpspec_abi::wire::claim::{ExitClaim, Request as ClaimRequest, Stop as ClaimStop};
+use warpspec_abi::wire::claim::{ExitClaim, Request as ClaimRequest, Stop as ClaimStop, TrapStage};
 use warpspec_gen::pipeline::{
     self, CompileOptions, CompileRequest, CompileTarget, CompiledPackage, EffectGrant,
 };
@@ -51,7 +52,6 @@ use plan::{CpuOnly, DispatchPlan, MayInterpret, Plan, preflight};
 pub(crate) use policy::lower_decline;
 use policy::{claim_decline, interpret, interpret_only, name_symmetry, took_over};
 use report::{Fallback, FallbackKind, Route};
-use warpspec_abi::wire::claim::TrapStage;
 
 pub(crate) fn check(r: Request) -> ExitCode {
     let output = report::Output::new(&r);
@@ -400,6 +400,20 @@ impl ExecModel {
                 .lir()
                 .map_or(InitReplay::LiveRegisters, |m| m.meta.init_replay),
             Self::Cached(c) => c.init_replay,
+        }
+    }
+
+    /// What this model says of the places a run of it can have stopped at
+    fn places(&self) -> Places<'_> {
+        match self {
+            Self::Compiled(p) => p.lir().map_or_else(Places::default, |m| Places {
+                traps: &m.meta.trap_places,
+                sites: &m.meta.sites,
+            }),
+            Self::Cached(c) => Places {
+                traps: &c.trap_places,
+                sites: &c.sites,
+            },
         }
     }
 

@@ -4,15 +4,15 @@
 //! gives no answer, [`Policy::decide`] alone says whether the interpreter takes the check over
 use super::plan::{MayInterpret, NeedsCompiled};
 use super::{COMPILE_DEADLINE_REASON, CPU_REQUEST, ClaimStop, Path, TrapStage, tier0};
-use crate::{engine, progress, report, request::Cpu};
-use report::{Completion, Decline, Fallback, FallbackKind};
+use crate::{
+    engine, progress, report,
+    request::Cpu,
+    trap::{Places, UnknownSite},
+};
+use report::{Completion, Decline, EncodingCause, Fallback, FallbackKind};
 use std::time::Instant;
 use warpspec_abi::{TrapClass, TrapReason};
-use warpspec_gen::pipeline::{
-    DeclineReason,
-    lower::LowerError,
-    types::{GenerationLimit, LimitSource},
-};
+use warpspec_gen::pipeline::{DeclineReason, lower::LowerError, types::GenerationLimit};
 use warpspec_interp::{LiveEffects, ReadyRun, Stop};
 
 type Outcome = Result<Completion, Stop>;
@@ -57,19 +57,19 @@ impl Fallback {
     }
 
     pub(super) fn into_forced(self) -> Outcome {
-        let Self { kind, why } = self;
+        let Self { kind, why, misfit } = self;
         match kind {
             FallbackKind::Routed(_) | FallbackKind::Declined(_) => Ok(Completion::declined(why)),
             FallbackKind::Unsupported => Err(Stop::Unsupported(why)),
             FallbackKind::Unsettled => Err(Stop::MaybeEval(why)),
             FallbackKind::Encoding(_) => Ok(Completion::RunnerEncoding {
                 message: why,
-                reason: None,
+                cause: misfit.map_or(EncodingCause::Unnamed, EncodingCause::Misfit),
             }),
             FallbackKind::Trapped(reason, _) => match reason.class() {
                 TrapClass::Encoding => Ok(Completion::RunnerEncoding {
                     message: why,
-                    reason: Some(reason),
+                    cause: EncodingCause::Trap(reason),
                 }),
                 TrapClass::Unsupported => Err(Stop::Unsupported(why)),
                 TrapClass::Unsettled => Err(Stop::MaybeEval(why)),
@@ -236,8 +236,7 @@ impl Policy {
                     return AfterDecline::Stop(Err(Stop::Limit(stop.to_string())));
                 }
             },
-            DeclineReason::Encoding { .. }
-            | DeclineReason::Budget { .. }
+            DeclineReason::Budget { .. }
             | DeclineReason::Expansion(_)
             | DeclineReason::IntegerWidth
             | DeclineReason::StateArithmetic
@@ -258,22 +257,10 @@ impl Policy {
         }
     }
 
-    /// The stop of a model past a limit that no other engine may answer past: an encoding the
-    /// command line asked for, or that nothing else may replace, and a requested budget
+    /// The stop of a model past a budget the command line set, which no other engine may
+    /// answer past
     pub(super) fn limited(self, reason: &DeclineReason) -> Option<Outcome> {
         match reason {
-            DeclineReason::Encoding { name, limit } => {
-                let stands = match limit.source() {
-                    LimitSource::Requested => true,
-                    LimitSource::Default => self.may_interpret().is_none(),
-                };
-                stands.then(|| {
-                    Ok(Completion::Encoding {
-                        name: name.clone(),
-                        limit: limit.clone(),
-                    })
-                })
-            }
             DeclineReason::Budget { limit, .. } => match limit {
                 GenerationLimit::Requested(_) => Some(Err(Stop::Limit(reason.to_string()))),
                 GenerationLimit::Automatic(_) => None,
@@ -338,8 +325,12 @@ pub(crate) fn lower_decline(error: LowerError) -> Result<DeclineReason, Stop> {
 
 pub(super) fn claim_decline(
     reason: &ClaimStop,
+    places: Places<'_>,
     output: &mut report::Output,
 ) -> Result<Fallback, Stop> {
+    let place = |trap: Option<TrapReason>, stage: Option<TrapStage>| {
+        trap.map_or_else(String::new, |r| places.trap(r, stage).place().to_string())
+    };
     let (kind, why) = match reason {
         ClaimStop::Internal { message } => return Err(Stop::Fault(message.as_str().into())),
         ClaimStop::Capacity { limit } => return Err(output.capacity_stop(*limit)),
@@ -351,7 +342,12 @@ pub(super) fn claim_decline(
             trap.map_or(FallbackKind::Unsupported, |r| {
                 FallbackKind::Trapped(r, *stage)
             }),
-            format!("the {} runner stopped: {}", engine::RUNNER, reason.as_str()),
+            format!(
+                "the {} runner stopped: {}{}",
+                engine::RUNNER,
+                reason.as_str(),
+                place(*trap, *stage)
+            ),
         ),
         ClaimStop::Unsettled {
             reason,
@@ -361,21 +357,40 @@ pub(super) fn claim_decline(
             trap.map_or(FallbackKind::Unsettled, |r| {
                 FallbackKind::Trapped(r, *stage)
             }),
-            reason.as_str().into(),
+            format!("{}{}", reason.as_str(), place(*trap, *stage)),
         ),
         ClaimStop::Fork { .. } => (
             FallbackKind::Encoding(Some(TrapStage::Next)),
             "Successor multiplicity exceeds the compiled encoding".into(),
         ),
-        ClaimStop::Encoding { reason, stage, .. } => (
-            FallbackKind::encoding(*reason, *stage),
-            match reason {
-                Some(trap) => format!(
-                    "a value left the {} runner's encoding ({trap})",
+        ClaimStop::Encoding {
+            site,
+            reason: None,
+            stage,
+        } => {
+            let misfit = places.misfit(*site).map_err(|UnknownSite(number)| {
+                Stop::Fault(format!(
+                    "compiler defect: the {} runner stopped on value {number}, which its model does not have",
                     engine::RUNNER
-                ),
-                None => format!("a value left the {} runner's encoding", engine::RUNNER),
-            },
+                ))
+            })?;
+            let why = format!(
+                "a value left the {} runner's encoding{misfit}",
+                engine::RUNNER
+            );
+            return Ok(Fallback::misfit(*stage, why, misfit.known().cloned()));
+        }
+        ClaimStop::Encoding {
+            reason: Some(trap),
+            stage,
+            ..
+        } => (
+            FallbackKind::encoding(Some(*trap), *stage),
+            format!(
+                "a value left the {} runner's encoding ({})",
+                engine::RUNNER,
+                places.trap(*trap, *stage)
+            ),
         ),
     };
     Ok(Fallback::new(kind, why))

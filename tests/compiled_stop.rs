@@ -97,8 +97,11 @@ fn a_full_store_names_the_flag_that_sized_it() {
     ] {
         // one for each flag, so its first check has no image to map
         let cache = dir.path().join(format!("cache{}", flags[0]));
-        let runs = [("jit", false), ("jit", true), ("rustc", false)];
-        for (backend, warm) in harness::active_rows(runs, |run| run.0) {
+        for (backend, warm) in
+            harness::active_rows([("jit", false), ("jit", true), ("rustc", false)], |run| {
+                run.0
+            })
+        {
             let out = Command::new(harness::program(backend))
                 .args(["check", "Grid.tla", "--cpu", "--json", "--threads", "1"])
                 .args(["--cpu-backend", backend])

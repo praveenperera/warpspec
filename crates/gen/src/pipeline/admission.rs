@@ -9,9 +9,10 @@
 //! - a defect of the compiler is [`LowerError::Internal`].
 //!
 //! [`Admission`] is the one place a fact is proven, guarded by a run-time check or declined.
-//! A decline covers one path or the whole check ([`Scope`]): `Spec::closed` turns the first
-//! into a trap where a run takes the path only under a condition, and nothing but the
-//! specializer's retry on another unroll limit recovers from the second
+//! A decline covers one path or the whole check, which [`DeclineReason::scope`] decides for
+//! every reason ([`DeclineScope`]): `Spec::closed` turns the first into a trap where a run takes
+//! the path only under a condition, and nothing but the specializer's retry on another unroll
+//! limit recovers from the second
 
 use std::fmt;
 
@@ -26,58 +27,7 @@ pub use warpspec_abi::TrapReason;
 
 use super::core_ir::{CoreVal, FaultSiteId};
 use super::decline::DeclineRule;
-use super::options::{GenerationLimit, LimitSource};
-
-/// A proved storage need beyond the room the caller permitted
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum EncodingLimit {
-    /// Bits needed for a state integer
-    Integer {
-        bits: u32,
-        available: u32,
-        source: LimitSource,
-    },
-    /// Entries needed for a state sequence
-    Sequence {
-        len: u32,
-        available: u32,
-        source: LimitSource,
-    },
-    /// Members needed by a kept set
-    Set {
-        len: u32,
-        available: u32,
-        source: LimitSource,
-    },
-}
-
-impl EncodingLimit {
-    pub fn source(&self) -> LimitSource {
-        match self {
-            Self::Integer { source, .. }
-            | Self::Sequence { source, .. }
-            | Self::Set { source, .. } => *source,
-        }
-    }
-}
-
-impl fmt::Display for EncodingLimit {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Integer {
-                bits, available, ..
-            } => {
-                write!(f, "needs {bits} integer bits, has {available}")
-            }
-            Self::Set { len, available, .. } => {
-                write!(f, "needs {len} set members, has {available}")
-            }
-            Self::Sequence { len, available, .. } => {
-                write!(f, "needs {len} sequence entries, has {available}")
-            }
-        }
-    }
-}
+use super::options::GenerationLimit;
 
 /// The resource measured against a generation limit
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,8 +58,6 @@ pub enum DeclineReason {
     IntegerWidth,
     /// A state check needs an arithmetic diagnostic absent from the invariant code
     StateArithmetic,
-    /// A named slot exceeds its fixed width before the search starts
-    Encoding { name: String, limit: EncodingLimit },
     /// Behavior depends on TLC Java class, insertion order, normalization history, or lazy
     /// caching (Class C)
     IdentitySensitive {
@@ -188,7 +136,6 @@ impl DeclineReason {
             | Self::InitialEvaluation
             | Self::IntegerWidth
             | Self::StateArithmetic
-            | Self::Encoding { .. }
             | Self::StartupAdmission { .. }
             | Self::UnsupportedEffect { .. }
             | Self::UnboundedRecursion { .. }
@@ -229,7 +176,6 @@ impl fmt::Display for DeclineReason {
             Self::IntegerWidth => {
                 f.write_str("integer outside the compiled signed 32-bit representation")
             }
-            Self::Encoding { name, limit } => write!(f, "encoding overflow: {name} {limit}"),
             Self::IdentitySensitive { why, .. } => write!(f, "identity-sensitive: {why}"),
             Self::StartupAdmission { slot, err } => {
                 write!(f, "startup {slot} is not canonical: {err}")
@@ -299,29 +245,40 @@ impl From<DeclineReason> for LowerError {
 }
 
 impl DeclineReason {
-    /// The reason a path the compiler declines for `self` stops a run that takes it, none
-    /// for a decline that is about the whole check
-    pub fn trap_reason(&self) -> Option<TrapReason> {
-        Some(match self {
-            DeclineReason::IdentitySensitive { .. } => TrapReason::SetOrder,
-            DeclineReason::UnboundedSet { .. } => TrapReason::SetCharge,
-            DeclineReason::UnsupportedFeature { .. } => TrapReason::Unsupported,
+    /// What a decline for `self` leaves without an answer, wherever the compiler meets it
+    pub fn scope(&self) -> DeclineScope {
+        match self {
+            DeclineReason::IdentitySensitive { .. } => DeclineScope::Path(TrapReason::SetOrder),
+            DeclineReason::UnboundedSet { .. } => DeclineScope::Path(TrapReason::SetCharge),
+            DeclineReason::UnsupportedFeature { .. } => DeclineScope::Path(TrapReason::Unsupported),
             DeclineReason::ResourceLimit { .. }
             | DeclineReason::LayoutLimit { .. }
-            | DeclineReason::IntegerWidth => TrapReason::Capacity,
-            DeclineReason::UnboundedRecursion { .. } => TrapReason::RecursionDepth,
+            | DeclineReason::IntegerWidth => DeclineScope::Path(TrapReason::Capacity),
+            DeclineReason::UnboundedRecursion { .. } => {
+                DeclineScope::Path(TrapReason::RecursionDepth)
+            }
             DeclineReason::Expansion(_)
             | DeclineReason::Budget { .. }
             | DeclineReason::InitialEvaluation
             | DeclineReason::StateArithmetic
-            | DeclineReason::Encoding { .. }
             | DeclineReason::StartupAdmission { .. }
             | DeclineReason::UnsupportedEffect { .. }
             | DeclineReason::InternedHandle { .. }
             | DeclineReason::DeviceLiveness(_)
-            | DeclineReason::UncompiledTemporal { .. } => return None,
-        })
+            | DeclineReason::UncompiledTemporal { .. } => DeclineScope::WholeCheck,
+        }
     }
+}
+
+/// How much of a check a [`DeclineReason`] stops the compiler from answering
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeclineScope {
+    /// No model is compiled, so the check declines before any search
+    WholeCheck,
+    /// Where runs take the path only under a condition, the model still compiles: a trap for
+    /// this reason stands for the path, and a run that reaches it stops without an answer.
+    /// A path every run takes declines the check
+    Path(TrapReason),
 }
 
 /// What a [`Decline`] leaves without an answer
@@ -426,7 +383,6 @@ impl Decline {
             | DeclineReason::InitialEvaluation
             | DeclineReason::IntegerWidth
             | DeclineReason::StateArithmetic
-            | DeclineReason::Encoding { .. }
             | DeclineReason::StartupAdmission { .. }
             | DeclineReason::UnsupportedEffect { .. }
             | DeclineReason::UnboundedRecursion { .. }
@@ -456,9 +412,9 @@ impl Decline {
 
 impl From<DeclineReason> for Decline {
     fn from(reason: DeclineReason) -> Self {
-        match reason.trap_reason() {
-            Some(trap) => Self::path(trap, reason),
-            None => Self::check(reason),
+        match reason.scope() {
+            DeclineScope::Path(trap) => Self::path(trap, reason),
+            DeclineScope::WholeCheck => Self::check(reason),
         }
     }
 }
@@ -601,6 +557,46 @@ mod tests {
                     expr: at
                 }
             );
+        }
+    }
+
+    /// Only a reason about a path lets a model compile with a trap in its place
+    #[test]
+    fn a_reason_decides_between_a_trap_and_a_whole_decline() {
+        let why = || String::from("why");
+        for (reason, scope) in [
+            (
+                DeclineReason::UnsupportedFeature { why: why() },
+                DeclineScope::Path(TrapReason::Unsupported),
+            ),
+            (
+                DeclineReason::UnboundedSet {
+                    expr: None,
+                    entries: None,
+                    limit: 10,
+                },
+                DeclineScope::Path(TrapReason::SetCharge),
+            ),
+            (
+                DeclineReason::IntegerWidth,
+                DeclineScope::Path(TrapReason::Capacity),
+            ),
+            (DeclineReason::StateArithmetic, DeclineScope::WholeCheck),
+            (
+                DeclineReason::UnsupportedEffect {
+                    op: None,
+                    why: why(),
+                },
+                DeclineScope::WholeCheck,
+            ),
+        ] {
+            assert_eq!(reason.scope(), scope, "{reason}");
+            let trap = Decline::from(reason).into_trap().ok().map(|t| t.reason);
+            let expected = match scope {
+                DeclineScope::WholeCheck => None,
+                DeclineScope::Path(trap) => Some(trap),
+            };
+            assert_eq!(trap, expected);
         }
     }
 

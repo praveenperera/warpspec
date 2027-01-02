@@ -9,8 +9,10 @@
 
 #[path = "support/harness.rs"]
 mod harness;
+#[path = "support/live_tlc.rs"]
+mod live_tlc;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output};
 
 use serde_json::{Value, json};
@@ -690,28 +692,16 @@ fn java_looks_up_modules_as_java_does() {
     }
 }
 
-/// tla2tools.jar, when it is at hand with a `java` to run it
-fn tla2tools_jar() -> Option<PathBuf> {
-    let jar = std::env::var_os("TLA2TOOLS_JAR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| repo().join("tools/tla2tools.jar"));
-    let java = Command::new("java").arg("-version").output();
-    (jar.is_file() && java.is_ok_and(|o| o.status.success())).then_some(jar)
-}
-
-/// The exit codes of `JAVA_CASES` and of the fixtures are those of Java's SANY and TLC; with
-/// tla2tools.jar at hand (`TLA2TOOLS_JAR`, or `tools/tla2tools.jar`), this checks them
+/// The exit codes of `JAVA_CASES` and of the fixtures are those of Java's SANY and TLC
 #[test]
 fn the_java_codes_are_javas() {
-    let Some(jar) = tla2tools_jar() else {
-        eprintln!("skipped: no tla2tools.jar (set TLA2TOOLS_JAR, or put it in tools/) or no java");
+    let Some(jar) = live_tlc::jar() else {
         return;
     };
-    let jar = std::path::absolute(&jar).expect("an absolute path");
     let tree = java_tree();
     let meta = tempfile::tempdir().expect("a temporary directory");
     for (i, c) in JAVA_CASES.iter().enumerate() {
-        let mut args = with_jar(c.args, &jar);
+        let mut args = with_jar(c.args, jar);
         // TLC writes its states and trace specs beside the spec unless told otherwise
         if let Some(at) = args.iter().position(|a| a == "tlc2.TLC") {
             let metadir = meta.path().join(i.to_string());
@@ -748,7 +738,7 @@ fn the_java_codes_are_javas() {
         let path = repo().join(spec(fixture));
         let out = Command::new("java")
             .arg("-cp")
-            .arg(&jar)
+            .arg(jar)
             .args(["tla2sany.SANY", "-error-codes"])
             .arg(path.file_name().expect("a file name"))
             .current_dir(path.parent().expect("a directory"))

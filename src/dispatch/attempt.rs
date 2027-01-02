@@ -372,7 +372,7 @@ impl<'a, 'run> Attempt<'a, 'run> {
         if search.fixed_slots && matches!(reason, ClaimStop::Capacity { .. }) {
             self.output.hint = Some("Increase --slots or use a growing table");
         }
-        let reason = claim_decline(reason, self.output)?;
+        let reason = claim_decline(reason, search.model.places(), self.output)?;
         let reason = name_symmetry(&self.ready, reason);
         self.decline(reason)
     }
@@ -389,31 +389,20 @@ impl<'a, 'run> Attempt<'a, 'run> {
             reason,
             path,
         } = overflow;
-        let kind = FallbackKind::encoding(reason, Some(TrapStage::Invariant));
+        let stage = Some(TrapStage::Invariant);
+        let kind = FallbackKind::encoding(reason, stage);
+        let trap = reason.map(|trap| search.model.places().trap(trap, stage));
         self.output.record_fallback(kind);
+        let message = || report::invariant_overflow(which.name.as_str(), trap.as_ref());
         if self.policy.may_interpret().is_some() {
-            let message = match reason {
-                Some(trap) => format!(
-                    "Encoding overflow evaluating invariant {} ({trap})",
-                    which.name.as_str()
-                ),
-                None => "invariant encoding overflow".into(),
-            };
-            let why = Fallback::new(kind, message);
+            let why = Fallback::new(kind, message());
             return self.decline(why);
         }
         if matches!(claim.outcome(), SearchExit::Dfid(_)) {
-            let message = match reason {
-                Some(trap) => format!(
-                    "Encoding overflow evaluating invariant {} ({trap})",
-                    which.name.as_str()
-                ),
-                None => format!(
-                    "Encoding overflow evaluating invariant {}",
-                    which.name.as_str()
-                ),
-            };
-            return Ok(report::Completion::RunnerEncoding { message, reason });
+            return Ok(report::Completion::RunnerEncoding {
+                message: message(),
+                cause: reason.map_or(report::EncodingCause::Unnamed, report::EncodingCause::Trap),
+            });
         }
         let package = match search.model {
             ExecModel::Compiled(package) => package,
@@ -427,7 +416,7 @@ impl<'a, 'run> Attempt<'a, 'run> {
                 Box::new(package)
             }
         };
-        report::overflow(&package, which, reason, path, stats_at(claim)?)
+        report::overflow(&package, which, trap, path, stats_at(claim)?)
     }
 
     fn verify(self, search: Search<'run, '_>, exit: HostExit) -> Outcome {
