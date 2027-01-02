@@ -321,11 +321,12 @@ fn build_raw(
         )?
     };
     let tested = rep::tested_sets(program);
+    let used = state::used_bits(&fields, words)?;
     let vars = Vars {
         fields: &fields,
         reps: &var_reps,
         u: &u,
-        words: words as usize,
+        used: &used,
     };
     let parts = Parts::of(program, vars);
     let codecs = Codecs::of(program, vars, &parts, repeats);
@@ -346,6 +347,7 @@ fn build_raw(
         codecs: &codecs,
         regions: &regions,
         words,
+        used: &used,
         control,
     };
     if l.view.is_some() {

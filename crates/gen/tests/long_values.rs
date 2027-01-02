@@ -84,3 +84,66 @@ Next == q' = [i \in 1..12 |-> IF i = {at} THEN q[i] * 2 + 1 ELSE q[i]]"
         }
     });
 }
+
+/// Two functions of `keys` large numbers, of which each step changes one entry or all
+fn words(keys: usize, idle: &str) -> Case {
+    Case::new(
+        "Words",
+        &format!(
+            r"EXTENDS Naturals
+VARIABLES f, g, n
+vars == <<f, g, n>>
+Zero == [i \in 1..{keys} |-> 0]
+Init == f = Zero /\ g = Zero /\ n = 0
+Set(i) == n < 2 /\ f[i] = 0 /\ f' = [f EXCEPT ![i] = 1000000000 + i] /\ n' = n + 1 /\ UNCHANGED g
+Move == n = 2 /\ n' = 3 /\ g' = f /\ f' = Zero
+Idle == n = 3 /\ n' = 4 /\ UNCHANGED <<f, g>>
+Next == (\E i \in 1..{keys} : Set(i)) \/ Move{idle}
+Spec == Init /\ [][Next]_vars
+Seen == [][f' # f]_vars
+One == [][UNCHANGED g \/ n' = 3]_vars"
+        ),
+        "SPECIFICATION Spec\nPROPERTIES Seen One\nCHECK_DEADLOCK FALSE\n",
+    )
+}
+
+#[test]
+fn a_change_in_any_word_is_seen() {
+    on_checker_stack(|| {
+        words(12, "").compiles(End::Pass, (145, 211, 4));
+        words(12, r" \/ Idle").compiles(End::PropertyViolated("Seen".into()), (146, 212, 5));
+    });
+}
+
+/// `atoms` action properties that each test whether 64 large numbers stay as they are
+fn kept(atoms: usize) -> Case {
+    let names: Vec<String> = (1..=atoms).map(|k| format!("Kept{k}")).collect();
+    let properties: Vec<String> = (1..=atoms)
+        .map(|k| format!("Kept{k} == [][n = {k} => UNCHANGED still]_vars"))
+        .collect();
+    Case::new(
+        "Kept",
+        &format!(
+            r"EXTENDS Naturals
+VARIABLES still, n
+vars == <<still, n>>
+Init == n = 0 /\ \E v \in 0..1 : still = [i \in 1..64 |-> v * 1000000000]
+Next == n < 20 /\ n' = n + 1 /\ UNCHANGED still
+Spec == Init /\ [][Next]_vars
+{}",
+            properties.join("\n")
+        ),
+        &format!(
+            "SPECIFICATION Spec\nPROPERTIES {}\nCHECK_DEADLOCK FALSE\n",
+            names.join(" ")
+        ),
+    )
+}
+
+#[test]
+fn comparing_a_long_variable_takes_one_loop() {
+    on_checker_stack(|| {
+        let [few, many] = [4, 16].map(|atoms| nodes(&kept(atoms), (42, 42, 21)));
+        assert!(many < few + 12 * 200, "{few} and {many} nodes");
+    });
+}

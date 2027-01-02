@@ -73,7 +73,7 @@ impl<'m> Ctx<'m> {
                 // both sides in one form, or declined: a constant with no form there is no
                 // proof that the values differ
                 if let Some(same) = match self.l.parts.compared(self.l.vars(), x, y) {
-                    Some(c) => Some(c.emit(b, &self.states, self.l.words)?),
+                    Some(c) => Some(c.emit(b, &self.states, self.l.used)?),
                     None => self.same_member(x, y)?,
                 } {
                     return Ok(match op == O::Eq {

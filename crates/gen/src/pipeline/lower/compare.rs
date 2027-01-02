@@ -46,7 +46,7 @@ impl Edit {
                     }
                 }
             }
-            let unchanged = parts::Compared::Edge(rest).emit(b, states, vars.words as u64)?;
+            let unchanged = parts::Compared::Edge(rest).emit(b, states, vars.used)?;
             same = same.and(unchanged)?;
         }
         Ok(same)

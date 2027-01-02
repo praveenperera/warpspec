@@ -228,6 +228,17 @@ impl Field {
     }
 }
 
+/// The bits of each of a state's `words` that one of `fields` has
+pub fn used_bits(fields: &[Field], words: u64) -> LR<Vec<u64>> {
+    let mut used = vec![0u64; words as usize];
+    for field in fields {
+        for (word, bits) in field.masks()? {
+            used[word as usize] |= bits;
+        }
+    }
+    Ok(used)
+}
+
 #[cfg(test)]
 mod tests {
     use warpspec_sema::hir::VarId;

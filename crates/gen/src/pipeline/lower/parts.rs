@@ -219,7 +219,8 @@ pub struct Vars<'m> {
     pub fields: &'m [Field],
     pub reps: &'m [Rep],
     pub u: &'m Universes,
-    pub words: usize,
+    /// The bits of each state word that a variable has. The others are zero in every state
+    pub used: &'m [u64],
 }
 
 impl<'m> Vars<'m> {
@@ -264,7 +265,7 @@ impl<'m> Vars<'m> {
     /// The bits `v` has as the value of `var`, none for a value the layout cannot hold
     pub fn packed(&self, var: VarId, v: &CanonValue) -> Option<Vec<PackedWord>> {
         let field = self.fields.get(var.index())?;
-        let mut words = vec![0u64; self.words];
+        let mut words = vec![0u64; self.used.len()];
         field.pack(v, self.u, &mut words).ok()?;
         let masks = field.masks().ok()?;
         Some(
@@ -570,6 +571,23 @@ pub(super) fn is_false(block: &Block) -> bool {
         && matches!(&block.end, End::Yield(CoreVal::Static(v)) if matches!(v.node(), Node::Bool(false)))
 }
 
+/// The fewest whole words a loop compares
+const WORDS_TO_LOOP: usize = 4;
+
+/// How many words in a row at the start of `masks` have every used bit compared, so the words
+/// themselves are compared
+fn whole_words(masks: &[(u64, u64)], used: &[u64]) -> usize {
+    let mut next = masks.first().map_or(0, |(w, _)| *w);
+    masks
+        .iter()
+        .take_while(|(w, mask)| {
+            let whole = *w == next && used.get(*w as usize) == Some(mask);
+            next += 1;
+            whole
+        })
+        .count()
+}
+
 /// Two values compared by their packed bits
 pub enum Compared {
     /// A variable of one state with a constant
@@ -609,8 +627,9 @@ impl Compared {
         self,
         b: &mut BlockBuilder<'_, '_>,
         states: &EdgeStates,
-        words: u64,
+        used: &[u64],
     ) -> LR<StagedVal> {
+        let words = used.len() as u64;
         let whole =
             |side, w| -> LR<_> { Ok(read(states.read(side)?.get(), Leaf::new(words, w, 0, 64)?)?) };
         let mut all: Option<StagedVal> = None;
@@ -629,11 +648,25 @@ impl Compared {
                 }
             }
             Compared::Edge(masks) => {
-                for (w, mask) in masks {
-                    let moved = whole(Side::Current, w)?
-                        .bit_xor(whole(Side::Next, w)?)?
-                        .bit_and(u64v(mask))?;
+                let mut rest = masks.as_slice();
+                while let [(w, mask), after @ ..] = rest {
+                    let n = whole_words(rest, used);
+                    if n >= WORDS_TO_LOOP {
+                        let moved = b.let_val("moved", u64v(0))?;
+                        let (s, t) = (states.read(Side::Current)?, states.read(Side::Next)?);
+                        b.for_range_val("w", u64v(*w), u64v(w + n as u64), |b, w| {
+                            let change = s.get().index(w.clone())?.bit_xor(t.get().index(w)?)?;
+                            b.assign_local(&moved, moved.get().bit_or(change)?)
+                        })?;
+                        and(b, moved.get().eq(u64v(0))?)?;
+                        rest = &rest[n..];
+                        continue;
+                    }
+                    let moved = whole(Side::Current, *w)?
+                        .bit_xor(whole(Side::Next, *w)?)?
+                        .bit_and(u64v(*mask))?;
                     and(b, moved.eq(u64v(0))?)?;
+                    rest = after;
                 }
             }
         }

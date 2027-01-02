@@ -102,6 +102,8 @@ pub struct Lowering<'m> {
     pub regions: &'m Regions,
     /// The words of a state
     pub words: u64,
+    /// The bits of each of them that a variable has
+    pub used: &'m [u64],
     /// Whether the caller still wants the module, asked as the walk emits
     pub control: Polling<'m>,
 }
@@ -183,7 +185,7 @@ impl<'m> Lowering<'m> {
             fields: self.fields,
             reps: self.var_reps,
             u: self.u,
-            words: self.words as usize,
+            used: self.used,
         }
     }
 }
@@ -357,7 +359,7 @@ impl<'m> Ctx<'m> {
             && super::parts::is_false(els)
             && let Some((first, bits)) = self.l.parts.unchanged(self.l.vars(), then)
         {
-            let same = bits.emit(b, &self.states, self.l.words)?;
+            let same = bits.emit(b, &self.states, self.l.used)?;
             let mut same = self.boolean(cond)?.and(same)?;
             if let Some(first) = first {
                 same = same.and(self.boolean(first)?)?;

@@ -105,7 +105,7 @@ impl Codecs {
             };
             carry(|held| {
                 out.func(self.reader(i), rep.ty(vars.u), false, |f| {
-                    let s = f.param("s", words_ty(vars.words as u64), self.repeats.pass())?;
+                    let s = f.param("s", words_ty(vars.used.len() as u64), self.repeats.pass())?;
                     let mut b = f.body();
                     let x = held.hold(field.read(&mut b, &s.get(), rep, vars.u))?;
                     b.ret(x)
@@ -116,7 +116,7 @@ impl Codecs {
             let Some((field, rep)) = part(vars, place) else {
                 continue;
             };
-            let state = words_ty(vars.words as u64);
+            let state = words_ty(vars.used.len() as u64);
             carry(|held| match self.repeats {
                 Repeats::InPlace => out.func(self.writer(i), Ty::Bool, false, |f| {
                     let t = f.param("t", state, Pass::RefMut)?;
