@@ -1601,8 +1601,23 @@ fn untimed(v: &mut Value) {
     }
 }
 
+/// The options `check --help` lists
+fn listed_options() -> Vec<String> {
+    let help = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .args(["check", "--help"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8(help.stdout).unwrap();
+    // `      --slots <N>  ...` or `  -q, --quiet  ...`
+    let option = |line: &str| {
+        let name = line.split_whitespace().find(|word| !word.ends_with(','))?;
+        name.starts_with("--").then(|| name.to_owned())
+    };
+    text.lines().filter_map(option).collect()
+}
+
 /// A plain pass fills the cache first, so an option the warm path ignored would answer with that
-/// pass
+/// pass. An option no command here tries fails the test
 #[test]
 fn a_warm_cache_answers_every_option_as_a_cold_run_does() {
     let dir = tempfile::tempdir().unwrap();
@@ -1633,7 +1648,12 @@ fn a_warm_cache_answers_every_option_as_a_cold_run_does() {
             .env("WARPSPEC_NO_GPU", "1")
             .env("WARPSPEC_CACHE_DIR", root.join("cache"))
             .args(["check", "Warm.tla", "Warm.cfg", "--cpu"])
-            .args(["--cpu-backend", "jit", "--threads", "1", "--json"])
+            .args(["--cpu-backend", "jit", "--json"])
+            .args(if args.contains(&"--threads") {
+                &[][..]
+            } else {
+                &["--threads", "1"]
+            })
             .args(args)
             .output()
             .unwrap();
@@ -1657,12 +1677,14 @@ fn a_warm_cache_answers_every_option_as_a_cold_run_does() {
 
     let walks = [
         "--skip-liveness",
-        "--traces",
+        "--num-traces",
         "4",
         "--depth",
         "8",
         "--seed",
         "7",
+        "--aril",
+        "3",
     ];
     let mut commands: Vec<Vec<&str>> = [
         &[][..],
@@ -1689,8 +1711,22 @@ fn a_warm_cache_answers_every_option_as_a_cold_run_does() {
         &["--dump-dot", "out/graph.dot"],
         &["--dump-states", "out/states"],
         &["--dump-trace-json", "out/trace.json"],
+        &["--dump-trace-tla", "out/trace.tla"],
+        &["--diff-trace"],
         &["--continue", "--skip-liveness"],
         &["--dfid", "10", "--skip-liveness"],
+        &["--threads", "4"],
+        &["--lib", "out"],
+        &["--seq-words", "2"],
+        &["--seq-cap-room"],
+        &["--set-cap", "4"],
+        &["--no-auto-widen"],
+        &["--max-code-mb", "1"],
+        &["--max-temps", "2"],
+        &["--max-temps", "100000"],
+        &["--checkpoint", "out/saved", "--checkpoint-interval", "0"],
+        &["--recover", "out/absent", "--skip-liveness"],
+        &["--quiet"],
     ]
     .map(<[_]>::to_vec)
     .to_vec();
@@ -1700,6 +1736,28 @@ fn a_warm_cache_answers_every_option_as_a_cold_run_does() {
         &["--simulate", "--replay", "2"],
     ] {
         commands.push([mode, &walks].concat());
+    }
+    // these pick the engine or the cache itself, print help, or search nothing
+    let untried = [
+        "--cpu",
+        "--cpu-backend",
+        "--json",
+        "--gpu",
+        "--gpu-report",
+        "--cache-dir",
+        "--cache-max",
+        "--no-cache",
+        "--build-only",
+        "--help",
+    ];
+    let options = listed_options();
+    assert!(options.len() > 50, "{options:?}");
+    for option in &options {
+        let mut tried = commands.iter().flatten().chain(&untried);
+        assert!(
+            tried.any(|arg| arg == option),
+            "no command compares a cold and a warm run under {option}"
+        );
     }
     let (mut passed, mut other) = (0, 0);
     for args in &commands {
