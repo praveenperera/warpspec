@@ -48,6 +48,9 @@ pub use result::{
 };
 
 #[allow(unused_imports)]
+pub use result::{Sighting, Unsettled};
+
+#[allow(unused_imports)]
 pub use toolchain::{Arch, BuildFor};
 
 #[allow(unused_imports)]

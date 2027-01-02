@@ -194,11 +194,29 @@ fn cli(spec: &Path, cache: &Path, backend: Option<&str>) -> Command {
     cmd
 }
 
-fn report(cmd: &mut Command, expected: i32) -> Value {
+fn json_of(cmd: &mut Command, expected: i32) -> Value {
     let out = cmd.output().unwrap();
     assert_eq!(out.status.code(), Some(expected), "{cmd:?}: {out:?}");
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["exit_code"], expected, "{v}");
+    v
+}
+
+/// The CPU's report of a check whose GPU search met a failure it cannot settle
+fn settled_on_cpu(cmd: &mut Command, expected: i32, blocker: &str) -> Value {
+    let v = json_of(cmd, expected);
+    assert_eq!(v["backend"], "cpu", "{v}");
+    let gpu = &v["gpu_ineligible"];
+    assert_eq!(
+        json!([gpu["backend"], gpu["outcome"], gpu["blockers"][0]["kind"]]),
+        json!(["cuda", "cpu_settled", blocker]),
+        "{v}"
+    );
+    v
+}
+
+fn report(cmd: &mut Command, expected: i32) -> Value {
+    let v = json_of(cmd, expected);
     if expected != 1 {
         assert_eq!(v["backend"], "gpu", "{v}");
         let dev = device();
@@ -343,14 +361,13 @@ fn liveness(backend: &str) {
         assert_eq!(v["violation"]["lasso"]["cycle"], cycle.len(), "{cfg}: {v}");
         assert!(v["lasso_trace"]["back_to"]["state"].is_u64(), "{cfg}: {v}");
     }
-    let v = report(&mut command("LiveCounter", "LiveCounterAction"), 1);
-    assert_eq!(v["result"], "stopped", "{v}");
-    assert!(v["stats"].is_null() && v["trace"].is_null(), "{v}");
-    assert_eq!(v["gpu_ineligible"]["outcome"], "refused", "{v}");
-    assert_eq!(
-        v["gpu_ineligible"]["blockers"][0]["kind"], "liveness",
-        "{v}"
+    let v = settled_on_cpu(
+        &mut command("LiveCounter", "LiveCounterAction"),
+        13,
+        "liveness",
     );
+    assert_eq!(v["violation"]["kind"], "action", "{v}");
+    assert_eq!(v["violation"]["property"], "OnlyInc", "{v}");
 }
 
 /// `--gpu` gives no answer for a PROPERTY a finite behavior violates, which TLC reports from its
@@ -626,9 +643,8 @@ CHECK_DEADLOCK FALSE
 }
 
 /// Successor `ViewEvalError`: `VIEW` succeeds on `Init` and depths 1..3, then raises on
-/// successor `x = 4`. CUDA stops at the erroring level with `ERR_ENCODING`, declines cleanly
-/// under forced `--gpu` without a wrong verdict, and automatic GPU-enabled checking falls
-/// back cleanly to match TLC's exit 75, counts, and trace
+/// successor `x = 4`. CUDA stops at the erroring level with `ERR_ENCODING`, and the CPU
+/// settles the check on TLC's exit 75, counts and trace
 fn view_successor_eval_error(compiler: CudaCompiler, backend: &str) {
     const VIEW_EVAL_ERROR_SUCC: &str = "---- MODULE ViewEvalErrorSucc ----
 EXTENDS Naturals
@@ -661,20 +677,8 @@ View == Weight[x]
         VIEW_EVAL_ERROR_SUCC,
         VIEW_EVAL_ERROR_SUCC_CFG,
     );
-    // Forced --gpu declines cleanly with no wrong verdict
-    let forced = report(&mut cli(&spec, dir.path(), Some(backend)), 1);
-    assert_eq!(forced["result"], "stopped", "{forced}");
-    assert!(forced["violation"].is_null(), "{forced}");
-    assert!(forced["stats"].is_null(), "{forced}");
-    assert!(forced["trace"].is_null(), "{forced}");
-    assert_eq!(forced["gpu_ineligible"]["outcome"], "refused", "{forced}");
-    assert_eq!(
-        forced["gpu_ineligible"]["blockers"][0]["kind"], "unsupported_construct",
-        "{forced}"
-    );
-
-    // Auto mode (with GPU enabled and tier 0 off so the GPU path is tried first) falls back
-    // cleanly and matches TLC's exit 75, counts, and trace
+    // --gpu and the default backend (tier 0 off, so the GPU goes first) both settle on TLC's
+    // exit 75, counts and trace
     let mut auto = Command::new(env!("CARGO_BIN_EXE_warpspec"));
     auto.arg("check")
         .arg(&spec)
@@ -685,35 +689,29 @@ View == Weight[x]
         .env_remove("WARPSPEC_ARCH")
         .env_remove("WARPSPEC_CACHE_MAX")
         .env("WARPSPEC_CUDA_BACKEND", backend);
-    let out = auto.output().unwrap();
-    assert_eq!(out.status.code(), Some(75), "{auto:?}: {out:?}");
-    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(v["exit_code"], 75, "{v}");
-    assert_eq!(v["gpu_ineligible"]["outcome"], "cpu_fallback", "{v}");
-    assert_eq!(
-        v["gpu_ineligible"]["blockers"][0]["kind"], "unsupported_construct",
-        "{v}"
-    );
-    assert_eq!(v["result"], "error", "{v}");
-    assert_eq!(v["error"]["kind"], "next_evaluation", "{v}");
-    assert_eq!(v["error"]["action"], "Next", "{v}");
-    assert_eq!(counts(&v), json!([5, 4, 4, 0]), "{v}");
-    let trace: Vec<Value> = v["trace"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|s| s["vars"].clone())
-        .collect();
-    assert_eq!(
-        trace,
-        [
-            json!({"steps": 0, "x": 0}),
-            json!({"steps": 1, "x": 1}),
-            json!({"steps": 2, "x": 2}),
-            json!({"steps": 3, "x": 3}),
-        ],
-        "{v}"
-    );
+    for cmd in [&mut cli(&spec, dir.path(), Some(backend)), &mut auto] {
+        let v = settled_on_cpu(cmd, 75, "unsupported_construct");
+        assert_eq!(v["result"], "error", "{v}");
+        assert_eq!(v["error"]["kind"], "next_evaluation", "{v}");
+        assert_eq!(v["error"]["action"], "Next", "{v}");
+        assert_eq!(counts(&v), json!([5, 4, 4, 0]), "{v}");
+        let trace: Vec<Value> = v["trace"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["vars"].clone())
+            .collect();
+        assert_eq!(
+            trace,
+            [
+                json!({"steps": 0, "x": 0}),
+                json!({"steps": 1, "x": 1}),
+                json!({"steps": 2, "x": 2}),
+                json!({"steps": 3, "x": 3}),
+            ],
+            "{v}"
+        );
+    }
 }
 
 /// Two counters stepping from 0 to 255. TLC generates 130,561 states, 65,536 distinct, to depth

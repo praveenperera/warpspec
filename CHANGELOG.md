@@ -37,8 +37,8 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 - A compiled backend declines a comparison that needs a record told apart from an empty function, such as looking up `<<>>` in a function keyed by records, because TLC can fail on it. Automatic selection uses the interpreter.
 - Functions keyed by tuples from a small Cartesian product, such as `[{a, b} \X (1..2) -> BOOLEAN]`, compile with exactly the keys of that product, and `EXCEPT` at a whole tuple key updates that one entry.
 - When a `CONSTRAINT` excludes an initial state whose invariant overflows the compiled state encoding, automatic selection falls back to the interpreter. A forced backend stops with exit 1 and shows that state. Both stopped with an internal fault before.
-- A GPU check that cannot order a failure within 2^26 states, or within a higher `--trace-limit`, goes to the CPU. So does one that lacks the memory to. `--gpu` stops with the reason.
-- A GPU search that fills a table, a frontier or a compact set that cannot grow is run again on the CPU under the same options. `--gpu` stops and names the option to raise. A violation found in the same level is still reported where its trace can be built.
+- A GPU check that cannot order a failure within 2^26 states, or within a higher `--trace-limit`, goes to the CPU. So does one that lacks the memory to. This holds with `--gpu` too, and the report names the GPU that searched and the CPU that settled the check (`gpu_ineligible.outcome` is `cpu_settled`).
+- A GPU search that fills a table, a frontier or a compact set that cannot grow is run again on the CPU under the same options. `--gpu` stops and names the option to raise. A violation found in the same level is still reported.
 - `--gpu --threads 1` runs under a `VIEW`. GPU searches keep the state TLC keeps for each view.
 - NVRTC now compiles the search of a model with `PROPERTIES` too, under `WARPSPEC_CUDA_BACKEND=nvrtc`. Direct PTX kernels check its liveness.
 - An NVRTC download replaces a damaged copy in the cache.

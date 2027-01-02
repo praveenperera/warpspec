@@ -15,7 +15,8 @@ use std::num::NonZeroU64;
 
 use device::{
     Backend, ConstraintNames, CudaCompiler, DeviceExit, DeviceRequest, DeviceStop, Disagreement,
-    Evidence, GraphSize, LevelProgress, Metadata, Mismatch, PassEnd, settle, settle_with,
+    Evidence, GraphSize, LevelProgress, Metadata, Mismatch, PassEnd, Sighting, Unsettled, settle,
+    settle_with,
 };
 use warpspec_abi::check_order::Fate;
 use warpspec_abi::search_counts::{InitPrefix, WorkerStop};
@@ -455,6 +456,15 @@ fn run(meta: &ModelMeta, dev: Device, table: Option<usize>) -> Result<DeviceExit
     let search = level_search(meta, &dev, table);
     let mut tracer = Tracer::new(dev, meta, 2).unwrap();
     settle(&request(meta), Ok(search), &mut tracer)
+}
+
+/// What a run that met a failure leaves to the CPU: what the failure says of the model, and why
+/// the device does not settle it
+fn left_to_cpu(stop: DeviceStop) -> (Sighting, warpspec_lir::Blocker) {
+    let DeviceStop::Unsettled(Unsettled { sighting, why }) = stop else {
+        panic!("not a failure for the CPU to settle: {stop:?}")
+    };
+    (sighting, *why)
 }
 
 fn answer(meta: &ModelMeta, dev: Device) -> SearchExit {
@@ -1428,10 +1438,10 @@ fn the_tracer_opens_only_for_an_end_the_ordered_walk_settles() {
             distinct: 1,
         })),
     );
-    assert!(matches!(
-        settle_with(&request(&m), Ok(view), never, no_pass),
-        Err(DeviceStop::Evidence(Evidence::InitView))
-    ));
+    let stop = settle_with(&request(&m), Ok(view), never, no_pass).unwrap_err();
+    let (sighting, why) = left_to_cpu(stop);
+    assert_eq!(sighting, Sighting::Certain);
+    assert_eq!(why.reason, Evidence::InitView.to_string());
     let full = Stop::new(ERR_FRONTIER_FULL, 0);
     let capacity = settle_with(
         &request(&m),
@@ -1674,11 +1684,9 @@ fn a_failure_past_the_trace_limit_is_a_capacity_decline() {
     let Err(stop) = settle(&admit(&m).unwrap(), Ok(failed), &mut tracer) else {
         panic!("a walk past its limit settled");
     };
-    assert!(matches!(
-        stop,
-        DeviceStop::Evidence(Evidence::TraceLimit(10))
-    ));
-    let blocker = stop.decline_blocker().expect("the CPU can still answer");
+    let (sighting, blocker) = left_to_cpu(stop);
+    assert_eq!(sighting, Sighting::Certain);
+    assert_eq!(blocker.reason, Evidence::TraceLimit(10).to_string());
     assert_eq!(blocker.kind, warpspec_lir::gpu::Kind::Capacity);
     assert!(
         blocker.hint.starts_with("raise --trace-limit"),
@@ -2220,16 +2228,14 @@ fn tracers_decline_a_pruned_init_the_model_does_not_record() {
         with_pruned_init(meta(vec![0, 0], true), vec![1], vec![0, 2, 1], 3),
     ] {
         let stop = run(&m, device(), None).unwrap_err();
-        assert!(
-            matches!(
-                stop,
-                DeviceStop::Evidence(Evidence::OrderedRecord(OrderedRecordError::PrunedInit))
-            ),
-            "{stop:?}"
-        );
+        let (sighting, why) = left_to_cpu(stop);
+        assert_eq!(sighting, Sighting::Certain);
         assert_eq!(
-            stop.decline_blocker().unwrap().kind,
-            Kind::UnsupportedConstruct
+            (why.kind, why.reason),
+            (
+                Kind::UnsupportedConstruct,
+                OrderedRecordError::PrunedInit.to_string()
+            )
         );
     }
     let duplicate = meta(vec![0, 0], true);
@@ -2337,13 +2343,12 @@ fn contradictions_take_precedence_over_missing_initial_words() {
     );
     let mut tracer = Tracer::new(device(), &failure, 2).unwrap();
     let stop = settle(&request(&failure), Ok(valid_cut), &mut tracer).unwrap_err();
-    assert!(matches!(
-        stop,
-        DeviceStop::Evidence(Evidence::OrderedRecord(
-            warpspec_gpu::trace::OrderedRecordError::PrunedInit
-        ))
-    ));
-    assert!(stop.decline_blocker().is_some());
+    let (sighting, why) = left_to_cpu(stop);
+    assert_eq!(sighting, Sighting::Certain);
+    assert_eq!(
+        why.reason,
+        warpspec_gpu::trace::OrderedRecordError::PrunedInit.to_string()
+    );
 
     // partially pruned Init: distinct states cannot exceed kept Init states + generated successors
     let partial_failure = with_pruned_init(meta(vec![0], true), vec![1], vec![0, 1], 2);
@@ -2419,13 +2424,12 @@ fn contradictions_take_precedence_over_missing_initial_words() {
     );
     let mut tracer = Tracer::new(device(), &partial_failure, 2).unwrap();
     let stop = settle(&request(&partial_failure), Ok(valid_partial), &mut tracer).unwrap_err();
-    assert!(matches!(
-        stop,
-        DeviceStop::Evidence(Evidence::OrderedRecord(
-            warpspec_gpu::trace::OrderedRecordError::PrunedInit
-        ))
-    ));
-    assert!(stop.decline_blocker().is_some());
+    let (sighting, why) = left_to_cpu(stop);
+    assert_eq!(sighting, Sighting::Certain);
+    assert_eq!(
+        why.reason,
+        warpspec_gpu::trace::OrderedRecordError::PrunedInit.to_string()
+    );
 
     let corrupt_finished_distinct = outcome(
         Totals {
@@ -2734,8 +2738,9 @@ fn a_failure_the_liveness_pass_cannot_order_is_declined() {
     let m = live_meta(vec![0], true);
     let why = "Live fails on a step".to_owned();
     let stop = checked(&m, ring_device(), PassEnd::Unordered(why.clone())).unwrap_err();
-    assert_eq!(stop.decline_blocker().unwrap().kind, Kind::Liveness);
-    assert!(matches!(stop, DeviceStop::Liveness(got) if got == why));
+    let (sighting, blocker) = left_to_cpu(stop);
+    assert_eq!(sighting, Sighting::Possible);
+    assert_eq!((blocker.kind, blocker.reason), (Kind::Liveness, why));
 
     // state 3 has the deadlock, before any liveness pass
     let deadlocked = Device {
@@ -2749,7 +2754,9 @@ fn a_failure_the_liveness_pass_cannot_order_is_declined() {
         ..ring_device()
     };
     let stop = checked(&m, deadlocked, PassEnd::Holds).unwrap_err();
-    assert!(matches!(stop, DeviceStop::Liveness(_)), "{stop:?}");
+    let (sighting, blocker) = left_to_cpu(stop);
+    assert_eq!(sighting, Sighting::Certain);
+    assert_eq!(blocker.kind, Kind::Liveness);
 
     // PROPERTIES checked on states and steps alone need the pass, not a temporal request
     let mut steps = live_meta(vec![0], true);

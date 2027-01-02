@@ -33,7 +33,7 @@ use warpspec_gpu::abi::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT};
 use warpspec_gpu::live::{ProductWalk, Verdict as LiveVerdict};
 use warpspec_gpu::trace::OrderedRecordError;
 use warpspec_gpu::{Inconsistency, LiveError, SearchEnd, SearchError, Searched, Seeds, Totals};
-use warpspec_lir::meta::{ChecksRefusal, ERR_INIT_VIEW, InitCutoff, ModelMeta, Stop};
+use warpspec_lir::meta::{ChecksRefusal, ERR_INIT_VIEW, InitCutoff, InvFailure, ModelMeta, Stop};
 use warpspec_trace::search::Error as TraceError;
 use warpspec_trace::{
     Admission, BeforeInsertion, Candidate, Edge, Expand, Initial, OrderedEnd, OrderedPath,
@@ -140,8 +140,47 @@ pub enum DeviceStop {
     /// A model with PROPERTIES met a failure whose place in TLC's order the liveness pass
     /// keeps no record of
     Liveness(String),
+    /// The device met a failure it cannot put in TLC's order, which the CPU can
+    Unsettled(Unsettled),
     /// Claim admission rejected the evidence
     Claim(ClaimError),
+}
+
+/// A failure the device met and cannot name as TLC would
+#[derive(Debug)]
+pub struct Unsettled {
+    pub sighting: Sighting,
+    /// What the device lacks to settle it
+    pub why: Box<warpspec_lir::Blocker>,
+}
+
+/// What a failure the device met says of the model
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sighting {
+    /// It is the model's, so a CPU search that passes contradicts the device
+    Certain,
+    /// TLC may never meet it, as where a walk's draws pass it by, or it is a value past the
+    /// compiled encoding
+    Possible,
+}
+
+impl Sighting {
+    /// What the error bits and the code of a search that failed say
+    fn of_search(meta: &ModelMeta, stop: Stop) -> Self {
+        if stop.err & !(ERR_INVARIANT | ERR_DEADLOCK | ERR_INIT_VIEW) != 0 {
+            return Self::Possible;
+        }
+        let checked = stop.err & ERR_INVARIANT == 0
+            || matches!(
+                meta.inv_failure(stop.inv),
+                Some(InvFailure::Violated(_) | InvFailure::EvalError(_))
+            );
+        if checked {
+            Self::Certain
+        } else {
+            Self::Possible
+        }
+    }
 }
 
 /// Preserves a typed [`OrderedRecordError`] through `warpspec_trace::Expand::Error` so
@@ -211,6 +250,22 @@ impl TraceExpandError for String {}
 impl TraceExpandError for &str {}
 
 impl DeviceStop {
+    /// This stop of the work that follows a failure the device met: what the device lacks leaves
+    /// the failure to the CPU, and broken evidence stays what it is
+    pub(super) fn after_failure(self, sighting: Sighting) -> Self {
+        // a value past the compiled encoding is no failure of the model
+        if let Self::Walk(WalkDecline::Encoding | WalkDecline::Trap(_)) = self {
+            return self;
+        }
+        match self.decline_blocker() {
+            Some(why) => Self::Unsettled(Unsettled {
+                sighting,
+                why: Box::new(why),
+            }),
+            None => self,
+        }
+    }
+
     /// Only semantic limits are refusals, even when automatic mode can retry on the CPU
     pub fn claim(&self, request: &DeviceRequest<'_>) -> Result<ExitClaim, ClaimError> {
         let text = self
@@ -251,6 +306,7 @@ impl DeviceStop {
         use warpspec_lir::gpu::{Kind, SubjectKind};
         match self {
             Self::Lowering(b) | Self::Options(b) | Self::Nvrtc(b) => Some((**b).clone()),
+            Self::Unsettled(unsettled) => Some((*unsettled.why).clone()),
             Self::Device(m) | Self::Arch(m) => Some(cpu_blocker(Kind::Device, m)),
             Self::Load(m) => Some(cpu_blocker(Kind::KernelCompile, m)),
             Self::Memory(m) => Some(cpu_blocker(Kind::Capacity, m)),
@@ -347,6 +403,7 @@ impl fmt::Display for DeviceStop {
             Self::Evidence(e) => write!(f, "{e}"),
             Self::Walk(w) => write!(f, "{w}"),
             Self::Liveness(why) => f.write_str(why),
+            Self::Unsettled(unsettled) => write!(f, "{}", unsettled.why),
             Self::Claim(e) => write!(f, "{e}"),
         }
     }
@@ -706,10 +763,12 @@ where
                         ordered_roots(&mut *open()?, (totals.initial, seeded), one_per_key)?;
                     finished(request, totals, roots)
                 }
-                PassEnd::Cycle { check, walk } => {
-                    lasso(request, totals, check, &walk, &mut *open()?)
+                PassEnd::Cycle { check, walk } => open()
+                    .and_then(|mut tracer| lasso(request, totals, check, &walk, &mut *tracer))
+                    .map_err(|stop| stop.after_failure(Sighting::Certain)),
+                PassEnd::Unordered(why) => {
+                    return Err(DeviceStop::Liveness(why).after_failure(Sighting::Possible));
                 }
-                PassEnd::Unordered(why) => return Err(DeviceStop::Liveness(why)),
                 PassEnd::Contradicted => {
                     return Err(Evidence::Lasso("met a check the drained search passed").into());
                 }
@@ -720,13 +779,16 @@ where
             failed,
             partial,
         } => {
-            let first = if failed && !request.meta().live() {
-                beside_capacity(request, &mut *open()?)?
-            } else {
-                None
+            let first = match (failed, request.meta().live()) {
+                (false, _) => None,
+                (true, true) => return Err(unordered_beside_properties(Sighting::Possible)),
+                (true, false) => open()
+                    .and_then(|mut tracer| beside_capacity(request, &mut *tracer))
+                    .map_err(|stop| stop.after_failure(Sighting::Possible))?,
             };
             match first {
-                Some(path) => ordered(request, None, &path),
+                Some(path) => ordered(request, None, &path)
+                    .map_err(|stop| stop.after_failure(Sighting::Possible)),
                 None => stopped(
                     request,
                     ClaimStop::Capacity { limit: kind },
@@ -740,23 +802,23 @@ where
             if partial.is_some_and(|p| !reachable(meta, stop, &p, one_per_key)) {
                 return Err(DeviceStop::Claim(ClaimError::Evidence));
             }
-            if stop.err & ERR_INIT_VIEW != 0 {
-                return Err(Evidence::InitView.into());
-            }
-            // a PROPERTY may fail before this check, and TLC's liveness step after it decides
-            // how TLC reports it
+            let sighting = Sighting::of_search(meta, stop);
             if meta.live() {
-                return Err(DeviceStop::Liveness(
-                    "a check failed in the search, which the GPU liveness pass does not order among the PROPERTIES' own".into(),
-                ));
+                return Err(unordered_beside_properties(sighting));
             }
-            let mut tracer = open()?;
-            if tracer.action_ids().is_empty() {
-                return Err(Evidence::DisplayOnly.into());
-            }
-            let path = reconstruct_ordered(&mut *tracer, request.trace_limit().get())
-                .map_err(trace_error)?;
-            ordered(request, Some(stop), &path)
+            let first = || {
+                if stop.err & ERR_INIT_VIEW != 0 {
+                    return Err(Evidence::InitView.into());
+                }
+                let mut tracer = open()?;
+                if tracer.action_ids().is_empty() {
+                    return Err(Evidence::DisplayOnly.into());
+                }
+                let path = reconstruct_ordered(&mut *tracer, request.trace_limit().get())
+                    .map_err(trace_error)?;
+                ordered(request, Some(stop), &path)
+            };
+            first().map_err(|stop| stop.after_failure(sighting))
         }
     }?;
     exit.device = Some(outcome.device);
@@ -795,9 +857,17 @@ fn reachable(meta: &ModelMeta, stop: Stop, p: &Totals, one_per_key: bool) -> boo
         })
 }
 
+/// A check that failed in the search of a model with PROPERTIES, one of which may fail before it.
+/// TLC's liveness step after the failure decides how TLC reports it
+fn unordered_beside_properties(sighting: Sighting) -> DeviceStop {
+    DeviceStop::Liveness(
+        "a check failed in the search, which the GPU liveness pass does not order among the PROPERTIES' own".into(),
+    )
+    .after_failure(sighting)
+}
+
 /// The ordered walk to the first failure of a search that also filled a buffer. None leaves the
-/// full buffer to stop the run: the walk could not go far enough, or the failure the device
-/// flagged is on a state TLC never checks
+/// full buffer to stop the run: the failure the device flagged is on a state TLC never checks
 fn beside_capacity<X: Expand>(
     request: &DeviceRequest<'_>,
     tracer: &mut X,
@@ -811,7 +881,6 @@ where
     match reconstruct_ordered(tracer, request.trace_limit().get()).map_err(trace_error) {
         Ok(path) => Ok(Some(path)),
         Err(DeviceStop::Evidence(Evidence::Unreached(_))) => Ok(None),
-        Err(stop) if stop.decline_blocker().is_some() => Ok(None),
         Err(stop) => Err(stop),
     }
 }

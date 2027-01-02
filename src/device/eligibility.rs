@@ -9,8 +9,8 @@ use crate::{
     cache::{CodeUse, Installs, KernelSession, Store, key::Key},
     device::{
         Arch, Backend, BuildFor, Built, ConstraintNames, CudaCompiler, DeviceStop, Mismatch,
-        SearchOptions, WalkDecline, build_package, cpu_blocker, metal::Kept, run_package,
-        toolchain::Toolchain,
+        SearchOptions, Sighting, Unsettled, WalkDecline, build_package, cpu_blocker, metal::Kept,
+        run_package, toolchain::Toolchain,
     },
     nvrtc, report,
     request::{Backend as Selection, Cpu, Cuda, CudaBackend},
@@ -77,6 +77,8 @@ impl Platform {
 enum Outcome {
     Refused,
     CpuFallback,
+    /// The GPU searched and met a failure, which the CPU names in TLC's order
+    CpuSettled,
 }
 
 /// How far a check got on the GPU before what kept it off
@@ -160,8 +162,12 @@ impl Decline {
         self.outcome == Outcome::Refused
     }
 
-    pub(crate) fn is_fallback(&self) -> bool {
-        self.outcome == Outcome::CpuFallback
+    /// Whether the CPU took the check over
+    pub(crate) fn went_to_cpu(&self) -> bool {
+        match self.outcome {
+            Outcome::CpuFallback | Outcome::CpuSettled => true,
+            Outcome::Refused => false,
+        }
     }
 
     /// How a report names this refusal, which leaves a check no answer
@@ -192,11 +198,15 @@ impl Decline {
     }
 
     pub(crate) fn note(&self) -> String {
-        format!(
-            "note: {} GPU ineligible ({}); falling back to CPU",
-            self.backend.label(),
-            self.blockers.reasons()
-        )
+        let (gpu, why) = (self.backend.label(), self.blockers.reasons());
+        match self.outcome {
+            Outcome::Refused | Outcome::CpuFallback => {
+                format!("note: {gpu} GPU ineligible ({why}); falling back to CPU")
+            }
+            Outcome::CpuSettled => format!(
+                "note: the {gpu} GPU search met a failure it cannot settle ({why}); the CPU settles it"
+            ),
+        }
     }
 }
 
@@ -260,6 +270,8 @@ enum Choice {
 enum Refusal {
     /// An option, the device or the search refused the check
     Declined(Blocker),
+    /// The device met a failure that only a CPU search names as TLC would
+    Unsettled(Unsettled),
     /// Neither CUDA compiler makes kernels for the model
     Unbuilt([Blocker; 2]),
     /// The model has no GPU search, found before a device ran any of its code
@@ -276,10 +288,23 @@ impl Refusal {
         choice: Choice,
         backend: Platform,
         output: &mut report::Output,
-    ) -> ControlFlow<Result<report::Completion, Stop>> {
+    ) -> ControlFlow<Result<report::Completion, Stop>, OnCpu> {
         let (blockers, stage) = match self {
             Self::Damaged(message) => {
                 return ControlFlow::Break(Ok(report::Completion::RunnerFault(message)));
+            }
+            // the GPU did search, so even `--gpu` has an answer to give
+            Self::Unsettled(Unsettled { sighting, why }) => {
+                output.decline = Some(Decline {
+                    backend,
+                    outcome: Outcome::CpuSettled,
+                    blockers: Blockers::from(*why).or_cpu(),
+                    stage: Stage::Run,
+                });
+                return ControlFlow::Continue(match sighting {
+                    Sighting::Certain => OnCpu::MustFail(backend),
+                    Sighting::Possible => OnCpu::Decides,
+                });
             }
             Self::Declined(why) => (Blockers::from(why), Stage::Run),
             Self::Unbuilt(why) => (Blockers::from(why), Stage::Run),
@@ -295,8 +320,30 @@ impl Refusal {
                     blockers,
                     stage,
                 });
-                ControlFlow::Continue(())
+                ControlFlow::Continue(OnCpu::Decides)
             }
+        }
+    }
+}
+
+/// What the CPU's turn settles
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OnCpu {
+    /// Its answer is the check's
+    Decides,
+    /// The GPU it took over from met a failure of the model, so an answer without one is a
+    /// contradiction
+    MustFail(Platform),
+}
+
+impl OnCpu {
+    fn judge(self, done: report::Completion) -> report::Completion {
+        match self {
+            Self::MustFail(gpu) if done.passed() => report::Completion::RunnerFault(format!(
+                "the {} GPU search met a failure and the CPU search passed",
+                gpu.label()
+            )),
+            Self::MustFail(_) | Self::Decides => done,
         }
     }
 }
@@ -395,7 +442,7 @@ pub(super) fn dispatch_walks<'a>(
         .settle(choice, backend, output)
     {
         ControlFlow::Break(stop) => stop,
-        ControlFlow::Continue(()) => on_cpu(ready, Cpu::Auto, output),
+        ControlFlow::Continue(cpu) => on_cpu(ready, Cpu::Auto, output).map(|done| cpu.judge(done)),
     };
     let snapshot = match walk_snapshot(&ready, cpu_option) {
         Ok(snapshot) => snapshot,
@@ -764,6 +811,7 @@ fn refused_by_both(
         | DeviceStop::Evidence(_)
         | DeviceStop::Walk(_)
         | DeviceStop::Liveness(_)
+        | DeviceStop::Unsettled(_)
         | DeviceStop::Claim(_)) => return Ok(stop),
     };
     Err(Refusal::Unbuilt([ptx, nvrtc]))
@@ -1007,8 +1055,9 @@ pub(super) fn dispatch(
         Err(Unclaimed::Rerun(may, why)) => interpret(ready, may, Some(why), output),
         Err(Unclaimed::Refused(refusal)) => match refusal.settle(choice, backend, output) {
             ControlFlow::Break(stop) => stop,
-            ControlFlow::Continue(()) => {
+            ControlFlow::Continue(cpu) => {
                 execute(ready, Cpu::Auto, plan, model.compile, engines, output)
+                    .map(|done| cpu.judge(done))
             }
         },
     }
@@ -1328,7 +1377,7 @@ pub(super) fn build(
         Ok(()) => BuildStep::Built,
         Err(refusal) => match refusal.settle(choice, platform(cuda), output) {
             ControlFlow::Break(stop) => BuildStep::Ended(stop),
-            ControlFlow::Continue(()) => BuildStep::Cpu(Cpu::Auto),
+            ControlFlow::Continue(OnCpu::Decides | OnCpu::MustFail(_)) => BuildStep::Cpu(Cpu::Auto),
         },
     }
 }
@@ -1501,6 +1550,7 @@ fn classify_claim_stop(reason: &ClaimStop, options: &SearchOptions) -> Refusal {
 fn refused_run(stop: DeviceStop, options: &SearchOptions) -> Refusal {
     match stop {
         DeviceStop::Memory(why) => Refusal::Declined(options.unallocated(why)),
+        DeviceStop::Unsettled(unsettled) => Refusal::Unsettled(unsettled),
         stop => classify_device_stop(stop),
     }
 }
@@ -1980,78 +2030,142 @@ mod tests {
         }
     }
 
+    /// One pruned initial state, which violates Inv
+    const VIOLATED: &str = "specs/regress/SpillAllPruned.tla";
+
+    /// What a check of `spec` gives where its run on `backend` ended with `stop`
+    fn after(
+        spec: &str,
+        stop: DeviceStop,
+        choice: Choice,
+        backend: Platform,
+    ) -> (Result<report::Completion, Stop>, report::Output) {
+        use warpspec_interp::{RunConfig, StartupOutcome, startup};
+
+        let spec = std::path::Path::new(spec);
+        let mut output = report::Output::default();
+        let effects = crate::dispatch::CheckEffects::new().unwrap();
+        let result = startup(
+            spec,
+            &spec.with_extension("cfg"),
+            RunConfig {
+                grant: effects.grant(),
+                limits: Default::default(),
+                options: Default::default(),
+            },
+            |run| {
+                let StartupOutcome::Ready(ready) = run else {
+                    panic!("expected a search")
+                };
+                let options = Plan::default();
+                let plan = options.load(&ready).expect("options every engine has");
+                let mut race = crate::dispatch::tier0::Race::without_probe(&effects);
+                let engines = crate::dispatch::Engines {
+                    cache: None,
+                    effects: &effects,
+                    tier0: &mut race,
+                    cpu_key: crate::dispatch::CacheKey::Uncomputed,
+                };
+                match refused_run(stop, &SearchOptions::default()).settle(
+                    choice,
+                    backend,
+                    &mut output,
+                ) {
+                    ControlFlow::Break(stop) => stop,
+                    ControlFlow::Continue(cpu) => execute(
+                        ready,
+                        Cpu::Auto,
+                        &plan,
+                        CompileOptions::default(),
+                        engines,
+                        &mut output,
+                    )
+                    .map(|done| cpu.judge(done)),
+                }
+            },
+        );
+        (result, output)
+    }
+
+    fn violates_inv(result: Result<report::Completion, Stop>) {
+        let Ok(report::Completion::Answer(report::Answer::Finished(done), _)) = result else {
+            panic!("expected CPU answer")
+        };
+        let r = done.report;
+        assert!(
+            matches!(r.verdict, warpspec_interp::Verdict::Violated {invariant} if invariant == "Inv")
+        );
+        assert_eq!((r.stats.generated, r.stats.distinct), (1, 0));
+        assert!(r.stats.init.is_none());
+        assert_eq!(
+            r.trace.unwrap().json["trace"],
+            serde_json::json!([{"state":1,"action":"Initial predicate","pruned":true,"tla":{"x":"1"},"vars":{"x":1}}])
+        );
+    }
+
+    fn pruned_init() -> DeviceStop {
+        Evidence::OrderedRecord(OrderedRecordError::PrunedInit).into()
+    }
+
+    fn unsettled(sighting: Sighting) -> DeviceStop {
+        DeviceStop::Unsettled(Unsettled {
+            sighting,
+            why: Box::new(pruned_init().decline_blocker().unwrap()),
+        })
+    }
+
     #[test]
     fn pruned_init_retries_on_cpu_only_in_automatic_mode() {
-        use std::path::Path;
-        use warpspec_interp::{RunConfig, StartupOutcome, Verdict, startup};
+        for backend in [Platform::Cuda, Platform::Metal] {
+            let (result, output) = after(VIOLATED, pruned_init(), Choice::Required, backend);
+            let decline = output.decline.as_ref().unwrap();
+            assert_eq!(decline.backend, backend);
+            assert!(decline.is_refused());
+            assert!(matches!(result, Err(Stop::Unsupported(_))));
+            assert_eq!(decline.stop_tag().kind(), StopKind::Runner);
+            assert_eq!(decline.stop_tag().kind().exit_code(), 1);
 
-        let spec = Path::new("specs/regress/SpillAllPruned.tla");
+            let (result, output) = after(VIOLATED, pruned_init(), Choice::Preferred, backend);
+            let decline = output.decline.as_ref().unwrap();
+            assert_eq!(decline.backend, backend);
+            assert_eq!(decline.outcome, Outcome::CpuFallback);
+            violates_inv(result);
+        }
+    }
+
+    #[test]
+    fn the_cpu_settles_a_failure_the_gpu_met_under_either_choice() {
         for backend in [Platform::Cuda, Platform::Metal] {
             for choice in [Choice::Required, Choice::Preferred] {
-                let mut output = report::Output::default();
-                let effects = crate::dispatch::CheckEffects::new().unwrap();
-                let result = startup(
-                    spec,
-                    &spec.with_extension("cfg"),
-                    RunConfig {
-                        grant: effects.grant(),
-                        limits: Default::default(),
-                        options: Default::default(),
-                    },
-                    |run| {
-                        let StartupOutcome::Ready(ready) = run else {
-                            panic!("expected a search")
-                        };
-                        let options = Plan::default();
-                        let plan = options.load(&ready).expect("options every engine has");
-                        let mut race = crate::dispatch::tier0::Race::without_probe(&effects);
-                        let engines = crate::dispatch::Engines {
-                            cache: None,
-                            effects: &effects,
-                            tier0: &mut race,
-                            cpu_key: crate::dispatch::CacheKey::Uncomputed,
-                        };
-                        let refusal = classify_device_stop(DeviceStop::Evidence(
-                            Evidence::OrderedRecord(OrderedRecordError::PrunedInit),
-                        ));
-                        match refusal.settle(choice, backend, &mut output) {
-                            ControlFlow::Break(stop) => stop,
-                            ControlFlow::Continue(()) => execute(
-                                ready,
-                                Cpu::Auto,
-                                &plan,
-                                CompileOptions::default(),
-                                engines,
-                                &mut output,
-                            ),
-                        }
-                    },
-                );
-                let decline = output.decline.as_ref().unwrap();
-                assert_eq!(decline.backend, backend);
-                assert_eq!(decline.stop_tag().kind(), StopKind::Runner);
-                if choice == Choice::Required {
-                    assert!(decline.is_refused());
-                    assert!(matches!(result, Err(Stop::Unsupported(_))));
-                    assert_eq!(decline.stop_tag().kind().exit_code(), 1);
-                } else {
-                    assert!(decline.is_fallback());
-                    let Ok(report::Completion::Answer(report::Answer::Finished(done), _)) = result
-                    else {
-                        panic!("expected CPU answer")
-                    };
-                    let r = done.report;
-                    assert!(
-                        matches!(r.verdict, Verdict::Violated {invariant} if invariant == "Inv")
-                    );
-                    assert_eq!((r.stats.generated, r.stats.distinct), (1, 0));
-                    assert!(r.stats.init.is_none());
-                    assert_eq!(
-                        r.trace.unwrap().json["trace"],
-                        serde_json::json!([{"state":1,"action":"Initial predicate","pruned":true,"tla":{"x":"1"},"vars":{"x":1}}])
-                    );
+                for sighting in [Sighting::Certain, Sighting::Possible] {
+                    let (result, output) = after(VIOLATED, unsettled(sighting), choice, backend);
+                    let decline = output.decline.as_ref().unwrap();
+                    assert_eq!(decline.backend, backend);
+                    assert_eq!(decline.outcome, Outcome::CpuSettled);
+                    violates_inv(result);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_cpu_pass_contradicts_only_a_failure_certain_on_the_gpu() {
+        let passes = "tests/specs/QuantShapes.tla";
+        for choice in [Choice::Required, Choice::Preferred] {
+            let (result, _) = after(
+                passes,
+                unsettled(Sighting::Certain),
+                choice,
+                Platform::Metal,
+            );
+            let Ok(report::Completion::RunnerFault(why)) = result else {
+                panic!("expected a fault")
+            };
+            assert!(why.contains("the CPU search passed"), "{why}");
+
+            let stop = unsettled(Sighting::Possible);
+            let (result, _) = after(passes, stop, choice, Platform::Metal);
+            assert!(result.unwrap().passed());
         }
     }
 }

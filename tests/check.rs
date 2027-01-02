@@ -6412,15 +6412,28 @@ mod metal {
     /// The report of the default check of `args`, which ends with `code` on the CPU because
     /// the GPU cannot give the answer
     fn cpu_answers(args: &[&str], code: i32, blocker: &str) -> Value {
+        on_cpu(args, code, ("cpu_fallback", blocker))
+    }
+
+    /// The report of a check of `args` that ends with `code` on the CPU, with and without
+    /// `--gpu`, because Metal met a failure it cannot settle
+    fn cpu_settles(args: &[&str], code: i32, blocker: &str) -> Value {
+        let forced = on_cpu(&[args, &["--gpu"]].concat(), code, ("cpu_settled", blocker));
+        let auto = on_cpu(args, code, ("cpu_settled", blocker));
+        for field in ["result", "violation", "trace", "error"] {
+            assert_eq!(forced[field], auto[field], "{args:?} {field}");
+        }
+        auto
+    }
+
+    fn on_cpu(args: &[&str], code: i32, (outcome, blocker): (&str, &str)) -> Value {
         let args = [args, &["--json"]].concat();
         let out = run(&args);
         let v = json(&out);
         assert_eq!(out.status.code(), Some(code), "{args:?}: {v}");
         assert_eq!(v["backend"], "cpu", "{args:?}: {v}");
-        assert_eq!(
-            v["gpu_ineligible"]["outcome"], "cpu_fallback",
-            "{args:?}: {v}"
-        );
+        assert_eq!(v["gpu_ineligible"]["backend"], "metal", "{args:?}: {v}");
+        assert_eq!(v["gpu_ineligible"]["outcome"], outcome, "{args:?}: {v}");
         assert_eq!(
             v["gpu_ineligible"]["blockers"][0]["kind"], blocker,
             "{args:?}: {v}"
@@ -6907,8 +6920,7 @@ State 6: <Send(p2, 0)>
             "specs/regress/ChooseNone.tla",
             "specs/regress/ChooseNoneInv.cfg",
         ];
-        let why = "evaluating invariant 1 raised an error the GPU does not record";
-        gpu_refuses(&choose, ("runner", why), "unsupported_construct");
+        cpu_settles(&choose, 76, "unsupported_construct");
         let eval = run_without_rust(dir.path(), &choose);
         assert_eq!(eval.status.code(), Some(76), "{}", stdout(&eval));
         assert_eq!(
@@ -7203,16 +7215,14 @@ Next == UNCHANGED <<x, y>>
             "{text}"
         );
 
-        // an action PROPERTY violation keeps no within-depth order on Metal, so --gpu refuses
-        // it and the default backend hands it to the CPU runner for TLC's first failure
+        // an action PROPERTY violation keeps no within-depth order on Metal, which hands it to
+        // the CPU for TLC's first failure
         let action = [
             "check",
             "specs/regress/LiveCounter.tla",
             "specs/regress/LiveCounterAction.cfg",
         ];
-        let why = "the GPU liveness pass cannot tell which failure TLC reports first: at depth 4 a step violates OnlyInc";
-        gpu_refuses(&action, ("runner", why), "liveness");
-        let v = cpu_answers(&action, 13, "liveness");
+        let v = cpu_settles(&action, 13, "liveness");
         assert_eq!(v["violation"]["kind"], "action", "{v}");
         assert_eq!(v["violation"]["property"], "OnlyInc", "{v}");
         assert_eq!(
@@ -7279,10 +7289,10 @@ Next == UNCHANGED <<x, y>>
             let args = ["check", "tests/specs/LiveFrontier.tla", &cfg];
             let sized = [&args[..], &["--frontier", "1"]].concat();
             gpu_fills(&sized, full, "--frontier");
-            let why = "a check failed in the search, which the GPU liveness pass does not order among the PROPERTIES' own";
-            gpu_refuses(&args, ("runner", why), "liveness");
-            for (args, blocker) in [(&sized[..], "capacity"), (&args[..], "liveness")] {
-                let v = cpu_answers(args, 13, blocker);
+            for v in [
+                cpu_answers(&sized, 13, "capacity"),
+                cpu_settles(&args, 13, "liveness"),
+            ] {
                 assert_eq!(v["violation"]["kind"], "initial", "{v}");
                 assert_eq!(v["violation"]["property"], "P", "{v}");
             }
@@ -7513,12 +7523,10 @@ Inv == ~(f[1] = 30000 /\\ f[5] = 60000)
 
         // a standard-module division by zero computing a successor, whose trace names the
         // action and exits 255 as TLC does. The device cannot tell which of several choices
-        // raised it, so --gpu gives no answer and the default backend gives the CPU's
+        // raised it, so the CPU settles it
         let spec = "specs/regress/TraceOverflow.tla";
         let args = ["check", spec, "--simulate", "--seed", "3"];
-        let why = "an evaluation error among several choices requires per-action evaluation";
-        gpu_refuses(&args, ("runner", why), "unsupported_construct");
-        let auto = cpu_answers(&args, 255, "unsupported_construct");
+        let auto = cpu_settles(&args, 255, "unsupported_construct");
         let cpu = sim(spec, &["--cpu"], 255);
         assert_eq!(cpu["error"]["action"], "Div", "{cpu}");
         assert_eq!(auto["trace"], cpu["trace"], "{auto}");
@@ -7691,7 +7699,7 @@ Inv == ~(f[1] = 30000 /\\ f[5] = 60000)
             (sym_dl, &[&small[..], &spilled[..]]),
             (table_dl, &[&table[..], &both[..]]),
             (plain_dl, &[&table[..]]),
-            (view_late, &[&table[..]]),
+            (view_late, &[]),
         ] {
             let spec = dir.path().join(format!("{name}.tla"));
             std::fs::write(&spec, tla).expect("write tla");
@@ -7714,6 +7722,12 @@ Inv == ~(f[1] = 30000 /\\ f[5] = 60000)
                 // its third level has 4,096 states, and only the one after it breaks Inv
                 let args = [&["check", spec][..], &both].concat();
                 gpu_fills(&args, "frontier_full", "--frontier");
+            }
+            if name == "FullLate" {
+                // the table is full before the search reaches the last parents, one of which
+                // breaks Inv
+                let args = [&["check", spec][..], &table].concat();
+                gpu_fills(&args, "table_full", "--slots");
             }
             if cfg.contains("VIEW") {
                 // a compact search under a VIEW is refused on every device
