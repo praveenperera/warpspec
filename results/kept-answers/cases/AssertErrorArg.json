@@ -1,0 +1,241 @@
+{
+  "case": {
+    "id": "AssertErrorArg",
+    "spec": "tests/specs/tlc/AssertErrorArg.tla",
+    "cfg": "AssertErrorArg"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "AssertErrorArg.cfg": "ea9bc9a520aaabeae3f9c97592849bf442e3249c8910603fd102a9531e07f97f",
+    "AssertErrorArg.tla": "23959c3a1c6f901f55f944ccdd4728245d5604ccee392b2cfd33fb74247e816c"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 10,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 10,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 10,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 10,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 10,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported by the interpreter: TLCExt!AssertError over an error the interpreter words as \"Attempted to apply function:\n<<1, 2>>\nto argument 3, which is not in the domain of the function.\", which TLC may word as the expected \"whatever TLC says\""
+      }
+    },
+    "auto_cold": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 5, col 8 to line 5, col 45 of module AssertErrorArg (TLCExt!AssertError is implemented by TLC in Java, and compares the text of the Java exception TLC raises, which the generator's errors do not reproduce), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_warm": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 5, col 8 to line 5, col 45 of module AssertErrorArg (TLCExt!AssertError is implemented by TLC in Java, and compares the text of the Java exception TLC raises, which the generator's errors do not reproduce), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 5, col 8 to line 5, col 45 of module AssertErrorArg (TLCExt!AssertError is implemented by TLC in Java, and compares the text of the Java exception TLC raises, which the generator's errors do not reproduce), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 5, col 8 to line 5, col 45 of module AssertErrorArg (TLCExt!AssertError is implemented by TLC in Java, and compares the text of the Java exception TLC raises, which the generator's errors do not reproduce), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 5, col 8 to line 5, col 45 of module AssertErrorArg (TLCExt!AssertError is implemented by TLC in Java, and compares the text of the Java exception TLC raises, which the generator's errors do not reproduce), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 5, col 8 to line 5, col 45 of module AssertErrorArg (TLCExt!AssertError is implemented by TLC in Java, and compares the text of the Java exception TLC raises, which the generator's errors do not reproduce), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 5, col 8 to line 5, col 45 of module AssertErrorArg (TLCExt!AssertError is implemented by TLC in Java, and compares the text of the Java exception TLC raises, which the generator's errors do not reproduce), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 5, col 8 to line 5, col 45 of module AssertErrorArg (TLCExt!AssertError is implemented by TLC in Java, and compares the text of the Java exception TLC raises, which the generator's errors do not reproduce), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 5, col 8 to line 5, col 45 of module AssertErrorArg (TLCExt!AssertError is implemented by TLC in Java, and compares the text of the Java exception TLC raises, which the generator's errors do not reproduce), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 5, col 8 to line 5, col 45 of module AssertErrorArg (TLCExt!AssertError is implemented by TLC in Java, and compares the text of the Java exception TLC raises, which the generator's errors do not reproduce), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 5, col 8 to line 5, col 45 of module AssertErrorArg (TLCExt!AssertError is implemented by TLC in Java, and compares the text of the Java exception TLC raises, which the generator's errors do not reproduce), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 5, col 8 to line 5, col 45 of module AssertErrorArg (TLCExt!AssertError is implemented by TLC in Java, and compares the text of the Java exception TLC raises, which the generator's errors do not reproduce), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 5, col 8 to line 5, col 45 of module AssertErrorArg (TLCExt!AssertError is implemented by TLC in Java, and compares the text of the Java exception TLC raises, which the generator's errors do not reproduce), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 5, col 8 to line 5, col 45 of module AssertErrorArg (TLCExt!AssertError is implemented by TLC in Java, and compares the text of the Java exception TLC raises, which the generator's errors do not reproduce), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 5, col 8 to line 5, col 45 of module AssertErrorArg (TLCExt!AssertError is implemented by TLC in Java, and compares the text of the Java exception TLC raises, which the generator's errors do not reproduce), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 5, col 8 to line 5, col 45 of module AssertErrorArg (TLCExt!AssertError is implemented by TLC in Java, and compares the text of the Java exception TLC raises, which the generator's errors do not reproduce), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 5, col 8 to line 5, col 45 of module AssertErrorArg (TLCExt!AssertError is implemented by TLC in Java, and compares the text of the Java exception TLC raises, which the generator's errors do not reproduce), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 5, col 8 to line 5, col 45 of module AssertErrorArg (TLCExt!AssertError is implemented by TLC in Java, and compares the text of the Java exception TLC raises, which the generator's errors do not reproduce), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 5, col 8 to line 5, col 45 of module AssertErrorArg (TLCExt!AssertError is implemented by TLC in Java, and compares the text of the Java exception TLC raises, which the generator's errors do not reproduce), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_simulate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 5, col 8 to line 5, col 45 of module AssertErrorArg (TLCExt!AssertError is implemented by TLC in Java, and compares the text of the Java exception TLC raises, which the generator's errors do not reproduce), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 5, col 8 to line 5, col 45 of module AssertErrorArg (TLCExt!AssertError is implemented by TLC in Java, and compares the text of the Java exception TLC raises, which the generator's errors do not reproduce), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 5, col 8 to line 5, col 45 of module AssertErrorArg (TLCExt!AssertError is implemented by TLC in Java, and compares the text of the Java exception TLC raises, which the generator's errors do not reproduce), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported: the generator cannot evaluate the ASSUME at line 5, col 8 to line 5, col 45 of module AssertErrorArg (TLCExt!AssertError is implemented by TLC in Java, and compares the text of the Java exception TLC raises, which the generator's errors do not reproduce), and TLC checks every ASSUME before any state, so the check stops rather than pass without it; rewrite it as a constant expression the generator evaluates, or check it with TLC"
+      }
+    }
+  }
+}

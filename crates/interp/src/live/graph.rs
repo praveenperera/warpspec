@@ -43,7 +43,7 @@ use crate::value::Value;
 
 use warpspec_tableau::gba::Untested;
 use warpspec_tableau::product::{Literal, Site};
-use warpspec_tableau::tlc_graph::TlcGraph;
+use warpspec_tableau::tlc_graph::{Failed, TlcGraph};
 
 use super::ahead::{ReadAhead, ReadPlan, StepRow};
 use super::formula::{Atom, Plan};
@@ -110,6 +110,27 @@ impl Stop {
     }
 }
 
+/// What a node of the graph stands for
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Nodes {
+    States,
+    /// Every state of one VIEW
+    Views,
+    /// Every state of one orbit of the SYMMETRY. TLC makes its liveness step on this graph,
+    /// whose paths need not be behaviors, so it only tells which error the step raises
+    Orbits,
+}
+
+impl Nodes {
+    /// Whether a step can reach a state other than the one its node keeps
+    fn merge(self) -> bool {
+        match self {
+            Nodes::States => false,
+            Nodes::Views | Nodes::Orbits => true,
+        }
+    }
+}
+
 /// The graph as far as the search has gone, and the checks it is for
 pub(crate) struct Recorder<'p> {
     pub plan: Plan<'p>,
@@ -133,17 +154,16 @@ pub(crate) struct Recorder<'p> {
     pub ebits: BudgetedVec<u64>,
     pub ew: usize,
     pub labels: EdgeLabels,
-    /// Whether the graph is one of views
-    pub view: bool,
+    nodes: Nodes,
     pub(super) agreement: warpspec_tableau::product::ViewAgreement,
-    /// Under a VIEW with a tableau reading a state atom, `dw` words per edge of the atoms of
+    /// Where nodes merge, with a tableau reading a state atom, `dw` words per edge of the atoms of
     /// [`Plan::tableau_atoms`] on the successor the step reached; else 0 and empty
     pub dbits: BudgetedVec<u64>,
     /// Which of `dbits` the step evaluated, so an untested atom never reads as false
     pub(super) dbits_set: BudgetedVec<u64>,
     pub dw: usize,
-    /// Under a VIEW, whether each edge's step reached the state its target stands for rather
-    /// than another of its view; else empty
+    /// Where nodes merge, whether each edge's step reached the state its target keeps rather
+    /// than another it stands for; else empty
     pub own: BudgetedVec<bool>,
     /// The steps of the expansion under way
     pending: BudgetedVec<Pending>,
@@ -160,15 +180,15 @@ pub(crate) struct Recorder<'p> {
 }
 
 /// What TLC's tableau graph holds for a pair, which the search's memory admits
-const PAIR_BYTES: u64 = 64;
+pub(super) const PAIR_BYTES: u64 = 64;
 
 impl<'p> Recorder<'p> {
-    /// The recorder of `plan`'s graph, of views where `view`, for a check that runs as `exec`
+    /// The recorder of `plan`'s graph of `nodes`, for a check that runs as `exec`
     /// says, whose counters the row proofs take to commute
-    pub fn new(plan: Plan<'p>, view: bool, exec: &ExecutionPlan) -> Self {
+    pub fn new(plan: Plan<'p>, nodes: Nodes, exec: &ExecutionPlan) -> Self {
         let sw = plan.state.len().div_ceil(64).max(1);
         let ew = plan.step.len().div_ceil(64).max(1);
-        let dw = if view && !plan.tableau_atoms.is_empty() {
+        let dw = if nodes.merge() && !plan.tableau_atoms.is_empty() {
             sw
         } else {
             0
@@ -187,7 +207,7 @@ impl<'p> Recorder<'p> {
             ebits: BudgetedVec::new(),
             ew,
             labels: EdgeLabels::default(),
-            view,
+            nodes,
             agreement: Default::default(),
             dbits: BudgetedVec::new(),
             dbits_set: BudgetedVec::new(),
@@ -200,10 +220,26 @@ impl<'p> Recorder<'p> {
             counters: exec.counters.clone(),
             settled: BudgetedVec::new(),
             recorded: match exec.repeats() {
-                Repeats::Recorded if !view => Some(Recorded::default()),
+                Repeats::Recorded if !nodes.merge() => Some(Recorded::default()),
                 Repeats::Recorded | Repeats::Evaluated => None,
             },
         }
+    }
+
+    /// Whether the graph is one of views
+    pub fn view(&self) -> bool {
+        self.nodes == Nodes::Views
+    }
+
+    /// Whether the graph is one of orbits
+    pub fn orbits(&self) -> bool {
+        self.nodes == Nodes::Orbits
+    }
+
+    /// Whether a step can reach a state other than the one its node keeps, so each step is
+    /// recorded with the state it reached
+    pub fn merges(&self) -> bool {
+        self.nodes.merge()
     }
 
     /// TLC evaluates each implied temporal again to name the violated properties
@@ -233,7 +269,7 @@ impl<'p> Recorder<'p> {
             .saturating_add(self.labels.projected_growth(edges))
             .saturating_add(self.dbits.projected_growth(edges * self.dw))
             .saturating_add(self.dbits_set.projected_growth(edges * self.dw))
-            .saturating_add(if self.view {
+            .saturating_add(if self.merges() {
                 self.own.projected_growth(edges)
             } else {
                 0
@@ -270,7 +306,7 @@ impl<'p> Recorder<'p> {
                 .dbits_set
                 .try_reserve_admitted(edges * self.dw, gate)
                 .is_err()
-            || (self.view && self.own.try_reserve_admitted(edges, gate).is_err())
+            || (self.merges() && self.own.try_reserve_admitted(edges, gate).is_err())
         {
             return Err(gate.refuse(format!(
                 "allocating the liveness graph for {kept} states failed"
@@ -359,7 +395,7 @@ impl<'p> Recorder<'p> {
                 format!("the liveness graph of {} states", self.states.len())
             })?;
         self.settled.push(
-            !self.view && settled(t.iter()),
+            !self.merges() && settled(t.iter()),
             Some(&m.limits.memory),
             || format!("the liveness graph of {} states", self.states.len()),
         )
@@ -415,6 +451,7 @@ impl<'p> Recorder<'p> {
             m,
             plan: &self.plan,
             solution: &self.plan.schedule.solutions[si],
+            orbits: self.nodes == Nodes::Orbits,
             edges: None,
             kept: Kept {
                 recorded: self.recorded.as_ref(),
@@ -453,7 +490,7 @@ impl<'p> Recorder<'p> {
             Pending {
                 to: from,
                 label: None,
-                reached: self.view.then(|| self.states[from as usize].clone()),
+                reached: self.merges().then(|| self.states[from as usize].clone()),
                 ahead: self.ahead.stutter(),
             },
             Some(&m.limits.memory),
@@ -464,7 +501,7 @@ impl<'p> Recorder<'p> {
             || "liveness successors".into(),
             |e| e.to,
         )?;
-        if self.view {
+        if self.merges() {
             self.dedup_concrete();
         } else {
             self.pending.dedup_by_key(|e| e.to);
@@ -476,27 +513,11 @@ impl<'p> Recorder<'p> {
         rows.start(m, self.pending.len(), self.ew + self.dw)?;
         let mut result = Ok(Expansion::Complete);
         for si in 0..self.tlc.len() {
-            let r = self.run_solution(m, si, from, level, &mut rows, regen);
-            match (&result, r) {
-                (_, Ok(Expansion::Complete)) => {}
-                // TLC reports a safety-temporal violation once the step's other solutions
-                // ran, so their prints and writes come first
-                (Ok(Expansion::Complete), Ok(hit @ Expansion::SafetyHit { .. })) => {
-                    result = Ok(hit);
-                }
-                // TLC reports a later solution's error beside the violation, two errors
-                (Ok(Expansion::SafetyHit { .. }), Ok(_) | Err(_)) => {
-                    result = Err(Fault::unsupported(
-                        "a liveness step that meets a safety-temporal violation and another \
-                         error, both of which TLC reports",
-                    ));
-                    break;
-                }
-                // an atom's error ends the step (`TableauLiveChecker` throws it)
-                (_, r) => {
-                    result = r;
-                    break;
-                }
+            result = self.run_solution(m, si, from, level, &mut rows, regen);
+            // `TableauLiveChecker` throws after it reports a violation, as an atom's error does,
+            // so neither leaves a later solution to run
+            if !matches!(result, Ok(Expansion::Complete)) {
+                break;
             }
         }
         self.store_edges(m, &rows)?;
@@ -524,7 +545,7 @@ impl<'p> Recorder<'p> {
             sw,
             ew,
             dw,
-            view,
+            nodes,
             pending,
             ahead,
             tlc,
@@ -542,7 +563,7 @@ impl<'p> Recorder<'p> {
             dst,
             pending,
         };
-        let (sw, ew, dw, view) = (*sw, *ew, *dw, *view);
+        let (sw, ew, dw, merges) = (*sw, *ew, *dw, nodes.merge());
         let n = pending.len();
         let solution = &plan.schedule.solutions[si];
         let source = states[from as usize].clone();
@@ -627,7 +648,7 @@ impl<'p> Recorder<'p> {
                 let _level = m.at_level(level + deeper(ei));
                 let id = pending[ei].to;
                 let to = target(ei);
-                let own = !view || same_state(&to, &states[id as usize]);
+                let own = !merges || same_state(&to, &states[id as usize]);
                 let stored = pending[ei].reached.is_none() && kept.settled(id);
                 let held = plan.schedule.consistent(particle, |k| {
                     if stored && let Some(value) = tested(sbits, sbits_set, sw, id, k) {
@@ -681,6 +702,7 @@ impl<'p> Recorder<'p> {
                 m,
                 plan,
                 solution,
+                orbits: *nodes == Nodes::Orbits,
                 edges: Some(RevisitEdges {
                     off,
                     dst,
@@ -697,22 +719,30 @@ impl<'p> Recorder<'p> {
                 row: &mut row,
                 pairs: 0,
             };
-            graph.add_next(&mut x, from, &succs, |ei, t1| {
-                holds[ei * particles + t1 as usize]
-            })
+            graph.add_next_any_order(
+                &mut x,
+                from,
+                &succs,
+                |ei, t1| holds[ei * particles + t1 as usize],
+                Stop::agrees,
+            )
         };
         let trace = match stepped {
             Ok(trace) => trace,
-            Err(Stop::Refuse(f)) => {
+            Err(Failed {
+                met: Stop::Refuse(f),
+                ..
+            }) => {
                 row.abandon(m);
                 return Err(f);
             }
-            Err(stop) => {
+            Err(Failed { met, every_order }) => {
+                let pure = row.pure(m);
                 row.abandon(m);
-                if !ordered {
+                if !(ordered || every_order && pure) {
                     return Err(OrderRefusal::Fault.fault());
                 }
-                return reported(stop);
+                return reported(met);
             }
         };
         if trace.is_some() && !ordered && !row.pure(m) {
@@ -731,12 +761,12 @@ impl<'p> Recorder<'p> {
         Ok(Expansion::SafetyHit { property, trace })
     }
 
-    /// Under a VIEW, drops each pending step whose concrete successor an earlier one in its
-    /// view already reached, as TLC's liveness step keeps its successors in a set keyed by the
-    /// state's own fingerprint rather than its view's (`LiveCheck.addNextState`): the first
-    /// generated copy keeps its representation and level, and a generated self-loop hides the
-    /// implicit stuttering step, which sorts after it. Equal states share a view, so only steps
-    /// to the same node are compared
+    /// Where nodes merge, drops each pending step whose concrete successor an earlier one to its
+    /// node already reached, as TLC's liveness step keeps its successors in a set that compares
+    /// the states themselves (`SetOfStates.put0`): the first generated copy keeps its
+    /// representation and level, and a generated self-loop hides the implicit stuttering step,
+    /// which sorts after it. Equal states share a node, so only steps to the same node are
+    /// compared
     fn dedup_concrete(&mut self) {
         let p = self.pending.as_mut_slice();
         let (mut kept, mut group) = (0, 0);
@@ -744,7 +774,7 @@ impl<'p> Recorder<'p> {
             if kept > 0 && p[kept - 1].to != p[i].to {
                 group = kept;
             }
-            // every pending step under a VIEW carries its concrete successor
+            // every pending step of a graph that merges carries its concrete successor
             if !p[group..kept].iter().any(|e| e.reached == p[i].reached) {
                 p.swap(kept, i);
                 kept += 1;
@@ -754,12 +784,12 @@ impl<'p> Recorder<'p> {
     }
 
     /// Stores the expansion's edges, which [`Self::dedup_concrete`] left with distinct concrete
-    /// successors under a VIEW, where several can still step to one graph node
+    /// successors where nodes merge, and several can still step to one graph node
     fn store_edges(&mut self, m: &Machine<'p>, rows: &EdgeRows) -> R<()> {
         self.room(m, 1, self.pending.len())?;
         for i in 0..self.pending.len() {
             let t = self.pending[i].to;
-            if self.view {
+            if self.merges() {
                 self.own
                     .push_within_capacity(*self.target(i) == self.states[t as usize]);
             }
@@ -962,8 +992,8 @@ impl<'p> Recorder<'p> {
         ahead: StepRow,
     ) -> R<()> {
         debug_assert_eq!(from as usize + 1, self.off.len());
-        debug_assert!(!self.view || reached.is_some());
-        if self.view
+        debug_assert!(!self.merges() || reached.is_some());
+        if self.view()
             && let Some(t) = &reached
         {
             self.check_alias(m, to, t)?;
@@ -984,7 +1014,7 @@ impl<'p> Recorder<'p> {
     /// stuttering step among them, with their step atoms evaluated
     pub fn expanded(&mut self, m: &Machine<'p>, from: u32) -> R<()> {
         debug_assert_eq!(from as usize + 1, self.off.len());
-        debug_assert!(!self.view);
+        debug_assert!(!self.merges());
         let kept_states = self.states.len();
         // Reuse `self.pending`'s allocation across states so bounded runs do not re-grow and
         // ask the memory gate again on every expanded state
@@ -1091,7 +1121,7 @@ impl<'p> Recorder<'p> {
 
     /// The edge from `s` to `t`, of a graph that is not one of views
     pub fn edge_between(&self, s: u32, t: u32) -> Option<usize> {
-        debug_assert!(!self.view);
+        debug_assert!(!self.merges());
         let r = self.edges(s);
         self.dst[r.clone()]
             .binary_search(&t)
@@ -1283,7 +1313,7 @@ mod tests {
         let plan = Plan::new(&m, &props.temporal)
             .unwrap_or_else(|_| panic!("the grid's plan"))
             .expect("a temporal property");
-        let mut graph = Recorder::new(plan, false, &ExecutionPlan::default());
+        let mut graph = Recorder::new(plan, Nodes::States, &ExecutionPlan::default());
         let result = walk(&m, &mut graph);
         Recorded {
             result,

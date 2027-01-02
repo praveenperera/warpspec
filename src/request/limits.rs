@@ -1,4 +1,5 @@
-//! Resolve layout room and generation limits before the compiler sees a model
+//! Resolve layout room and generation limits before the compiler sees a model, for every command
+//! that compiles one
 
 use clap::Args;
 use std::num::NonZeroU64;
@@ -8,13 +9,13 @@ use warpspec_gen::pipeline::types::GenerationLimit;
 const MAX_CODE_MB: u64 = u64::MAX >> 20;
 
 #[derive(Args, Default)]
-pub(super) struct Limits {
+pub(crate) struct Limits {
     /// Bits for an integer with an open bound, 1 to 32
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=32))]
     int_bits: Option<u32>,
     /// Use TLC’s signed 32-bit literals, arithmetic and open bounds
     #[arg(long, conflicts_with = "int_bits")]
-    pub(super) tlc_ints: bool,
+    pub(crate) tlc_ints: bool,
     /// 64-bit words reserved per unbounded sequence, 1 to 16
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=16))]
     seq_words: Option<u32>,
@@ -24,7 +25,7 @@ pub(super) struct Limits {
     /// Member capacity for unbounded sparse sets, 1 to 64 (default 16)
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=64))]
     set_cap: Option<u32>,
-    /// Stop if the proven layout needs more integer, sequence or sparse-set room
+    /// Keep open sequences of handles in fixed slots (proven bounds keep their own room)
     #[arg(long)]
     no_auto_widen: bool,
     /// Maximum generated Rust size in MiB (0 removes the limit)

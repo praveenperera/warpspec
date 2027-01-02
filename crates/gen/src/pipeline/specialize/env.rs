@@ -348,8 +348,8 @@ impl PrimedDeps {
                         st.primed
                             .get(*idx)
                             .and_then(Option::as_ref)
-                            .map(|a| &a.value)
-                            == val.as_ref()
+                            .map(|a| (!a.unlisted()).then_some(&a.value))
+                            == val.as_ref().map(Some)
                     })
             }
         }
@@ -373,6 +373,11 @@ impl PrimedReads {
     /// Whether the evaluation read no primed slot
     pub(super) fn is_empty(&self) -> bool {
         self.slots.is_empty()
+    }
+
+    /// Each primed slot the evaluation read, repeats included
+    pub(super) fn slots(&self) -> impl Iterator<Item = usize> + '_ {
+        self.slots.iter().copied()
     }
 
     pub(super) fn mark(&self) -> ReadMark {
@@ -619,10 +624,6 @@ mod tests {
             ..base_ctx
         }));
         assert!(!entry.matches(&LookupCtx {
-            demand: Demand::Invariant,
-            ..base_ctx
-        }));
-        assert!(!entry.matches(&LookupCtx {
             demand: Demand::Assignment,
             ..base_ctx
         }));
@@ -784,7 +785,7 @@ mod tests {
         assert!(unprimed_bool.matches(&make_ctx(
             f0,
             &st_v0_set,
-            Demand::Invariant,
+            Demand::Truth("an invariant"),
             Raising::Own,
             false
         )));
@@ -832,7 +833,7 @@ mod tests {
             false
         )));
 
-        // non-boolean Demand::Value entry is NOT reused for Demand::Truth or Demand::Invariant
+        // non-boolean Demand::Value entry is NOT reused for Demand::Truth
         let non_bool = Named {
             key: NamedKey {
                 frame: f0,
@@ -863,7 +864,7 @@ mod tests {
         assert!(!non_bool.matches(&make_ctx(
             f0,
             &st_initial,
-            Demand::Invariant,
+            Demand::Truth("an invariant"),
             Raising::Own,
             false
         )));

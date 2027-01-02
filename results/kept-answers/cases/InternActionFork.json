@@ -1,0 +1,235 @@
+{
+  "case": {
+    "id": "InternActionFork",
+    "spec": "tests/specs/InternActionFork.tla",
+    "cfg": "InternActionFork"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "InternActionFork.cfg": "34d1134ee8195f7db1f0a1d19eb263d03924e5ebf243abc9a1ce745e9aea90c2",
+    "InternActionFork.tla": "eb7f09b60fc43562962087d048c2ea0db176f7c089f7a9b8b5705660b432c699"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 80,
+          "distinct": 49,
+          "depth": 8
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 80,
+          "distinct": 49,
+          "depth": 8
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_cold": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_warm": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an action's \\E over a set of interned values forks inside: each fork's loop would walk every member before the next fork's, where TLC tries every fork at a member before the next member, and the set cannot unroll"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an action's \\E over a set of interned values forks inside: each fork's loop would walk every member before the next fork's, where TLC tries every fork at a member before the next member, and the set cannot unroll"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an action's \\E over a set of interned values forks inside: each fork's loop would walk every member before the next fork's, where TLC tries every fork at a member before the next member, and the set cannot unroll"
+      }
+    },
+    "auto_fp128": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an action's \\E over a set of interned values forks inside: each fork's loop would walk every member before the next fork's, where TLC tries every fork at a member before the next member, and the set cannot unroll"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an action's \\E over a set of interned values forks inside: each fork's loop would walk every member before the next fork's, where TLC tries every fork at a member before the next member, and the set cannot unroll"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an action's \\E over a set of interned values forks inside: each fork's loop would walk every member before the next fork's, where TLC tries every fork at a member before the next member, and the set cannot unroll"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an action's \\E over a set of interned values forks inside: each fork's loop would walk every member before the next fork's, where TLC tries every fork at a member before the next member, and the set cannot unroll"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an action's \\E over a set of interned values forks inside: each fork's loop would walk every member before the next fork's, where TLC tries every fork at a member before the next member, and the set cannot unroll"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an action's \\E over a set of interned values forks inside: each fork's loop would walk every member before the next fork's, where TLC tries every fork at a member before the next member, and the set cannot unroll"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an action's \\E over a set of interned values forks inside: each fork's loop would walk every member before the next fork's, where TLC tries every fork at a member before the next member, and the set cannot unroll"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an action's \\E over a set of interned values forks inside: each fork's loop would walk every member before the next fork's, where TLC tries every fork at a member before the next member, and the set cannot unroll"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an action's \\E over a set of interned values forks inside: each fork's loop would walk every member before the next fork's, where TLC tries every fork at a member before the next member, and the set cannot unroll"
+      }
+    },
+    "auto_continue": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (an action's \\E over a set of interned values forks inside: each fork's loop would walk every member before the next fork's, where TLC tries every fork at a member before the next member, and the set cannot unroll)"
+        }
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an action's \\E over a set of interned values forks inside: each fork's loop would walk every member before the next fork's, where TLC tries every fork at a member before the next member, and the set cannot unroll"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an action's \\E over a set of interned values forks inside: each fork's loop would walk every member before the next fork's, where TLC tries every fork at a member before the next member, and the set cannot unroll"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an action's \\E over a set of interned values forks inside: each fork's loop would walk every member before the next fork's, where TLC tries every fork at a member before the next member, and the set cannot unroll"
+      }
+    },
+    "auto_simulate": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (an action's \\E over a set of interned values forks inside: each fork's loop would walk every member before the next fork's, where TLC tries every fork at a member before the next member, and the set cannot unroll)"
+        }
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an action's \\E over a set of interned values forks inside: each fork's loop would walk every member before the next fork's, where TLC tries every fork at a member before the next member, and the set cannot unroll"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an action's \\E over a set of interned values forks inside: each fork's loop would walk every member before the next fork's, where TLC tries every fork at a member before the next member, and the set cannot unroll"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "an action's \\E over a set of interned values forks inside: each fork's loop would walk every member before the next fork's, where TLC tries every fork at a member before the next member, and the set cannot unroll"
+      }
+    }
+  }
+}

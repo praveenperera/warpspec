@@ -1309,14 +1309,30 @@ impl Meta {
         self.init_stop == Some(InitStop::View)
     }
 
-    /// Whether a compiled random walk can start from `init`: Init's complete vector, with a
-    /// state in it, none pruned and none compared by a VIEW
+    /// Init's states as TLC counts them generated, and those `init` lists
+    pub fn init_counts(&self) -> (u64, u64) {
+        let kept = self.init.len() as u64 / self.words.max(1);
+        (self.init_generated, kept)
+    }
+
+    /// Whether a compiled random walk can start from Init: its complete vector, every pruned
+    /// state's words recorded, with a state to start from or a pruned one that fails a check, and
+    /// no VIEW to compare them by
     pub fn walkable_init(&self) -> bool {
+        use warpspec_abi::wire::claim::UnkeyedInit;
+        let pruned = self
+            .unkeyed_init
+            .iter()
+            .filter(|row| matches!(row, UnkeyedInit::Pruned { .. }))
+            .count() as u64;
         !self.view
-            && !self.init.is_empty()
             && self.init_stop.is_none()
-            && self.init_pruned.is_empty()
-            && self.init_generated.checked_mul(self.words) == Some(self.init.len() as u64)
+            && !(self.init.is_empty() && self.init_pruned.is_empty())
+            && self
+                .init_generated
+                .checked_sub(pruned)
+                .and_then(|kept| kept.checked_mul(self.words))
+                == Some(self.init.len() as u64)
     }
 }
 

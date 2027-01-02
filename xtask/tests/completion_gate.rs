@@ -24,13 +24,15 @@ fault=none distinct=2 words=1 code=0 result=ok error=null tier0=null
 case $cfg in
     Invariants*) distinct=8192 ;;
     Depth*) distinct=${cfg#Depth} distinct=${distinct%.cfg} ;;
-    Target.cfg | Words1.cfg) fault=$(cat "$0.fault") ;;
+    Target.cfg | Words1.cfg | X.cfg) fault=$(cat "$0.fault") ;;
 esac
 generated=$((distinct + 1))
 case $fault:$engine in
     timeout:jit) [ "$build" ] || exec sleep 30 ;;
     missing:auto) exit 139 ;;
     answer:*) distinct=1 ;;
+    slowanswer:jit) distinct=1; [ "$build" ] || exec sleep 30 ;;
+    slowanswer:*) distinct=1 ;;
     wider:*) words=2 ;;
 esac
 backend='"jit"'
@@ -41,7 +43,7 @@ if [ "$fault" = refused ]; then
     result=stopped code=1 backend=null stats=null build=
     compile='{"outcome":"not_attempted","reason":null,"state":null}'
     error='{"kind":"generation","reason":"unsupported","message":"refused"}'
-elif [ "$fault" = fallback ]; then
+elif [ "$fault" = fallback ] || [ "$fault" = unread ]; then
     if [ "$engine" = jit ]; then
         result=stopped code=1 backend=null stats=null build=
         compile='{"outcome":"declined","reason":"tuple_key","state":null}'
@@ -50,6 +52,7 @@ elif [ "$fault" = fallback ]; then
         backend='"interp"' compile=null
         [ "$engine" = auto ] && tier0='{"outcome":"fallback","fallback_kind":"declined"}'
     fi
+    [ "$fault" = unread ] && compile=null
 fi
 [ "$build" ] && result=built stats=null
 cat <<REPORT
@@ -71,6 +74,10 @@ enum Fault {
     Missing,
     Answer,
     Wider,
+    /// A fallback in an older report, whose reason the decoder does not know
+    Unread,
+    /// A forced search that runs out of time beside a wrong automatic answer
+    SlowAnswer,
 }
 
 impl Fault {
@@ -88,8 +95,8 @@ impl Fault {
         match self {
             Self::None => ("Same", json!("same")),
             Self::Fallback | Self::Refused => ("Lost", json!("lost")),
-            Self::Timeout | Self::Missing => ("Undecided", json!("undecided")),
-            Self::Answer => ("AnswerChanged", json!("answer_changed")),
+            Self::Timeout | Self::Missing | Self::Unread => ("Undecided", json!("undecided")),
+            Self::Answer | Self::SlowAnswer => ("AnswerChanged", json!("answer_changed")),
             Self::Wider => (
                 "Wider { from: 1, to: 2 }",
                 json!({"wider": {"from": 1, "to": 2}}),
@@ -125,6 +132,8 @@ impl Checkout {
                     "large":{"cfg":"B","totals":{"distinct":1,"generated":1,"depth":1}},
                     "max_time_ratio":16,"max_rss_growth_kib":1}}"#,
             ),
+            ("X.tla", ""),
+            ("X.cfg", ""),
             ("specs/sentinel/Target.tla", ""),
             ("specs/sentinel/Target.cfg", ""),
             (
@@ -207,15 +216,16 @@ impl Checkout {
         )
     }
 
-    fn continuous(&self, fault: Fault) -> (Output, Value) {
-        let (old, new) = (self.checker(Fault::None), self.checker(fault));
+    /// Compares two checkers on the scaling models and the first `slice` rotating ones
+    fn continuous(&self, old: Fault, new: Fault, slice: &str) -> (Output, Value) {
+        let (old, new) = (self.checker(old), self.checker(new));
         let out = self.xtask(
             &[
                 "continuous-check",
                 "--examples-dir",
                 ".",
                 "--slice-size",
-                "0",
+                slice,
                 "--timeout-secs",
                 "2",
             ],
@@ -275,7 +285,7 @@ fn the_sentinel_rejects_each_known_bad_checker() {
 fn the_continuous_check_rejects_each_known_bad_checker() {
     let checkout = Checkout::new();
     for fault in [Fault::None].into_iter().chain(Fault::BAD) {
-        let (out, report) = checkout.continuous(fault);
+        let (out, report) = checkout.continuous(Fault::None, fault, "0");
         let rows = report["rows"].as_array().unwrap();
         assert_eq!(rows.len(), 10, "{}", text(&out));
         for row in rows {
@@ -298,10 +308,71 @@ fn the_continuous_check_rejects_each_known_bad_checker() {
     }
 }
 
+/// The rotating model alone, whose reference may lack evidence and which may be listed
+#[test]
+fn the_continuous_check_passes_only_known_gaps_in_the_evidence() {
+    use Fault::*;
+    let listed = Some("[gaps.\"X.cfg\"]\njit = \"timeout\"\nreason = \"too many states\"\n");
+    let refused = Some("[gaps.\"X.cfg\"]\nauto = \"refusal\"\nreason = \"no such feature\"\n");
+    for (old, new, listing, change, alert, note) in [
+        // the parent showed nothing, so the oracle decides
+        (Unread, None, Option::None, "same", "", "reference"),
+        (Missing, None, Option::None, "same", "", "reference"),
+        (
+            Missing,
+            Answer,
+            Option::None,
+            "answer_changed",
+            "answer",
+            "",
+        ),
+        // but what its other processes showed still counts
+        (Missing, Fallback, Option::None, "lost", "admission", ""),
+        (Timeout, Timeout, Option::None, "undecided", "evidence", ""),
+        (Timeout, Timeout, listed, "same", "", "gap"),
+        (Timeout, None, listed, "same", "gap", "reference"),
+        (None, Timeout, listed, "undecided", "evidence", ""),
+        // its forced search finished, so its entry is wrong as well
+        (Timeout, Missing, listed, "undecided", "evidence,gap", ""),
+        (Timeout, SlowAnswer, listed, "answer_changed", "answer", ""),
+        (Refused, Refused, refused, "same", "", "gap"),
+        (None, Refused, refused, "undecided", "evidence", ""),
+        (Refused, None, refused, "gained", "gap", ""),
+    ] {
+        let checkout = Checkout::new();
+        if let Some(listing) = listing {
+            let path = checkout.0.path().join("specs/continuous/manifest.toml");
+            let manifest = fs::read_to_string(&path).unwrap();
+            write(&path, &format!("{manifest}{listing}"));
+        }
+        let (out, report) = checkout.continuous(old, new, "1");
+        let case = format!("{old:?} -> {new:?}, {listing:?}: {}", text(&out));
+        let rows = report["rows"].as_array().unwrap();
+        let row = rows.iter().find(|row| row["id"] == "X.cfg").unwrap();
+        // timing and memory alerts depend on the host's load
+        let metrics = |found: &Value| -> Vec<String> {
+            let found = found.as_array().unwrap().iter();
+            let metrics = found.map(|f| f["metric"].as_str().unwrap().to_owned());
+            metrics
+                .filter(|m| !["wall_ms", "peak_kib", "engine"].contains(&m.as_str()))
+                .collect()
+        };
+        let one = |metric: &str| -> Vec<String> {
+            metric.split_terminator(',').map(str::to_owned).collect()
+        };
+        assert_eq!(row["completion"], change, "{case}");
+        assert_eq!(metrics(&row["alerts"]), one(alert), "{case}");
+        assert_eq!(metrics(&row["notes"]), one(note), "{case}");
+        if !alert.is_empty() {
+            assert!(!out.status.success(), "{case}");
+        }
+    }
+}
+
 #[test]
 fn a_saved_report_is_a_baseline_and_changed_inputs_are_not() {
     let checkout = Checkout::new();
-    checkout.continuous(Fault::None);
+    checkout.continuous(Fault::None, Fault::None, "0");
     let saved = checkout.0.path().join("saved.json");
     fs::rename(checkout.0.path().join("continuous.json"), &saved).unwrap();
     let rerun = || {

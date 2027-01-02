@@ -3,7 +3,7 @@
 //! A renderer decides how each item of a transcript is written, never where it comes
 use super::diagnostics::Diagnostics;
 use super::transcript::{OrderedTranscript, StopTranscript};
-use super::{SearchEvidence, TraceDisplay, answer::Resolved};
+use super::{Paused, SearchEvidence, TraceDisplay, answer::Resolved};
 use std::process::ExitCode;
 use warpspec_abi::finalization::CheckKind;
 use warpspec_interp::{NumeralSite, PostconditionOutcome, Stats, print_text};
@@ -28,6 +28,9 @@ pub(super) trait Render {
 
     fn stop(&self, stop: &StopTranscript<'_>) -> ExitCode;
 
+    /// A search saved in a checkpoint before it ended, after what startup printed
+    fn paused(&self, paused: &Paused, startup: &[Vec<String>]) -> ExitCode;
+
     /// A part of the spec or cfg past one of TLC's bounds on what it reads
     fn unread(&self, what: Unread<'_>, message: &str, startup: &[Vec<String>]) -> ExitCode;
 }
@@ -39,6 +42,16 @@ pub(super) enum Unread<'a> {
     Numeral { site: NumeralSite, numeral: &'a str },
     /// A set in the cfg with more entries than `-maxSetSize` admits
     CfgSet,
+}
+
+/// The exit code of a check that stopped at a checkpoint to be resumed
+const PAUSED: u8 = 3;
+
+fn paused(p: &Paused) -> String {
+    format!(
+        "Paused: the search is saved in the checkpoint at {}.",
+        p.saved.dir.as_str()
+    )
 }
 
 /// TLC's exit code for what it cannot read

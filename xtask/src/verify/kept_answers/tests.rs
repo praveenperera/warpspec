@@ -1,18 +1,28 @@
 //! Negative controls: each way to lose an answer fails, and for that reason
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use super::allowed::{ENTRIES, Entry, Flip, Ground};
 use super::answer::{
-    self, Answer, Answering, Aspect, By, Fallback, Limit, Run, of_report, of_tlc, of_tool_run,
+    self, Answer, Answering, Aspect, By, Fallback, Limit, Part, Run, of_report, of_tlc, of_tool_run,
 };
-use super::history::{self, Change, Rows};
-use super::judge::{Evidence, Excuse, Excused, Failure, Judgement, Loss, Shards, judge};
+use super::differences::Differences;
+use super::gpu::{
+    self, Column, FalseYes, GpuBackend, GpuGave, GpuRecord, GpuSaid, Said, Was as GpuWas,
+};
+use super::history::{self, Change, GpuChange, OpenLoss, Rows};
+use super::judge::{
+    Evidence, Excuse, Excused, Failure, Judgement, Loss, Reviewed, Shards, cover, judge,
+};
+use super::open_losses::{self, Cell, Kept, OpenLosses, Place};
 use super::options::{self, Ran};
 use super::record::{
-    CaseId, Engine, Mode, Panel, PerMode, Record, Row, Scope, Search, Tlc, Was, Way, classify,
-    sha256,
+    AskBaseline, Baseline, Case, CaseId, Engine, GpuOnly, Mode, Panel, PerMode, Record, Row, Scope,
+    Search, Tlc, Was, Way, classify, sha256,
 };
+use super::reuse::{self, MustRun, Passed, Seconds};
+use super::run::without_dir;
 use crate::verify::expected::TlcBug;
 use crate::verify::release_record::CommitSha;
 use crate::verify::trace_validate::oracle::ToolRun;
@@ -55,8 +65,9 @@ fn by(engine: Answering) -> By {
 /// The engine that answers in `mode` where nothing is wrong
 fn engine_of(mode: Mode) -> Answering {
     match mode.engine() {
-        Engine::Interp | Engine::AutoCold => Answering::Interp,
-        Engine::AutoWarm | Engine::AutoUnprobed | Engine::Jit => Answering::Jit,
+        Engine::Interp => Answering::Interp,
+        Engine::AutoCold if mode.is_race() => Answering::Interp,
+        Engine::AutoCold | Engine::AutoWarm | Engine::AutoUnprobed | Engine::Jit => Answering::Jit,
     }
 }
 
@@ -117,7 +128,31 @@ fn record() -> Record {
         panel,
         rows: [(id("Case"), row)].into(),
         options: [(id("tlc-metadir"), option_row())].into(),
+        gpu_only: Vec::new(),
+        not_asked: Vec::new(),
+        false_yes: Vec::new(),
+        gpu: gpu_record(&[("Case", "eligible", "eligible")]),
     }
+}
+
+/// `gpu.json` with a case, and what the baseline said of it on CUDA and on Metal, in each row
+fn gpu_json(rows: &[(&str, &str, &str)]) -> String {
+    let digest = sha256(b"program");
+    let cases: Vec<_> = (rows.iter())
+        .map(|(case, cuda, metal)| {
+            serde_json::json!({"case": case, "gpu_cuda": cuda, "gpu_metal": metal})
+        })
+        .collect();
+    let baseline = serde_json::json!({
+        "version": "0.4.0",
+        "commit": commit('4'),
+        "binary_sha256": {"gpu_cuda": digest, "gpu_metal": digest},
+    });
+    serde_json::json!({"baseline": baseline, "cases": cases}).to_string()
+}
+
+fn gpu_record(rows: &[(&str, &str, &str)]) -> GpuRecord {
+    GpuRecord::parse(&gpu_json(rows)).unwrap()
 }
 
 /// Evidence in which every mode gave TLC's answer
@@ -133,10 +168,29 @@ fn kept(record: &Record) -> Evidence {
         .collect();
     Evidence {
         commit: commit('a'),
-        record_sha256: record.digest().unwrap(),
+        rows: record.digests().unwrap(),
         runs: [(id("Case"), runs)].into(),
         options: [(id("tlc-metadir"), ran(answer()))].into(),
+        gpu: said(&[("Case", Said::Eligible)]),
     }
+}
+
+/// What a build says of CUDA, and then of Metal
+fn gpus(cuda: &[(&str, Said)], metal: &[(&str, Said)]) -> GpuSaid {
+    let said = |cases: &[(&str, Said)]| {
+        (cases.iter())
+            .map(|(case, said)| (id(case), said.clone()))
+            .collect()
+    };
+    [
+        (GpuBackend::GpuCuda, said(cuda)),
+        (GpuBackend::GpuMetal, said(metal)),
+    ]
+    .into()
+}
+
+fn said(cases: &[(&str, Said)]) -> GpuSaid {
+    gpus(cases, cases)
 }
 
 /// `warpspec tlc -metadir`, which the baseline answered as TLC did, and which writes a file
@@ -169,14 +223,18 @@ fn judgement(record: &Record, evidence: &Evidence) -> Judgement {
 }
 
 fn judgement_with(record: &Record, evidence: &Evidence, entries: &[Entry]) -> Judgement {
-    let digest = record.digest().unwrap();
+    let digest = record.digests().unwrap();
     judge(
         record,
         &digest,
         (Scope::Full, Shards::ALL),
         &commit('a'),
         evidence,
-        entries,
+        Reviewed {
+            stops: entries,
+            differences: &Differences::default(),
+            open: &OpenLosses::default(),
+        },
     )
 }
 
@@ -285,16 +343,15 @@ fn a_compiled_answer_the_interpreter_gives_after_a_fallback_is_lost() {
         "LOST Case auto-unprobed: the baseline's compiled model answered, now the interpreter \
          does (unsupported): comparison of mixed value kinds"
     );
-    assert_eq!(
-        in_mode(Mode::AutoWarm, interpreted(None)),
-        [],
-        "the interpreter's probe was first"
-    );
-    assert_eq!(
-        in_mode(Mode::AutoCold, interpreted(Some(fallback))),
-        [],
-        "the baseline's answer was the interpreter's"
-    );
+    let compact = in_mode(Mode::AutoCompact, interpreted(Some(fallback.clone())));
+    assert_eq!(compact.len(), 1, "no probe starts: {compact:?}");
+    for by in [None, Some(fallback)] {
+        assert_eq!(
+            in_mode(Mode::AutoWarm, interpreted(by)),
+            [],
+            "the probe finishes before or after the compiled model stops"
+        );
+    }
 }
 
 /// The judgement of a JIT stop where the baseline gave `was`
@@ -340,6 +397,7 @@ fn only_a_wrong_baseline_verdict_excuses_a_stop() {
                 mode: Mode::Jit,
                 why: Excuse::BaselineWrong,
             }],
+            open: 0,
         }
     );
 }
@@ -353,7 +411,7 @@ fn an_answer_must_be_whole_where_the_baselines_was_not() {
     let run = gave(partial);
     assert_eq!(
         judged(&record, &kept_but(&record, Mode::Jit, run)),
-        jit(Loss::NotTlcs(vec![Aspect::Counts]))
+        jit(Loss::NotTlcs(vec![Aspect::Part(Part::Counts)]))
     );
 }
 
@@ -366,7 +424,11 @@ fn every_violated_property_must_be_named() {
     };
     for (tlc, got, differs) in [
         (&["A", "B"][..], &["A", "B"][..], vec![]),
-        (&["A", "B"], &["A"], vec![Aspect::OtherProperties]),
+        (
+            &["A", "B"],
+            &["A"],
+            vec![Aspect::Part(Part::OtherProperties)],
+        ),
         (&["A", "B"], &["C"], vec![Aspect::Failure]),
         (&["A"], &["A", "B"], vec![Aspect::Failure]),
         (&[], &["A"], vec![]),
@@ -636,15 +698,23 @@ fn a_continued_check_exits_12_where_tlc_passes_over_an_invariant() {
 fn a_changed_part_of_the_answer_is_named() {
     let wrong = |aspect| jit(Loss::NotTlcs(vec![aspect]));
     for (pointer, value, aspect) in [
-        ("/counts/generated", 8.into(), Aspect::Counts),
-        ("/counts/distinct", 4.into(), Aspect::Counts),
-        ("/counts/depth", 2.into(), Aspect::Counts),
+        ("/counts/generated", 8.into(), Aspect::Part(Part::Counts)),
+        ("/counts/distinct", 4.into(), Aspect::Part(Part::Counts)),
+        ("/counts/depth", 2.into(), Aspect::Part(Part::Depth)),
         ("/exit", 13.into(), Aspect::Exit),
         ("/failure/invariant", "Other".into(), Aspect::Failure),
-        ("/trace/1/x", "2".into(), Aspect::Trace),
-        ("/trace", serde_json::json!([{"x": "0"}]), Aspect::Trace),
-        ("/back_to", 1.into(), Aspect::Trace),
-        ("/registers/1/value", "3".into(), Aspect::Registers),
+        ("/trace/1/x", "2".into(), Aspect::Part(Part::Trace)),
+        (
+            "/trace",
+            serde_json::json!([{"x": "0"}]),
+            Aspect::Part(Part::Trace),
+        ),
+        ("/back_to", 1.into(), Aspect::Part(Part::Trace)),
+        (
+            "/registers/1/value",
+            "3".into(),
+            Aspect::Part(Part::Registers),
+        ),
     ] {
         assert_eq!(with_changed(pointer, value), wrong(aspect), "{pointer}");
     }
@@ -662,7 +732,7 @@ fn a_missing_repeated_or_reordered_print_is_a_wrong_answer() {
         changed["trace_prints"] = serde_json::json!([]);
         assert_eq!(
             with_jit(gave(changed)),
-            jit(Loss::NotTlcs(vec![Aspect::Prints])),
+            jit(Loss::NotTlcs(vec![Aspect::Part(Part::Prints)])),
             "{prints}"
         );
     }
@@ -673,7 +743,7 @@ fn a_wrong_print_of_the_rebuilt_trace_has_its_own_name() {
     for repeated in [serde_json::json!([]), serde_json::json!(["\"b\"", "\"b\""])] {
         assert_eq!(
             with_changed("/trace_prints", repeated.clone()),
-            jit(Loss::NotTlcs(vec![Aspect::RepeatedPrints])),
+            jit(Loss::NotTlcs(vec![Aspect::Part(Part::RepeatedPrints)])),
             "{repeated}"
         );
     }
@@ -683,7 +753,7 @@ fn a_wrong_print_of_the_rebuilt_trace_has_its_own_name() {
 fn a_report_names_the_engine_and_why_the_compiled_one_gave_up() {
     let read = |engine: serde_json::Value, attempt: serde_json::Value| {
         let report = serde_json::json!({
-            "tool": "warpspec", "exit_code": 0, "result": "ok", "cpu_backend": engine,
+            "tool": "warpspec", "version": "0.5.0", "exit_code": 0, "result": "ok", "cpu_backend": engine,
             "tier0": attempt, "prints": [], "trace": [],
         });
         of_report(0, &report.to_string(), Search::Deepening).map(|run| match run {
@@ -774,7 +844,7 @@ fn a_refused_option_list_or_a_changed_answer_to_it_fails() {
     fewer["counts"]["distinct"] = 4.into();
     assert_eq!(
         failures(Some(ran(fewer))),
-        why(Loss::NotTlcs(vec![Aspect::Counts]))
+        why(Loss::NotTlcs(vec![Aspect::Part(Part::Counts)]))
     );
     let unwritten = Ran {
         wrote: [].into(),
@@ -792,7 +862,11 @@ fn a_refused_option_list_or_a_changed_answer_to_it_fails() {
         run: refused,
         wrote: [].into(),
     };
-    assert_eq!(never.loss(&stopped), None, "the baseline refused it too");
+    assert_eq!(
+        never.loss(&stopped, &Differences::default()),
+        None,
+        "the baseline refused it too"
+    );
 }
 
 #[test]
@@ -829,7 +903,7 @@ fn evidence_without_a_mode_or_a_case_is_refused() {
 }
 
 #[test]
-fn evidence_of_another_commit_or_record_is_stale() {
+fn evidence_of_another_commit_or_row_is_stale() {
     let record = record();
     let mut evidence = kept(&record);
     evidence.commit = commit('b');
@@ -841,8 +915,13 @@ fn evidence_of_another_commit_or_record_is_stale() {
         }]
     );
     evidence.commit = commit('a');
-    evidence.record_sha256 = sha256(b"another record");
-    assert_eq!(judged(&record, &evidence), [Failure::OtherRecord]);
+    for case in ["Case", "tlc-metadir"] {
+        let mut evidence = evidence.clone();
+        evidence.rows.insert(id(case), sha256(b"another row"));
+        assert_eq!(judged(&record, &evidence), [Failure::OtherRow(id(case))]);
+        evidence.rows.remove(&id(case));
+        assert_eq!(judged(&record, &evidence), [Failure::OtherRow(id(case))]);
+    }
 }
 
 #[test]
@@ -941,6 +1020,195 @@ fn message(code: u32, severity: u8, text: &str) -> String {
     format!("@!@!@STARTMSG {code}:{severity} @!@!@\n{text}\n@!@!@ENDMSG {code} @!@!@\n")
 }
 
+/// A heading of the document, and one entry for the counts in two modes
+fn listing(fields: &str) -> Differences {
+    let text = format!(
+        "[[difference]]\ncase = \"Case\"\npart = \"counts\"\nmodes = [\"jit\", \"jit_dfid\"]\n\
+         reason = \"counts a state twice\"\n{fields}"
+    );
+    Differences::parse(&text, "# Policy\n\n## Totals\n").unwrap()
+}
+
+/// The judgement where the JIT's `pointer` was `before` in the baseline and is `now`
+fn differing(
+    (pointer, before, now): (&str, i32, i32),
+    differences: &Differences,
+    scope: Scope,
+) -> Judgement {
+    let with = |value: i32| {
+        let mut changed = answer();
+        *changed.pointer_mut(pointer).unwrap() = value.into();
+        changed
+    };
+    let mut record = record();
+    *case(&mut record).was.get_mut(Mode::Jit) = was(with(before));
+    let evidence = kept_but(&record, Mode::Jit, gave(with(now)));
+    let reviewed = Reviewed {
+        stops: &[],
+        differences,
+        open: &OpenLosses::default(),
+    };
+    let digest = record.digests().unwrap();
+    let scope = (scope, Shards::ALL);
+    judge(&record, &digest, scope, &commit('a'), &evidence, reviewed)
+}
+
+#[test]
+fn a_difference_from_tlc_passes_only_while_it_is_listed_and_unchanged() {
+    let counts = |before, now| ("/counts/generated", before, now);
+    let lost = |aspect| jit(Loss::NotTlcs(vec![aspect]));
+    let of_counts = Aspect::Part(Part::Counts);
+
+    let unlisted = differing(counts(8, 8), &Differences::default(), Scope::Engines);
+    assert_eq!(unlisted.failures, lost(of_counts));
+    assert_eq!(
+        unlisted.failures[0].to_string(),
+        "WRONG Case jit: not TLC's counts"
+    );
+
+    let listed = differing(counts(8, 8), &listing(""), Scope::Engines);
+    assert_eq!(listed.failures, []);
+    assert_eq!(
+        listed.excused[0].to_string(),
+        "DIFFERS Case jit: counts not TLC's, as listed"
+    );
+
+    let changed = differing(counts(8, 9), &listing(""), Scope::Engines);
+    assert_eq!(changed.failures, lost(of_counts));
+    let other = differing(("/counts/depth", 4, 4), &listing(""), Scope::Engines);
+    assert!(
+        other.failures.contains(&lost(Aspect::Part(Part::Depth))[0]),
+        "{other:?}"
+    );
+
+    let mut verdict = differing(("/exit", 11, 11), &listing(""), Scope::Engines);
+    verdict
+        .failures
+        .retain(|f| matches!(f, Failure::Mode { .. }));
+    assert_eq!(verdict.failures, lost(Aspect::Exit));
+}
+
+#[test]
+fn a_listed_difference_that_is_gone_fails_in_the_modes_that_ran() {
+    let gone = differing(("/counts/generated", 8, 7), &listing(""), Scope::Engines);
+    assert_eq!(
+        gone.failures,
+        [Failure::StaleDifference {
+            case: id("Case"),
+            part: Part::Counts,
+            modes: vec![Mode::Jit],
+        }]
+    );
+    assert_eq!(
+        gone.failures[0].to_string(),
+        "STALE Case: counts is TLC's now in jit; remove that from differences.toml"
+    );
+}
+
+#[test]
+fn a_release_takes_only_differences_the_document_explains() {
+    let counts = ("/counts/generated", 8, 8);
+    let only_jit = |fields: &str| {
+        let text = format!(
+            "[[difference]]\ncase = \"Case\"\npart = \"counts\"\nmodes = [\"jit\"]\n\
+             reason = \"counts a state twice\"\n{fields}"
+        );
+        Differences::parse(&text, "## Totals\n").unwrap()
+    };
+    assert_eq!(differing(counts, &only_jit(""), Scope::Full).failures, []);
+    let undocumented = differing(counts, &only_jit(""), Scope::Release).failures;
+    assert_eq!(
+        undocumented,
+        [Failure::Undocumented {
+            case: id("Case"),
+            part: Part::Counts,
+        }]
+    );
+    assert!(
+        undocumented[0]
+            .to_string()
+            .starts_with("UNDOCUMENTED Case: counts")
+    );
+    let documented = only_jit("documented = \"Totals\"");
+    assert_eq!(differing(counts, &documented, Scope::Release).failures, []);
+}
+
+#[test]
+fn the_list_has_one_reasoned_entry_for_a_part_and_none_for_a_verdict() {
+    let parse = |part: &str, modes: &str, rest: &str| {
+        let one = format!(
+            "[[difference]]\ncase = \"Case\"\npart = \"{part}\"\nmodes = [{modes}]\n{rest}\n"
+        );
+        let read = |text: &str| Differences::parse(text, "## Totals\n").map(|_| ());
+        (read(&one), read(&one.repeat(2)))
+    };
+    let reason = "reason = \"why\"";
+    let (once, twice) = parse("counts", "\"jit\"", reason);
+    assert!(once.is_ok(), "{once:?}");
+    assert_eq!(twice.unwrap_err().to_string(), "Case counts: two entries");
+    for verdict in ["exit", "failure"] {
+        assert!(parse(verdict, "\"jit\"", reason).0.is_err(), "{verdict}");
+    }
+    for (modes, rest, why) in [
+        ("", reason, "Case counts: no mode"),
+        ("\"jit\"", "reason = \" \"", "Case counts: no reason"),
+        (
+            "\"jit\"",
+            "reason = \"why\"\ndocumented = \"Nothing\"",
+            "Case counts: docs/tlc-compatibility.md has no heading \"Nothing\"",
+        ),
+    ] {
+        assert_eq!(parse("counts", modes, rest).0.unwrap_err().to_string(), why);
+    }
+    let unknown = listing("").check(|case| *case == id("Other")).unwrap_err();
+    assert_eq!(
+        unknown.to_string(),
+        "differences.toml: no case or option list Case"
+    );
+}
+
+#[test]
+fn names_initial_states_and_later_prints_are_read_from_both_tools() {
+    let tlc = |exit, severity_one: &str| {
+        let output = started() + &message(2102, 1, severity_one);
+        match of_tlc(exit, &output, Search::Breadth).unwrap() {
+            Tlc::Answered(answer) => serde_json::to_value(answer).unwrap(),
+            other => panic!("no answer: {other:?}"),
+        }
+    };
+    let place = "line 23, col 9 to line 23, col 17 of module Grid";
+    assert_eq!(
+        tlc(12, &format!("Invariant {place} is violated."))["failure"],
+        serde_json::json!({"invariant": place})
+    );
+    let clash = "Attempted to check equality\nWhile working on the initial state:\ns = {0}\n";
+    assert_eq!(tlc(75, clash)["trace"], serde_json::json!([{"s": "{0}"}]));
+
+    let read = |version: &str, prints: &[&str]| {
+        let report = serde_json::json!({
+            "tool": "warpspec", "version": version, "exit_code": 0, "result": "ok",
+            "cpu_backend": "interp", "prints": prints, "trace": [],
+            "postcondition": {"printed": ["2", "3\n4"]},
+            "stats": {"generated": 0, "distinct": 0, "depth": 0},
+        });
+        of_report(0, &report.to_string(), Search::Breadth)
+    };
+    for run in [
+        read("0.4.0", &["1"]).unwrap(),
+        read("0.5.0", &["1", "2", "3\n4"]).unwrap(),
+    ] {
+        let Run::Answered { answer, .. } = run else {
+            panic!("no answer")
+        };
+        assert_eq!(answer.prints, ["1", "2", "3", "4"]);
+        assert_eq!(answer.counts, None, "a search of no state");
+    }
+    assert!(
+        read("0.5.0", &["1"]).is_err(),
+        "a postcondition's prints are lost"
+    );
+}
+
 fn started() -> String {
     message(2219, 0, "SANY finished.")
 }
@@ -975,7 +1243,8 @@ fn tlcs_general_error_is_an_answer_only_where_the_model_raises_it() {
     let violated = message(2110, 1, "Invariant Inv is violated.") + &raised;
     assert_eq!(
         failure(read(&violated, Search::Continue)),
-        Some(answer::Failure::Invariant("Inv".to_owned()))
+        error(None),
+        "the search goes on until the error"
     );
     let crash = unexpected("java.lang.NullPointerException");
     for (output, search, said) in [
@@ -1001,6 +1270,346 @@ fn tlcs_general_error_is_an_answer_only_where_the_model_raises_it() {
                 exit: 255,
                 message: said.to_owned(),
             }
+        );
+    }
+}
+
+#[test]
+fn an_error_on_an_initial_state_is_no_violation_of_what_tlc_names_after_it() {
+    let violated = message(
+        2108,
+        1,
+        "Property P is violated by the initial state:\nx = 1\n",
+    );
+    let asked = "Attempted to access index 3.\nWhile working on the initial state:\nx = 0\n";
+    let quoted = message(
+        1000,
+        1,
+        &message(2179, 0, "The second argument of \\div is 0."),
+    );
+    for (error, trace) in [
+        (message(2102, 1, asked), serde_json::json!([{"x": "0"}])),
+        (quoted, serde_json::json!([])),
+    ] {
+        let output = started() + &error + &violated;
+        let Tlc::Answered(read) = of_tlc(255, &output, Search::Breadth).unwrap() else {
+            panic!("no answer")
+        };
+        let read = serde_json::to_value(read).unwrap();
+        assert_eq!(
+            read["failure"],
+            serde_json::json!({"error": {"invariant": null}})
+        );
+        assert_eq!(read["trace"], trace);
+    }
+}
+
+#[test]
+fn an_alias_is_read_where_it_fails_and_where_it_formats_the_state() {
+    let traced = |state: &str| {
+        let output = started()
+            + &message(2110, 1, "Invariant Inv is violated.")
+            + &message(2217, 4, &format!("1: <Initial predicate>\n{state}\n"));
+        match of_tlc(12, &output, Search::Breadth).unwrap() {
+            Tlc::Answered(answer) => answer,
+            other => panic!("no answer: {other:?}"),
+        }
+    };
+    let failing = traced(
+        r#"/\ E = "@!@!@STARTMSG 2132:0 @!@!@\nIt is FALSE:\n\"x\"\n@!@!@ENDMSG 2132 @!@!@""#,
+    );
+    let plain = traced(r#"/\ E = "It is FALSE:\n\"x\"""#);
+    assert_eq!(failing, plain);
+    let formatted = traced("x=0y=1");
+    assert_eq!(formatted.differences(&plain, Mode::Interp), []);
+    assert_eq!(
+        plain.differences(&formatted, Mode::Interp),
+        [Aspect::Part(Part::Trace)]
+    );
+}
+
+#[test]
+fn a_continued_check_of_random_values_exits_12_where_tlc_passes_over_an_invariant() {
+    let with = |exit: i32| {
+        let mut changed = answer();
+        changed["exit"] = exit.into();
+        changed["failure"] = serde_json::json!({"invariant": "Inv"});
+        serde_json::from_value::<Answer>(changed).unwrap()
+    };
+    let tlc = Tlc::Walks(vec![with(0).verdict()]);
+    assert_eq!(
+        tlc.differences(&with(12), Mode::JitContinue),
+        Some(Vec::new())
+    );
+    assert_eq!(
+        tlc.differences(&with(12), Mode::Jit),
+        Some(vec![Aspect::Exit, Aspect::Failure])
+    );
+}
+
+#[test]
+fn a_saved_build_runs_from_any_directory() {
+    let here = std::env::current_dir().unwrap();
+    let dir = tempfile::tempdir_in(&here).unwrap();
+    let [bin, out] = ["built", "out"].map(|name| dir.path().join(name));
+    std::fs::write(&bin, "a build").unwrap();
+    reuse::save(&bin, commit('a'), &out).unwrap();
+    let relative = out.strip_prefix(&here).unwrap();
+    assert_eq!(
+        reuse::saved(relative, &commit('a')).unwrap(),
+        out.join("warpspec")
+    );
+}
+
+#[test]
+fn only_the_binary_built_from_the_commit_is_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    let [bin, out] = ["built", "out"].map(|name| dir.path().join(name));
+    std::fs::write(&bin, "a build").unwrap();
+    reuse::save(&bin, commit('a'), &out).unwrap();
+    let saved = |of| reuse::saved(&out, &commit(of)).map_err(|e| e.to_string());
+    assert_eq!(saved('a'), Ok(out.join("warpspec")));
+    assert_eq!(
+        saved('b'),
+        Err(format!(
+            "the build in {} is of {}, not {}",
+            out.display(),
+            commit('a'),
+            commit('b')
+        ))
+    );
+    std::fs::write(out.join("warpspec"), "another build").unwrap();
+    assert_eq!(
+        saved('a'),
+        Err(format!(
+            "{} is not the binary that was built",
+            out.join("warpspec").display()
+        ))
+    );
+}
+
+/// A repository with what `baseline` reads of the verifier, where `file` has been changed
+fn verifier(file: Option<&str>) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let lock = "[[package]]\nname = \"xtask\"\n[[package]]\nname = \"warpspec-lir\"\n\
+                [[package]]\nname = \"serde\"\nsource = \"registry\"\n";
+    for (name, text) in [
+        ("xtask/Cargo.lock", lock),
+        ("xtask/src/main.rs", "a"),
+        ("crates/lir/lib.rs", "a"),
+        ("crates/gen/lib.rs", "a"),
+    ] {
+        let path = dir.path().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let changed = if file == Some(name) { "b" } else { "" };
+        std::fs::write(path, format!("{text}{changed}")).unwrap();
+    }
+    for args in [
+        &["init", "-q"][..],
+        &["add", "-A"],
+        &[
+            "-c",
+            "user.name=a",
+            "-c",
+            "user.email=a@b.c",
+            "commit",
+            "-qm",
+            "a",
+        ],
+    ] {
+        let status = std::process::Command::new("git")
+            .current_dir(dir.path())
+            .args(args)
+            .status();
+        assert!(status.unwrap().success());
+    }
+    dir
+}
+
+#[test]
+fn the_release_runs_again_once_anything_it_is_held_to_changes() {
+    let passed = |record: &Record, file: Option<&str>| Passed {
+        commit: commit('a'),
+        scope: Scope::Full,
+        shard: "1/4".parse().unwrap(),
+        at: Seconds(1_000),
+        inputs: reuse::Inputs::of(verifier(file).path(), record).unwrap(),
+    };
+    let before = passed(&record(), None);
+    let same = passed(&record(), Some("crates/gen/lib.rs"));
+    assert_eq!(before.stands_for(&same), Ok(()), "only the product changed");
+    let engines = Passed {
+        scope: Scope::Engines,
+        ..same.clone()
+    };
+    assert_eq!(before.stands_for(&engines), Ok(()));
+    let gpu = Passed {
+        scope: Scope::Gpu,
+        ..same.clone()
+    };
+    assert_eq!(engines.stands_for(&gpu), Ok(()));
+
+    let changed = |what: &str| Err(MustRun::Changed(vec![what.to_owned()]));
+    let mut row = record();
+    *case(&mut row).was.get_mut(Mode::Jit) = Was::NotCaptured(Limit::Time);
+    let mut spec = record();
+    (case(&mut spec).inputs).insert("Case.tla".to_owned(), sha256(b"another spec"));
+    for record in [row, spec] {
+        assert_eq!(
+            before.stands_for(&passed(&record, None)),
+            changed("the record or a model it names")
+        );
+    }
+    let gpu_only = |text: &[u8]| {
+        let mut record = gpu_cases();
+        (record.gpu_only[0].inputs).insert("Other.tla".to_owned(), sha256(text));
+        passed(&record, None)
+    };
+    assert_eq!(gpu_only(b"a").stands_for(&gpu_only(b"a")), Ok(()));
+    assert_eq!(
+        gpu_only(b"a").stands_for(&gpu_only(b"b")),
+        changed("the record or a model it names")
+    );
+    let mut other_gpu = before.clone();
+    other_gpu.inputs.gpu = match GpuBackend::HOST {
+        GpuBackend::GpuCuda => GpuBackend::GpuMetal,
+        GpuBackend::GpuMetal => GpuBackend::GpuCuda,
+    };
+    assert_eq!(
+        before.stands_for(&other_gpu),
+        changed("the GPU its program is for")
+    );
+    let mut release = record();
+    release.panel.baseline.archive_sha256 = sha256(b"another release");
+    assert_eq!(
+        before.stands_for(&passed(&release, None)),
+        changed("the previous release's archive")
+    );
+    for (file, dir) in [
+        ("xtask/src/main.rs", "xtask"),
+        ("crates/lir/lib.rs", "crates/lir"),
+    ] {
+        assert_eq!(
+            before.stands_for(&passed(&record(), Some(file))),
+            changed(dir)
+        );
+    }
+
+    for (at, want) in [
+        (1_000 + 7 * 86_400 - 1, Ok(())),
+        (1_000 + 7 * 86_400, Err(MustRun::Old)),
+        (999, Err(MustRun::Old)),
+    ] {
+        let now = Passed {
+            at: Seconds(at),
+            ..before.clone()
+        };
+        assert_eq!(before.stands_for(&now), want, "at {at}");
+    }
+    let other = Passed {
+        shard: "2/4".parse().unwrap(),
+        ..before.clone()
+    };
+    for (pass, wanted) in [(&before, &other), (&engines, &before), (&gpu, &engines)] {
+        assert_eq!(
+            pass.stands_for(wanted),
+            Err(MustRun::OtherPart {
+                scope: pass.scope,
+                shard: pass.shard
+            })
+        );
+    }
+    let missing = Passed::read(Path::new("/no/such/pass"));
+    assert!(matches!(missing, Err(MustRun::NoPass(_))));
+}
+
+#[test]
+fn a_part_without_cases_is_no_check() {
+    let part = |text: &str| text.parse::<Shards>().unwrap();
+    let record = record();
+    part("1/4").ensure_cases(&record).unwrap();
+    assert_eq!(
+        part("2/4").ensure_cases(&record).unwrap_err().to_string(),
+        "part 2/4 of the record has no case"
+    );
+}
+
+/// Each row, the panel, the lists beside them and the entries in the code agree
+#[test]
+fn check_accepts_the_record_it_ships_with() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let record = super::shipped(root).unwrap().record;
+    assert_eq!(record.rows.len(), record.panel.cases().len());
+}
+
+#[test]
+fn a_continued_search_gives_the_failure_it_exits_for() {
+    let state = |at: u32, x: u32| message(2217, 4, &format!("{at}: <Next>\nx = {x}"));
+    let failed = |code: u32, text: &str, states: String| {
+        message(code, 1, text) + &message(2121, 1, "The behavior up to this point is:") + &states
+    };
+    let output = started()
+        + &failed(2110, "Invariant A is violated.", state(1, 0))
+        + &failed(2110, "Invariant B is violated.", state(1, 0) + &state(2, 1))
+        + &failed(2114, "Deadlock reached.", state(1, 0) + &state(2, 2));
+    let read = |exit| match of_tlc(exit, &output, Search::Continue).unwrap() {
+        Tlc::Answered(answer) => {
+            let answer = serde_json::to_value(answer).unwrap();
+            (answer["failure"].clone(), answer["trace"].clone())
+        }
+        other => panic!("no answer: {other:?}"),
+    };
+    assert_eq!(
+        read(11),
+        (
+            "deadlock".into(),
+            serde_json::json!([{"x": "0"}, {"x": "2"}])
+        )
+    );
+    assert_eq!(
+        read(0),
+        (
+            serde_json::json!({"invariant": "A"}),
+            serde_json::json!([{"x": "0"}])
+        ),
+        "nothing ended the search"
+    );
+}
+
+#[test]
+fn a_continued_search_goes_on_after_an_error_where_it_exits_for_a_deadlock() {
+    let state = |x: u32| message(2217, 4, &format!("1: <Initial predicate>\nx = {x}"));
+    let output = started()
+        + &message(2280, 1, "In evaluation, the identifier x is undefined.")
+        + &state(0)
+        + &message(2114, 1, "Deadlock reached.")
+        + &state(1);
+    let failure = |exit| match of_tlc(exit, &output, Search::Continue).unwrap() {
+        Tlc::Answered(answer) => answer.failure,
+        other => panic!("no answer: {other:?}"),
+    };
+    assert_eq!(failure(11), Some(answer::Failure::Deadlock));
+    assert_eq!(
+        failure(75),
+        Some(answer::Failure::Error { invariant: None })
+    );
+}
+
+#[test]
+fn a_null_dereference_in_tlc_is_no_error_of_the_model() {
+    let output = started()
+        + &message(2105, 1, "Evaluating assumption line 10, col 8 failed.")
+        + &message(
+            2154,
+            0,
+            "Attempted to apply the operator overridden by the Java method\nCannot invoke \"tlc2.tool.IWorker.getLocalValue(int)\" because \"this.workers[i]\" is null",
+        );
+    let read = |exit| of_tlc(exit, &output, Search::Deepening).unwrap();
+    for exit in [10, 255] {
+        assert!(
+            matches!(read(exit), Tlc::NoAnswer { exit: found, .. } if found == exit),
+            "{:?}",
+            read(exit)
         );
     }
 }
@@ -1033,7 +1642,7 @@ fn both_tools_name_a_failed_postcondition_alike() {
             panic!("no answer")
         };
         let report = serde_json::json!({
-            "tool": "warpspec", "exit_code": 10, "result": "violation", "cpu_backend": "interp",
+            "tool": "warpspec", "version": "0.5.0", "exit_code": 10, "result": "violation", "cpu_backend": "interp",
             "violation": {"kind": kind, "property": "Post"}, "prints": [], "trace": [],
         });
         let Run::Answered { answer, .. } =
@@ -1090,16 +1699,110 @@ fn every_regression_and_effect_model_has_a_case() {
 }
 
 #[test]
+fn a_model_no_gpu_is_asked_about_has_a_reason_and_is_listed_once() {
+    let panel = record().panel;
+    let parse = |models: &[(&str, &str)]| {
+        let models = (models.iter())
+            .map(|(cfg, reason)| {
+                format!(
+                    "[[not_asked]]\ncfg = {cfg:?}\nbaseline = \"stopped\"\nreason = {reason:?}\n"
+                )
+            })
+            .collect::<String>();
+        let case = "[[case]]\nid = \"Gpu\"\nspec = \"specs/Gpu.tla\"\ncfg = \"Gpu\"\n";
+        super::record::GpuCases::parse(&format!("{case}{models}"), &panel)
+            .map(|listed| listed.not_asked.len())
+            .map_err(|e| e.to_string())
+    };
+    let slow = ("specs/Slow.cfg", "a minute of startup");
+    assert_eq!(parse(&[slow]), Ok(1));
+    assert_eq!(
+        parse(&[("specs/Slow.cfg", " ")]),
+        Err("specs/Slow.cfg: no reason".to_owned())
+    );
+    for (models, name) in [
+        (&[slow, slow][..], "specs/Slow.cfg"),
+        (&[("specs/Gpu.cfg", "asked above")], "specs/Gpu.cfg"),
+    ] {
+        assert_eq!(
+            parse(models),
+            Err(format!("{name} is asked about, or listed twice"))
+        );
+    }
+}
+
+#[test]
+fn a_slow_case_is_a_case_like_any_other_with_a_reason() {
+    let panel = record().panel;
+    let parse = |id: &str, reason: &str| {
+        let slow = format!(
+            "[[slow]]\nreason = {reason:?}\ncase = {{ id = {id:?}, spec = \"specs/Slow.tla\", cfg = \"Slow\" }}\n"
+        );
+        let case = "[[case]]\nid = \"Gpu\"\nspec = \"specs/Gpu.tla\"\ncfg = \"Gpu\"\n";
+        super::record::GpuCases::parse(&format!("{case}{slow}"), &panel)
+            .map(|listed| listed.cases().map(|case| case.id.to_string()).collect())
+            .map_err(|e| e.to_string())
+    };
+    let both: Result<Vec<_>, _> = Ok(["Gpu", "Slow"].map(str::to_owned).to_vec());
+    assert_eq!(parse("Slow", "minutes of generation"), both);
+    assert_eq!(parse("Slow", ""), Err("Slow: no reason".to_owned()));
+    assert_eq!(
+        parse("Gpu", "minutes"),
+        Err("case Gpu is listed twice".to_owned())
+    );
+
+    let mut record = gpu_cases();
+    record.gpu_only[0].baseline = AskBaseline::Once;
+    let slow = |case| record.is_slow(&id(case));
+    assert_eq!(["Case", "Other", "Refused"].map(slow), [false, true, false]);
+}
+
+#[test]
+fn every_model_of_specs_is_asked_of_the_gpu() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let panel = Panel::load(root).unwrap();
+    let gpu_only = super::record::GpuCases::load(root, &panel).unwrap();
+    let cases: BTreeSet<_> = (panel.cases().iter().chain(gpu_only.cases()))
+        .map(Case::cfg_path)
+        .collect();
+    // one is for a module of the corpus, and several modules share each of the others
+    let no_module_beside = [
+        "specs/bench/EWD840_N7.cfg",
+        "specs/completion/fixtures/Check.cfg",
+        "specs/completion/fixtures/Fair.cfg",
+        "specs/completion/fixtures/Scale.cfg",
+    ];
+    let mut open = vec![root.join("specs")];
+    let mut missing = BTreeSet::new();
+    while let Some(dir) = open.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.strip_prefix(root).unwrap();
+            if path.is_dir() {
+                open.push(path);
+            } else if path.extension().is_some_and(|e| e == "cfg") && !cases.contains(name) {
+                missing.insert(name.to_str().unwrap().to_owned());
+            }
+        }
+    }
+    assert_eq!(missing, no_module_beside.map(str::to_owned).into());
+}
+
+#[test]
 fn the_engines_scope_judges_its_four_modes_and_names_the_rest() {
     let record = record();
     let in_scope = |evidence: &Evidence| {
         judge(
             &record,
-            &record.digest().unwrap(),
+            &record.digests().unwrap(),
             (Scope::Engines, Shards::ALL),
             &commit('a'),
             evidence,
-            &[],
+            Reviewed {
+                stops: &[],
+                differences: &Differences::default(),
+                open: &OpenLosses::default(),
+            },
         )
         .failures
     };
@@ -1156,6 +1859,1014 @@ fn a_run_cut_short_is_not_captured_and_never_an_answer_or_a_stop() {
     );
     assert_eq!(
         stops.excused[0].to_string(),
-        "EXCUSED Case jit: stops where the baseline ran out of time"
+        "EXCUSED Case jit: no answer, where the baseline ran out of time"
     );
+}
+
+#[test]
+fn a_search_tlc_did_not_finish_is_not_run_and_one_only_the_baseline_did_not_is() {
+    let mut record = record();
+    *case(&mut record).was.get_mut(Mode::JitContinue) = Was::NotCaptured(Limit::Time);
+    let cut = kept_but(&record, Mode::JitContinue, Run::CutOff(Limit::Time));
+    let verdict = judgement(&record, &cut);
+    assert_eq!(verdict.failures, []);
+    assert_eq!(
+        verdict.excused,
+        [Excused {
+            case: id("Case"),
+            mode: Mode::JitContinue,
+            why: Excuse::NotCaptured(Limit::Time),
+        }]
+    );
+
+    case(&mut record).tlc.r#continue = Tlc::NotCaptured(Limit::Time);
+    *case(&mut record).was.get_mut(Mode::JitContinue) = was(answer());
+    let row = &record.rows[&id("Case")];
+    let left_out: Vec<_> = (Mode::ALL.iter().copied())
+        .filter(|mode| !row.modes(Scope::Full).any(|run| run == *mode))
+        .collect();
+    assert_eq!(left_out, [Mode::AutoContinue, Mode::JitContinue]);
+    let mut evidence = kept(&record);
+    evidence
+        .runs
+        .get_mut(&id("Case"))
+        .unwrap()
+        .remove(&Mode::JitContinue);
+    assert_eq!(judged(&record, &evidence), []);
+}
+
+#[test]
+fn a_recorded_message_does_not_name_the_random_directory_of_its_run() {
+    let said = "no operator F (at /tmp/.tmpAb12/M.tla:6:9), in /tmp/other/M.tla";
+    assert_eq!(
+        without_dir(said, Path::new("/tmp/.tmpAb12")),
+        "no operator F (at M.tla:6:9), in /tmp/other/M.tla"
+    );
+}
+
+/// The list written for `failures`, read back, and the failures it may not have
+fn listed(failures: Vec<Failure>) -> (OpenLosses, Vec<Failure>) {
+    let (open, others) =
+        OpenLosses::of(failures, &record(), &OpenLosses::default(), |_| true).unwrap();
+    assert_eq!(OpenLosses::parse(&open.text().unwrap()).unwrap(), open);
+    (open, others)
+}
+
+/// A list with the JIT's stop on the case
+fn jit_stop_listed() -> OpenLosses {
+    let (open, others) = listed(with_jit(stop()));
+    assert_eq!(others, []);
+    open
+}
+
+/// The judgement where the JIT gives `run` and `open` is the list of open losses
+fn with_open(run: Run, open: &OpenLosses, scope: Scope) -> Judgement {
+    let record = record();
+    judge(
+        &record,
+        &record.digests().unwrap(),
+        (scope, Shards::ALL),
+        &commit('a'),
+        &kept_but(&record, Mode::Jit, run),
+        Reviewed {
+            stops: &[],
+            differences: &Differences::default(),
+            open,
+        },
+    )
+}
+
+#[test]
+fn an_open_loss_passes_only_while_the_build_gives_what_the_list_says() {
+    let open = jit_stop_listed();
+    let checked = |run| with_open(run, &open, Scope::Engines);
+    let listed = checked(stop());
+    assert_eq!((listed.failures, listed.open), (vec![], 1));
+
+    let other_stop = Run::Stopped {
+        kind: "encoding_overflow".to_owned(),
+        message: "a value left its room".to_owned(),
+    };
+    let failures = checked(other_stop).failures;
+    assert_eq!(failures.len(), 1);
+    assert_eq!(
+        failures[0].to_string(),
+        "STALE Case jit: open-losses.toml says stop generation:unsupported, and the build gives \
+         stop encoding_overflow"
+    );
+
+    let failures = checked(gave(answer())).failures;
+    assert_eq!(failures.len(), 1);
+    assert_eq!(
+        failures[0].to_string(),
+        "STALE Case jit: not lost any more; remove it from open-losses.toml"
+    );
+
+    let mut wrong = answer();
+    wrong["counts"]["distinct"] = 4.into();
+    assert_eq!(
+        checked(gave(wrong)).failures,
+        jit(Loss::NotTlcs(vec![Aspect::Part(Part::Counts)]))
+    );
+    assert_eq!(
+        checked(Run::CutOff(Limit::Time)).failures,
+        jit(Loss::CutOff(Limit::Time))
+    );
+}
+
+#[test]
+fn a_loss_the_list_does_not_have_fails() {
+    let record = record();
+    let mut evidence = kept_but(&record, Mode::Jit, stop());
+    let runs = evidence.runs.get_mut(&id("Case")).unwrap();
+    runs.insert(Mode::JitCompact, stop());
+    let failures = judge(
+        &record,
+        &record.digests().unwrap(),
+        (Scope::Full, Shards::ALL),
+        &commit('a'),
+        &evidence,
+        Reviewed {
+            stops: &[],
+            differences: &Differences::default(),
+            open: &jit_stop_listed(),
+        },
+    )
+    .failures;
+    assert_eq!(failures.len(), 1);
+    assert!(
+        failures[0]
+            .to_string()
+            .starts_with("LOST Case jit-compact: "),
+        "{}",
+        failures[0]
+    );
+}
+
+#[test]
+fn a_release_accepts_no_open_loss() {
+    let judged = with_open(stop(), &jit_stop_listed(), Scope::Release);
+    let lines: Vec<_> = judged.failures.iter().map(ToString::to_string).collect();
+    assert_eq!(
+        lines,
+        [
+            "LOST Case jit: the baseline answered, now stopped (generation:unsupported): \
+             unsupported effect",
+            "OPEN open-losses.toml: a release keeps every answer, and 1 are lost",
+        ]
+    );
+    let kept = with_open(gave(answer()), &OpenLosses::default(), Scope::Release);
+    assert_eq!(kept.failures, []);
+}
+
+#[test]
+fn only_a_lost_answer_can_be_written_as_an_open_loss() {
+    for wrong in [
+        Loss::NotTlcs(vec![Aspect::Part(Part::Prints)]),
+        Loss::NotTheBaselines(vec![Aspect::Exit]),
+        Loss::TlcsWrongAnswer(TlcBug::ViewLiveness),
+        Loss::CutOff(Limit::Memory),
+        Loss::NoReport("no JSON report".to_owned()),
+    ] {
+        let (open, others) = listed(jit(wrong.clone()));
+        assert_eq!((open, others), (OpenLosses::default(), jit(wrong)));
+    }
+    let entry = |gives: &str| {
+        format!(
+            "[[loss]]\ncase = \"Case\"\nmodes = [\"jit\"]\ntlc = \"exit 0\"\ntlc_revision = \"a\"\n\
+             given_by = \"v0.4.0\"\ngives = {gives:?}\nowner = \"nobody\"\nreason = \"why\"\n"
+        )
+    };
+    assert!(OpenLosses::parse(&entry("stop generation:unsupported")).is_ok());
+    assert!(OpenLosses::parse(&entry("wrong counts")).is_err());
+    for (has, lacks) in [
+        ("tlc = \"exit 0\"\n", ""),
+        ("tlc_revision = \"a\"\n", ""),
+        ("given_by = \"v0.4.0\"\n", ""),
+        ("owner = \"nobody\"\n", ""),
+        ("owner = \"nobody\"", "owner = \"\""),
+        ("owner = \"nobody\"", "owner = \"one of us\""),
+    ] {
+        let text = entry("stop a").replace(has, lacks);
+        assert!(OpenLosses::parse(&text).is_err(), "{text}");
+    }
+    let twice = entry("stop a") + &entry("stop b");
+    assert!(
+        OpenLosses::parse(&twice).is_err(),
+        "one answer, two entries"
+    );
+
+    let lost = vec![
+        Failure::Mode {
+            case: id("Case"),
+            mode: Mode::AutoCompact,
+            why: Loss::NoLongerCompiled(Fallback {
+                kind: Some("declined".to_owned()),
+                reason: "\n  an effect\nand more".to_owned(),
+            }),
+        },
+        Failure::Options {
+            list: id("tlc-metadir"),
+            why: Loss::NotWritten(vec!["a.dot".to_owned(), "b.json".to_owned()]),
+        },
+    ];
+    let (open, _) = listed(lost.clone());
+    let text = open.text().unwrap();
+    let gives = "gives = \"interpreter declined\"\nowner = \"nobody\"\nreason = \"an effect\"";
+    assert!(text.contains(gives), "{text}");
+    let mut failures = lost;
+    let taken = open.settle(&mut failures, |_| true);
+    assert_eq!((taken, failures), (2, vec![]));
+}
+
+#[test]
+fn an_open_loss_names_the_answer_the_record_has() {
+    let open = jit_stop_listed();
+    let text = open.text().unwrap();
+    open.check(&record()).unwrap();
+    let named = "tlc = \"exit 12, invariant Inv, 7 generated, 5 distinct, depth 3\"\n\
+                 tlc_revision = \"faafd1753\"\ngiven_by = \"v0.4.0\"\n";
+    assert!(text.contains(named), "{text}");
+    for (is, other) in [
+        ("exit 12", "exit 0"),
+        ("faafd1753", "another"),
+        ("v0.4.0", "v0.3.0"),
+    ] {
+        let edited = OpenLosses::parse(&text.replacen(is, other, 1)).unwrap();
+        let refused = edited.check(&record()).unwrap_err().to_string();
+        assert!(
+            refused.contains("Case jit names another answer"),
+            "{refused}"
+        );
+    }
+    for gone in [text.replace("\"Case\"", "\"Other\""), {
+        text.replace("modes = [\"jit\"]\n", "")
+    }] {
+        let refused = OpenLosses::parse(&gone).unwrap().check(&record());
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains("the record has no"), "{refused}");
+    }
+}
+
+#[test]
+fn a_branch_owns_the_open_losses_its_build_gives_back() {
+    let cell = |mode| Cell::Case(id("Case"), mode);
+    let mut lost = with_jit(stop());
+    lost.extend(lost.clone().into_iter().map(|failure| match failure {
+        Failure::Mode { case, why, .. } => Failure::Mode {
+            case,
+            mode: Mode::JitCompact,
+            why,
+        },
+        other => other,
+    }));
+    let (mut open, _) = listed(lost.clone());
+    assert_eq!((open.len(), open.without_owner()), (2, 2));
+    let back = open_losses::kept(
+        open.cells().cloned(),
+        &jit(Loss::NotTlcs(vec![Aspect::Exit])),
+    );
+    assert_eq!(
+        back,
+        [cell(Mode::JitCompact)].into(),
+        "a wrong answer is not back"
+    );
+
+    assert_eq!(open.claim("fix/one", &back).unwrap(), 1);
+    assert_eq!(open.without_owner(), 1);
+    let both = [cell(Mode::Jit), cell(Mode::JitCompact)].into();
+    assert_eq!(open.claim("fix/two", &both).unwrap(), 1, "one has an owner");
+    assert_eq!(open.without_owner(), 0);
+    let (again, _) = OpenLosses::of(lost, &record(), &open, |_| true).unwrap();
+    assert_eq!(again, open, "a new list keeps the owners");
+    assert_eq!(open.claim("fix/one", &[].into()).unwrap(), 0);
+    assert_eq!(open.without_owner(), 1, "the branch lost it again");
+    for refused in ["", "nobody", "two words"] {
+        assert!(open.claim(refused, &both).is_err());
+    }
+}
+
+#[test]
+fn a_run_for_a_changed_row_replaces_the_older_one() {
+    let record = record();
+    let digests = record.digests().unwrap();
+    let newer = kept(&record);
+    let mut older = kept_but(&record, Mode::Jit, stop());
+    older.rows.insert(id("Case"), sha256(b"the old row"));
+    older.options.clear();
+    older.rows.remove(&id("tlc-metadir"));
+    for (mut first, second) in [
+        (older.clone(), newer.clone()),
+        (newer.clone(), older.clone()),
+    ] {
+        first.join(second, &digests).unwrap();
+        assert_eq!(judged(&record, &first), []);
+    }
+    let twice = newer.clone().join(newer.clone(), &digests).unwrap_err();
+    assert!(twice.to_string().starts_with("two parts have "), "{twice}");
+    let mut other = older;
+    other.commit = commit('b');
+    assert!(newer.clone().join(other, &digests).is_err());
+}
+
+#[test]
+fn an_open_loss_is_added_only_with_an_entry() {
+    let none = OpenLosses::default();
+    let open = jit_stop_listed();
+    let allow = |mode, reason: &str| OpenLoss {
+        case: id("Case"),
+        modes: [Place::Mode(mode)].into(),
+        reason: reason.to_owned(),
+    };
+    let added = vec!["ADDED Case jit to open-losses.toml".to_owned()];
+    assert_eq!(history::added(&none, &open, &[]), added);
+    for refused in [allow(Mode::JitCompact, "why"), allow(Mode::Jit, " ")] {
+        assert_eq!(history::added(&none, &open, &[refused]), added);
+    }
+    let allowed = allow(Mode::Jit, "a wrong answer became a stop");
+    assert_eq!(
+        history::added(&none, &open, &[allowed]),
+        Vec::<String>::new()
+    );
+    assert_eq!(history::added(&open, &open, &[]), Vec::<String>::new());
+    assert_eq!(history::added(&open, &none, &[]), Vec::<String>::new());
+}
+
+fn refused(kind: &str) -> Said {
+    Said::Refused {
+        kind: kind.to_owned(),
+        reason: "a handle".to_owned(),
+    }
+}
+
+fn settled(result: &str) -> Said {
+    Said::Settled {
+        result: result.to_owned(),
+    }
+}
+
+/// The record with three cases, of which the baseline's GPUs took the first two. Only the first
+/// is searched too
+fn gpu_cases() -> Record {
+    let mut record = record();
+    let case = record.rows[&id("Case")].case.clone();
+    record.gpu_only = ["Other", "Refused"]
+        .map(|name| GpuOnly {
+            case: Case {
+                id: id(name),
+                ..case.clone()
+            },
+            baseline: AskBaseline::EachTime,
+            inputs: [].into(),
+        })
+        .into();
+    record.gpu = gpu_record(&[
+        ("Case", "eligible", "eligible"),
+        ("Other", "eligible", "eligible"),
+        ("Refused", "refused", "stopped"),
+    ]);
+    record
+}
+
+/// What a build says of [`gpu_cases`] that loses nothing
+fn taken() -> [(&'static str, Said); 3] {
+    [
+        ("Case", Said::Eligible),
+        ("Other", Said::Eligible),
+        ("Refused", refused("cpu_only_builtin")),
+    ]
+}
+
+/// The judgement where CUDA's answer on `Case` is `now`, and Metal loses nothing
+fn with_gpu(now: Said, scope: Scope, open: &OpenLosses) -> Vec<String> {
+    let record = gpu_cases();
+    let evidence = Evidence {
+        runs: [].into(),
+        options: [].into(),
+        gpu: gpus(
+            &[
+                ("Case", now),
+                ("Other", Said::Eligible),
+                ("Refused", refused("cpu_only_builtin")),
+            ],
+            &taken(),
+        ),
+        ..kept(&record)
+    };
+    gpu_lines(&record, &evidence, scope, open)
+}
+
+fn gpu_lines(record: &Record, evidence: &Evidence, scope: Scope, open: &OpenLosses) -> Vec<String> {
+    let judged = judge(
+        record,
+        &record.digests().unwrap(),
+        (scope, Shards::ALL),
+        &commit('a'),
+        evidence,
+        Reviewed {
+            stops: &[],
+            differences: &Differences::default(),
+            open,
+        },
+    );
+    judged.failures.iter().map(ToString::to_string).collect()
+}
+
+fn gpu_open(gives: &str, modes: &str) -> OpenLosses {
+    let text = format!(
+        "[[loss]]\ncase = \"Case\"\nmodes = [{modes}]\ngiven_by = \"v0.4.0\"\ngives = {gives:?}\nowner = \"nobody\"\nreason = \"why\"\n"
+    );
+    OpenLosses::parse(&text).unwrap()
+}
+
+#[test]
+fn a_case_the_gpu_no_longer_takes_is_named() {
+    let none = OpenLosses::default();
+    let now = |said| with_gpu(said, Scope::Gpu, &none);
+    assert_eq!(now(Said::Eligible), [""; 0]);
+    assert_eq!(
+        now(refused("interned_handle")),
+        ["LOST Case gpu-cuda: the baseline took it, now refused (interned_handle): a handle"]
+    );
+    let stopped = Said::Stopped {
+        kind: "generation".to_owned(),
+        message: "no".to_owned(),
+    };
+    assert_eq!(
+        now(stopped),
+        ["LOST Case gpu-cuda: the baseline took it, now stopped (generation): no"]
+    );
+    assert_eq!(
+        now(settled("ok")),
+        [
+            "LOST Case gpu-cuda: the baseline took it, now settled at startup (ok), so no model is compiled"
+        ]
+    );
+    let detail = "exit 101".to_owned();
+    assert_eq!(
+        now(Said::NoReport { detail }),
+        ["BROKEN Case gpu-cuda: no readable report: exit 101"]
+    );
+
+    let record = gpu_cases();
+    let metal = [
+        ("Case", Said::Eligible),
+        ("Other", refused("interned_handle")),
+        ("Refused", Said::Eligible),
+    ];
+    let evidence = Evidence {
+        gpu: gpus(&taken(), &metal),
+        ..kept(&record)
+    };
+    assert_eq!(
+        gpu_lines(&record, &evidence, Scope::Gpu, &none),
+        ["LOST Other gpu-metal: the baseline took it, now refused (interned_handle): a handle"]
+    );
+}
+
+#[test]
+fn a_case_that_was_not_asked_about_fails() {
+    let record = gpu_cases();
+    let mut evidence = Evidence {
+        runs: [].into(),
+        options: [].into(),
+        gpu: gpus(
+            &[("Case", Said::Eligible), ("Stray", Said::Eligible)],
+            &taken(),
+        ),
+        ..kept(&record)
+    };
+    let none = OpenLosses::default();
+    let lines = |evidence: &_| gpu_lines(&record, evidence, Scope::Gpu, &none);
+    assert_eq!(
+        lines(&evidence),
+        [
+            "MISSING Other gpu-cuda: not asked",
+            "MISSING Refused gpu-cuda: not asked",
+            "UNKNOWN Stray: not in the record",
+        ]
+    );
+    evidence.gpu = said(&taken());
+    evidence.gpu.remove(&GpuBackend::GpuMetal);
+    assert_eq!(
+        lines(&evidence),
+        ["Case", "Other", "Refused"].map(|case| format!("MISSING {case} gpu-metal: not asked"))
+    );
+}
+
+#[test]
+fn a_gpu_loss_passes_only_while_it_is_listed_and_unchanged() {
+    let open = gpu_open("refused interned_handle", r#""gpu_cuda""#);
+    let now = |said| with_gpu(said, Scope::Gpu, &open);
+    assert_eq!(now(refused("interned_handle")), [""; 0]);
+    assert_eq!(
+        now(refused("state_width")),
+        [
+            "STALE Case gpu-cuda: open-losses.toml says refused interned_handle, and the build gives refused state_width"
+        ]
+    );
+    assert_eq!(
+        now(Said::Eligible),
+        ["STALE Case gpu-cuda: not lost any more; remove it from open-losses.toml"]
+    );
+    let broken = now(Said::NoReport {
+        detail: "exit 101".to_owned(),
+    });
+    assert!(broken[0].starts_with("BROKEN Case gpu-cuda"), "{broken:?}");
+    let listed = gpu_open("settled ok", r#""gpu_cuda""#);
+    let settled = |result| with_gpu(settled(result), Scope::Gpu, &listed);
+    assert_eq!(settled("ok"), [""; 0]);
+    assert_eq!(
+        settled("error"),
+        [
+            "STALE Case gpu-cuda: open-losses.toml says settled ok, and the build gives settled error"
+        ]
+    );
+
+    let record = gpu_cases();
+    let mut evidence = kept(&record);
+    let mut cuda = taken();
+    cuda[0].1 = refused("interned_handle");
+    evidence.gpu = gpus(&cuda, &taken());
+    assert_eq!(
+        gpu_lines(&record, &evidence, Scope::Release, &open),
+        [
+            "LOST Case gpu-cuda: the baseline took it, now refused (interned_handle): a handle",
+            "OPEN open-losses.toml: a release keeps every answer, and 1 are lost",
+        ]
+    );
+}
+
+fn false_yes(case: &str, on: &[GpuBackend], gave: GpuGave) -> FalseYes {
+    FalseYes {
+        case: id(case),
+        on: on.iter().copied().collect(),
+        gave,
+        reason: "its search stopped".to_owned(),
+    }
+}
+
+#[test]
+fn a_false_yes_is_no_loss_on_the_gpu_it_was_seen_on_and_is_not_restored_unseen() {
+    let mut record = gpu_cases();
+    record.false_yes = vec![false_yes("Case", &[GpuBackend::GpuCuda], GpuGave::NoAnswer)];
+    let none = OpenLosses::default();
+    let lines = |on_both: Said, scope| {
+        let said = [
+            ("Case", on_both),
+            ("Other", Said::Eligible),
+            ("Refused", refused("cpu_only_builtin")),
+        ];
+        let evidence = Evidence {
+            gpu: gpus(&said, &said),
+            ..kept(&record)
+        };
+        gpu_lines(&record, &evidence, scope, &none)
+    };
+    for scope in [Scope::Gpu, Scope::Release] {
+        assert_eq!(
+            lines(refused("interned_handle"), scope),
+            ["LOST Case gpu-metal: the baseline took it, now refused (interned_handle): a handle"]
+        );
+        assert_eq!(
+            lines(Said::Eligible, scope),
+            [
+                "TAKEN Case gpu-cuda: the baseline took it and its search gave no answer; compare \
+                 the build's search with TLC and remove Case from false_yes of gpu-cases.toml"
+            ]
+        );
+    }
+    let detail = "exit 101".to_owned();
+    assert_eq!(
+        lines(Said::NoReport { detail }, Scope::Gpu),
+        [
+            "BROKEN Case gpu-cuda: no readable report: exit 101",
+            "BROKEN Case gpu-metal: no readable report: exit 101"
+        ]
+    );
+}
+
+#[test]
+fn a_false_yes_names_a_case_the_baseline_took_there_once() {
+    let record = gpu_record(&[
+        ("Case", "eligible", "not_asked"),
+        ("Refused", "refused", "eligible"),
+    ]);
+    let check = |listed: &[FalseYes]| {
+        let checked = record.check_false_yes(listed);
+        checked.map_err(|e| e.to_string())
+    };
+    let case = |on: &[GpuBackend]| false_yes("Case", on, GpuGave::WrongAnswer);
+    let cuda = case(&[GpuBackend::GpuCuda]);
+    assert_eq!(check(std::slice::from_ref(&cuda)), Ok(()));
+    let silent = FalseYes {
+        reason: " ".to_owned(),
+        ..cuda.clone()
+    };
+    for (listed, error) in [
+        (vec![silent], "false yes of Case: no reason"),
+        (vec![case(&[])], "false yes of Case: on no GPU"),
+        (vec![cuda.clone(), cuda], "false yes of Case: listed twice"),
+        (
+            vec![case(&GpuBackend::ALL)],
+            "false yes of Case: the baseline did not take it on gpu-metal",
+        ),
+        (
+            vec![false_yes("Refused", &GpuBackend::ALL, GpuGave::NoAnswer)],
+            "false yes of Refused: the baseline did not take it on gpu-cuda",
+        ),
+        (
+            vec![false_yes("Gone", &[GpuBackend::GpuCuda], GpuGave::NoAnswer)],
+            "false yes of Gone: the baseline did not take it on gpu-cuda",
+        ),
+    ] {
+        assert_eq!(check(&listed), Err(error.to_owned()));
+    }
+}
+
+#[test]
+fn the_gpu_record_has_every_case_once() {
+    let twice = gpu_json(&[
+        ("Case", "eligible", "eligible"),
+        ("Case", "refused", "eligible"),
+    ]);
+    let error = GpuRecord::parse(&twice).unwrap_err().to_string();
+    assert_eq!(error, "gpu.json has Case twice");
+    for unknown in ["taken", ""] {
+        assert!(GpuRecord::parse(&gpu_json(&[("Case", unknown, "eligible")])).is_err());
+    }
+
+    let one = gpu_record(&[("Case", "eligible", "eligible")]);
+    let baseline = record().panel.baseline;
+    let check = |cases: &[&str]| {
+        let cases: Vec<_> = cases.iter().map(|case| id(case)).collect();
+        let checked = one.check(&baseline, cases.iter());
+        checked.map_err(|e| e.to_string())
+    };
+    assert_eq!(check(&["Case"]), Ok(()));
+    assert_eq!(
+        check(&["Case", "Other"]),
+        Err("gpu.json has no Other".to_owned())
+    );
+    assert_eq!(
+        check(&[]),
+        Err("gpu.json has Case, which is no case".to_owned())
+    );
+    let other = Baseline {
+        version: "0.5.0".to_owned(),
+        ..baseline
+    };
+    assert!(one.check(&other, [id("Case")].iter()).is_err());
+}
+
+#[test]
+fn a_case_without_a_metal_answer_is_refused_by_a_release_alone() {
+    let mut record = gpu_cases();
+    record.gpu = gpu_record(&[
+        ("Case", "eligible", "eligible"),
+        ("Other", "eligible", "not_asked"),
+        ("Refused", "refused", "stopped"),
+    ]);
+    let unknown: Vec<_> = super::judge::metal_unknown(&record, Shards::ALL).collect();
+    assert_eq!(unknown, [&id("Other")]);
+    let evidence = Evidence {
+        gpu: said(&taken()),
+        ..kept(&record)
+    };
+    let none = OpenLosses::default();
+    let lines = |scope| gpu_lines(&record, &evidence, scope, &none);
+    for scope in [Scope::Gpu, Scope::Engines, Scope::Full] {
+        assert_eq!(lines(scope), [""; 0]);
+    }
+    assert_eq!(
+        lines(Scope::Release),
+        ["UNASKED Other gpu-metal: the baseline was not asked, so a loss would not be seen"]
+    );
+    assert!(GpuRecord::parse(&gpu_json(&[("Case", "not_asked", "eligible")])).is_err());
+}
+
+#[test]
+fn answers_of_the_release_are_added_and_never_replaced() {
+    let column = |backend, program: &[u8], was: &[(&str, GpuWas)]| Column {
+        version: "0.4.0".to_owned(),
+        commit: commit('4'),
+        backend,
+        binary_sha256: sha256(program),
+        was: was.iter().map(|(case, was)| (id(case), *was)).collect(),
+    };
+    let (cuda, metal) = (GpuBackend::GpuCuda, GpuBackend::GpuMetal);
+    let mut record = gpu_record(&[("Case", "eligible", "refused")]);
+    let add = |record: &mut GpuRecord, column| record.add(column).map_err(|e| e.to_string());
+
+    let early = column(metal, b"program", &[("New", GpuWas::Refused)]);
+    assert_eq!(
+        add(&mut record, early),
+        Err("gpu.json has no New to add a Metal answer to".to_owned())
+    );
+    let new = column(cuda, b"program", &[("New", GpuWas::Eligible)]);
+    assert_eq!(add(&mut record, new), Ok(()));
+    let waiting = [
+        ("Case", "eligible", "refused"),
+        ("New", "eligible", "not_asked"),
+    ];
+    assert_eq!(record, gpu_record(&waiting));
+    let macs = column(
+        metal,
+        b"program",
+        &[("Case", GpuWas::Refused), ("New", GpuWas::Stopped)],
+    );
+    assert_eq!(add(&mut record, macs), Ok(()));
+    let done = [
+        ("Case", "eligible", "refused"),
+        ("New", "eligible", "stopped"),
+    ];
+    assert_eq!(record, gpu_record(&done));
+    let other = column(metal, b"program", &[("New", GpuWas::Eligible)]);
+    assert_eq!(
+        add(&mut record, other),
+        Err("gpu.json says Stopped of New on gpu-metal, not Eligible".to_owned())
+    );
+    let build = column(cuda, b"another", &[("Case", GpuWas::Eligible)]);
+    assert!(add(&mut record, build).is_err());
+    assert_eq!(record, gpu_record(&done));
+
+    let problems = |was: &[_], now: &[_]| {
+        history::gpu_problems(&gpu_json(was), Some(&gpu_json(now)), None).unwrap()
+    };
+    assert_eq!(problems(&waiting, &done), [""; 0]);
+    assert_eq!(problems(&done, &waiting).len(), 1);
+}
+
+#[test]
+fn what_the_release_took_changes_only_with_an_entry() {
+    let was = gpu_json(&[("Case", "eligible", "eligible")]);
+    let more = gpu_json(&[
+        ("Case", "eligible", "eligible"),
+        ("New", "refused", "refused"),
+    ]);
+    let flipped = gpu_json(&[("Case", "eligible", "refused")]);
+    let gone = gpu_json(&[("New", "refused", "refused")]);
+    let problems = |now: &str, excuse: Option<&GpuChange>| {
+        history::gpu_problems(&was, Some(now), excuse).unwrap()
+    };
+    assert_eq!(problems(&more, None), [""; 0]);
+    for now in [&flipped, &gone] {
+        let found = problems(now, None);
+        assert_eq!(found.len(), 1);
+        assert!(
+            found[0].starts_with("CHANGED Case in gpu.json"),
+            "{found:?}"
+        );
+    }
+    assert_eq!(
+        history::gpu_problems(&was, None, None).unwrap(),
+        ["REMOVED gpu.json"]
+    );
+    let excuse = |digest, reason: &str| GpuChange {
+        sha256: digest,
+        reason: reason.to_owned(),
+    };
+    let right = sha256(flipped.as_bytes());
+    assert_eq!(
+        problems(&flipped, Some(&excuse(right.clone(), "why"))),
+        [""; 0]
+    );
+    assert_eq!(problems(&flipped, Some(&excuse(right, " "))).len(), 1);
+    assert_eq!(
+        problems(&flipped, Some(&excuse(sha256(b"other"), "why"))).len(),
+        1
+    );
+}
+
+#[test]
+fn the_products_own_report_is_read_and_nothing_else() {
+    let blocker = serde_json::json!({"kind": "interned_handle", "reason": "a handle"});
+    let report = |backend: &str, eligible: bool, blockers: &[&serde_json::Value]| {
+        serde_json::json!({
+            "tool": "warpspec", "kind": "gpu_report", "backend": backend, "eligible": eligible, "blockers": blockers,
+            "notes": ["refused"],
+        })
+        .to_string()
+    };
+    let ended = |result: &str, exit: i32, error: serde_json::Value| {
+        serde_json::json!({
+            "tool": "warpspec", "result": result, "exit_code": exit, "error": error,
+        })
+        .to_string()
+    };
+    let read = |exit, text: &str| gpu::of_report(GpuBackend::GpuCuda, exit, text).ok();
+    assert_eq!(read(0, &report("cuda", true, &[])), Some(Said::Eligible));
+    assert_eq!(
+        read(0, &report("cuda", false, &[&blocker])),
+        Some(refused("interned_handle"))
+    );
+    for (exit, text) in [
+        (0, report("metal", true, &[])),
+        (1, report("cuda", true, &[])),
+        (0, report("cuda", true, &[&blocker])),
+        (0, report("cuda", false, &[])),
+        (0, "refused".to_owned()),
+        (0, "{}".to_owned()),
+        (1, ended("stopped", 1, serde_json::Value::Null)),
+        (1, ended("unknown", 1, serde_json::Value::Null)),
+        (0, ended("error", 75, serde_json::Value::Null)),
+    ] {
+        assert_eq!(read(exit, &text), None, "{text}");
+    }
+    let why = serde_json::json!({
+        "kind": "generation", "reason": "unsupported", "message": "no",
+    });
+    assert_eq!(
+        read(1, &ended("stopped", 1, why)),
+        Some(Said::Stopped {
+            kind: "generation:unsupported".to_owned(),
+            message: "no".to_owned()
+        })
+    );
+    assert_eq!(
+        read(0, &ended("ok", 0, serde_json::Value::Null)),
+        Some(settled("ok"))
+    );
+    let assumption = serde_json::json!({"kind": "assumption", "message": "false"});
+    assert_eq!(
+        read(10, &ended("error", 10, assumption)),
+        Some(settled("error"))
+    );
+}
+
+#[test]
+fn a_new_answer_of_a_gpu_replaces_only_that_of_a_changed_case() {
+    let record = gpu_cases();
+    let digests = record.digests().unwrap();
+    let newer = Evidence {
+        gpu: said(&taken()),
+        ..kept(&record)
+    };
+    let mut lost = taken();
+    lost[1].1 = refused("interned_handle");
+    let mut older = Evidence {
+        gpu: said(&lost),
+        ..newer.clone()
+    };
+    older.rows.insert(id("Other"), sha256(b"the old case"));
+    let none = OpenLosses::default();
+    let lines = |evidence: &_| gpu_lines(&record, evidence, Scope::Gpu, &none);
+    assert_eq!(
+        lines(&older),
+        ["STALE Other: its row changed after the run"]
+    );
+    let mut again = newer.clone();
+    again.rows.retain(|case, _| *case == id("Other"));
+    for (mut first, second) in [(older.clone(), again.clone()), (again, older)] {
+        first.join(second, &digests).unwrap();
+        assert_eq!(lines(&first), [""; 0]);
+    }
+    let twice = newer.clone().join(newer, &digests).unwrap_err();
+    assert!(twice.to_string().starts_with("two parts have "), "{twice}");
+}
+
+#[test]
+fn an_open_loss_of_a_gpu_names_no_answer_of_tlc() {
+    let record = gpu_cases();
+    let cell = Cell::Gpu(id("Case"), GpuBackend::GpuCuda);
+    let mut open = gpu_open("refused interned_handle", r#""gpu_cuda""#);
+    open.check(&record).unwrap();
+    assert_eq!(open.claim("fix/gpu", &[cell].into()).unwrap(), 1);
+    assert_eq!(open.without_owner(), 0);
+
+    let text = open.text().unwrap();
+    let with = |line: &str| text.replace("given_by", &format!("{line}\ngiven_by"));
+    let whole = with("tlc = \"ok\"\ntlc_revision = \"one\"");
+    let refused = OpenLosses::parse(&whole).unwrap().check(&record);
+    assert_eq!(
+        refused.unwrap_err().to_string(),
+        "open-losses.toml: Case gpu-cuda names another answer than the record's (taken by the GPU search of v0.4.0)"
+    );
+    assert_eq!(
+        OpenLosses::parse(&with("tlc = \"ok\""))
+            .unwrap_err()
+            .to_string(),
+        "Case: TLC's answer and its revision go together"
+    );
+    let never = gpu_open("refused interned_handle", r#""gpu_cuda""#)
+        .text()
+        .unwrap();
+    let never = never.replace("\"Case\"", "\"Refused\"");
+    assert_eq!(
+        OpenLosses::parse(&never)
+            .unwrap()
+            .check(&record)
+            .unwrap_err()
+            .to_string(),
+        "open-losses.toml: the record has no Refused gpu-cuda"
+    );
+}
+
+#[test]
+fn the_list_is_written_anew_only_for_what_the_evidence_covers() {
+    let record = gpu_cases();
+    let gpu_only = |cuda: &[(&str, Said)], metal: &[(&str, Said)]| Evidence {
+        runs: [].into(),
+        options: [].into(),
+        gpu: gpus(cuda, metal),
+        ..kept(&record)
+    };
+    let none = Differences::default();
+    let now = refused("interned_handle");
+    let whole = [
+        ("Case", now.clone()),
+        ("Other", Said::Eligible),
+        ("Refused", Said::Eligible),
+    ];
+    let both = gpu_only(&whole, &whole);
+    let covered = cover(&record, &both, &none).unwrap();
+    let answer = Kept::of(&record, &Cell::Case(id("Case"), Mode::Jit)).unwrap();
+    let list = Kept::of(&record, &Cell::Options(id("tlc-metadir"))).unwrap();
+    let kept_as = |kept: &Kept| match kept {
+        Kept::Answer {
+            tlc,
+            tlc_revision,
+            given_by,
+        } => format!("tlc = {tlc:?}\ntlc_revision = {tlc_revision:?}\ngiven_by = {given_by:?}\n"),
+        Kept::Taken { given_by } => format!("given_by = {given_by:?}\n"),
+    };
+    let taken = Kept::Taken {
+        given_by: "v0.4.0".to_owned(),
+    };
+    let entry = |case, modes, kept, gives, owner, reason| {
+        format!(
+            "[[loss]]\ncase = {case:?}\n{modes}{}gives = {gives:?}\nowner = {owner:?}\nreason = {reason:?}\n",
+            kept_as(kept)
+        )
+    };
+    let jit = entry(
+        "Case",
+        "modes = [\"jit\"]\n",
+        &answer,
+        "stop generation",
+        "fix/one",
+        "the words of a person",
+    );
+    let options = entry(
+        "tlc-metadir",
+        "",
+        &list,
+        "without a.dot",
+        "nobody",
+        "a list",
+    );
+    let handles = "refused interned_handle";
+    let before = [
+        entry(
+            "Case",
+            "modes = [\"gpu_cuda\"]\n",
+            &taken,
+            handles,
+            "fix/gpu",
+            "old words",
+        ),
+        jit.clone(),
+        entry(
+            "Other",
+            "modes = [\"gpu_metal\"]\n",
+            &taken,
+            handles,
+            "fix/gpu",
+            "back today",
+        ),
+        options.clone(),
+    ]
+    .join("\n");
+    let before = OpenLosses::parse(&before).unwrap();
+    before.check(&record).unwrap();
+    let judged = |cell: &Cell| covered.kinds.judge(cell);
+    let (open, others) = OpenLosses::of(covered.failures, &record, &before, judged).unwrap();
+    assert_eq!(others, []);
+    let gpu = |modes, owner| entry("Case", modes, &taken, handles, owner, "a handle");
+    let expected = [
+        jit,
+        gpu("modes = [\"gpu_cuda\"]\n", "fix/gpu"),
+        gpu("modes = [\"gpu_metal\"]\n", "nobody"),
+        options,
+    ];
+    let text = open.text().unwrap();
+    let (_, body) = text.split_once("none\n\n").unwrap();
+    let mut entries: Vec<_> = body.split("\n\n").map(str::trim_end).collect();
+    let mut wanted: Vec<_> = expected.iter().map(|entry| entry.trim_end()).collect();
+    entries.sort_unstable();
+    wanted.sort_unstable();
+    assert_eq!(entries, wanted);
+
+    let refused = |build: &Evidence| cover(&record, build, &none).unwrap_err().to_string();
+    let part = gpu_only(&whole, &whole[..2]);
+    assert_eq!(
+        refused(&part),
+        "the evidence does not cover the record: MISSING Refused gpu-metal: not asked"
+    );
+    let searches = Evidence {
+        runs: [].into(),
+        gpu: said(&whole),
+        ..kept(&record)
+    };
+    assert!(refused(&searches).contains("MISSING Case: no run"));
 }

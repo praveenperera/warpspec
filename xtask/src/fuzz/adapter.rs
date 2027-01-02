@@ -503,6 +503,8 @@ pub(crate) struct ReportError {
     reason: Option<warpspec_abi::wire::StopDisposition>,
     #[serde(default)]
     pub(super) kind: String,
+    /// Where an integer error was raised
+    pub(super) site: Option<String>,
     pub(super) message: Option<String>,
 }
 
@@ -580,6 +582,7 @@ impl ReportError {
             return Some(Self {
                 reason: None,
                 kind: StopKind::EncodingOverflow.as_wire().into(),
+                site: None,
                 message: first.strip_prefix("Error: ").map(str::to_owned),
             });
         }
@@ -593,6 +596,7 @@ impl ReportError {
         Some(Self {
             message: Some(message),
             kind: tag.kind().as_wire().into(),
+            site: None,
             reason: tag.reason(),
         })
     }

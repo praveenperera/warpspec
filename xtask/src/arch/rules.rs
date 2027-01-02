@@ -1309,11 +1309,7 @@ pub const ENV_VAR_OWNERS: &[EnvVarOwner] = &[
     },
     EnvVarOwner {
         file: "src/device/eligibility.rs",
-        why: "owns WARPSPEC_NO_GPU for GPU eligibility gating",
-    },
-    EnvVarOwner {
-        file: "src/dispatch/gpu_report.rs",
-        why: "owns WARPSPEC_ARCH for GPU architecture reporting",
+        why: "owns WARPSPEC_NO_GPU and WARPSPEC_ARCH for GPU eligibility gating",
     },
     EnvVarOwner {
         file: "src/download.rs",

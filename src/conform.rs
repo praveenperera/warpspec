@@ -16,11 +16,12 @@ use warpspec_gen::pipeline::{
 };
 use warpspec_host::conform::{
     Match, MatchOptions,
-    observe::{FalsePredicate, RawLog},
+    observe::{FailedCheck, RawLog},
 };
 use warpspec_interp::{
     self as interp, ConformStop, ReadyRun, Recorded, RunConfig, StartupOutcome, Stop,
 };
+use warpspec_lir::ir::InitStop;
 
 #[derive(Args)]
 pub(crate) struct Conform {
@@ -150,7 +151,7 @@ struct Violation {
     line: Option<u64>,
     /// The failing state was reached in a hidden step before `line`
     hidden: bool,
-    kind: FalsePredicate,
+    kind: FailedCheck,
     name: String,
     trace: Vec<Step>,
 }
@@ -267,6 +268,7 @@ impl From<Stop> for Failure {
             // what startup printed is no part of a conformance failure
             Stop::Startup { stop, .. } => return Self::from(*stop),
             Stop::Fault(_) => StopKind::Runner,
+            Stop::Output(_) => StopKind::Usage,
             Stop::Spec(_) => StopKind::Spec,
             Stop::NumberTooBig { site, .. } => match site {
                 warpspec_interp::NumeralSite::Cfg => StopKind::Config,
@@ -280,7 +282,10 @@ impl From<Stop> for Failure {
             Stop::InvariantLevel { .. } => StopKind::InvariantLevel,
             Stop::Tautology => StopKind::Tautology,
             Stop::Limit(_) | Stop::Memory(_) | Stop::TableFull(_) => StopKind::Capacity,
-            Stop::Unsupported(_) | Stop::MaybeEval(_) => StopKind::Generation,
+            Stop::Unsupported(_)
+            | Stop::NoBehavior
+            | Stop::UncountedPossible(_)
+            | Stop::MaybeEval(_) => StopKind::Generation,
         };
         Self {
             kind,
@@ -447,9 +452,15 @@ fn print_human(run: &Run) {
         }
         Verdict::Violation { violation: v } => {
             let what = match v.kind {
-                FalsePredicate::Invariant => format!("Invariant {} is violated", v.name),
-                FalsePredicate::Action | FalsePredicate::Initial => {
+                FailedCheck::Invariant => format!("Invariant {} is violated", v.name),
+                FailedCheck::Action | FailedCheck::Initial => {
                     format!("Property {} is violated", v.name)
+                }
+                FailedCheck::InvariantError => {
+                    format!("Invariant evaluation error in {}", v.name)
+                }
+                FailedCheck::PropertyError => {
+                    format!("Property evaluation error in {}", v.name)
                 }
             };
             let at = match (v.line, v.hidden) {
@@ -570,15 +581,22 @@ impl Execution {
         let log = RawLog::parse(&text).map_err(Failure::usage)?;
         let env = |key: &str| std::env::var_os(key);
         let cpu = request::cpu_backend(args.cpu_backend, &env).map_err(Failure::usage)?;
-        let cache =
-            request::Cache::parse(args.cache_dir.clone(), args.cache_max, args.no_cache, &env)
-                .map_err(Failure::usage)?;
+        let mut ignored = Vec::new();
+        let cache = request::Cache::parse(
+            args.cache_dir.clone(),
+            args.cache_max,
+            args.no_cache,
+            &env,
+            &mut ignored,
+        )
+        .map_err(Failure::usage)?;
+        self.notes.extend(ignored.iter().map(ToString::to_string));
         let (options, compile) = generator.conform();
         // held for the whole run, so an upgrade waits for it and one that finished first stops
         // it before it reads or writes the cache or runs compiled code
         let pinned = crate::install::Pinned::acquire().map_err(Failure::runner)?;
         let store = Store::for_model(&args.spec, &args.cfg, &options, &cache, &pinned)
-            .map_err(Failure::usage)?;
+            .map_err(|e| Failure::usage(e.to_string()))?;
         let skip_liveness = options.skip_liveness;
         let config = RunConfig::recorded(options, Default::default());
         interp::startup(&args.spec, &args.cfg, config, |outcome| {
@@ -661,8 +679,12 @@ impl Execution {
         let model = package
             .lir()
             .ok_or_else(|| Failure::runner("missing CPU verdict model"))?;
-        if model.meta.init_stop.is_some() {
-            return Err(Failure::declined("incomplete initial states"));
+        // an error in Init itself leaves the initial states before it, which can be enough
+        match model.meta.init_stop {
+            None | Some(InitStop::Eval(_) | InitStop::Generation { .. }) => {}
+            Some(InitStop::View | InitStop::Constraint(_)) => {
+                return Err(Failure::declined("incomplete initial states"));
+            }
         }
         let bound = ready
             .bind_input(&input)

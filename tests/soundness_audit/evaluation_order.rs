@@ -48,7 +48,7 @@ impl Decline {
         match self {
             Decline::Generation(message) | Decline::Runner(message) => one(message),
             Decline::InfiniteSet => one("unsupported feature: an infinite set as a value"),
-            Decline::UncertainBagCount => one("bag difference with uncertain count casts"),
+            Decline::UncertainBagCount => one("a bag with uncertain count casts"),
             Decline::MemberOrder => {
                 one("a test that fails on a member of a set whose order the syntax does not tell")
             }
@@ -66,8 +66,8 @@ impl Decline {
             Decline::Incomparable => one("TLC's order cannot compare every pair of its members"),
             Decline::JavaMethod(name) => {
                 assert!(
-                    !matches!(name, r"Bags!\oplus" | r"Bags!\ominus"),
-                    "the compiled search must compute bag sums and differences"
+                    !matches!(name, r"Bags!\oplus" | r"Bags!\ominus" | r"Bags!\sqsubseteq"),
+                    "the compiled search must compute bag sums, differences and subsets"
                 );
                 one(&format!(
                     "{name}, a Java method without a proven operand plan"
@@ -1061,7 +1061,7 @@ crate::support::case_tests! {
     copies => ("CopiesIn(1, <<FALSE, {1, TRUE}>>)", 75, Decline::JavaMethod("Bags!CopiesIn")),
     sum => ("(1 :> FALSE @@ 2 :> {1, TRUE}) (+) EmptyBag", 75, Decline::Incomparable),
     difference => (r"{1, TRUE} \ominus EmptyBag", 75, Decline::Incomparable),
-    subset => (r"({1, TRUE} \sqsubseteq EmptyBag)", 75, Decline::JavaMethod(r"Bags!\sqsubseteq")),
+    subset => (r"({1, TRUE} \sqsubseteq EmptyBag)", 75, Decline::Incomparable),
     cardinality => ("Cardinality(<<{1, TRUE}>>)", 75, Decline::Incomparable),
     permutations => ("Permutations(<<{1, TRUE}>>)", 75, Decline::Incomparable),
     first_count => ("BagCardinality(<<{1, TRUE}, 2147483647, 1>>)", 75, Decline::JavaMethod("Bags!BagCardinality")),
@@ -1213,13 +1213,13 @@ crate::support::case_tests! {
     overflow_before_cast => ("BagOfAll(Zero, BagOfAll(Neg, <<2147483647, 1, FALSE>>))", 1),
     cast_before_overflow => ("BagOfAll(Zero, BagOfAll(Neg, <<FALSE, 1, 2147483647>>))", 1),
     tuple_cast => ("BagOfAll(Zero, <<FALSE, 1, 2147483647>>)", 75, Decline::JavaMethod("Bags!BagOfAll")),
-    missing_zero => (r"IF ((1 :> 0) \sqsubseteq EmptyBag) THEN 1 ELSE 0", 0, Decline::JavaMethod(r"Bags!\sqsubseteq")),
-    missing_negative => (r"IF ((1 :> -1) \sqsubseteq EmptyBag) THEN 1 ELSE 0", 0, Decline::JavaMethod(r"Bags!\sqsubseteq")),
-    missing_runtime => (r"IF ((1 :> (x-1)) \sqsubseteq EmptyBag) THEN 1 ELSE 0", 0, Decline::JavaMethod(r"Bags!\sqsubseteq")),
-    runtime_wrap => (r"IF ((1 :> (-2147483647 - 1 + x)) \sqsubseteq (1 :> 1)) THEN x ELSE 1", 0, Decline::JavaMethod(r"Bags!\sqsubseteq")),
-    unmatched_count => (r"IF ((1 :> 0) \sqsubseteq (2 :> FALSE)) THEN 1 ELSE 0", 0, Decline::JavaMethod(r"Bags!\sqsubseteq")),
-    subset_wrap => (r"IF ((1 :> (-2147483647 - 1)) \sqsubseteq (1 :> 1)) THEN 0 ELSE 1", 0, Decline::JavaMethod(r"Bags!\sqsubseteq")),
-    subset_wrap_negative => (r"IF ((1 :> 2147483647) \sqsubseteq (1 :> -1)) THEN 1 ELSE 0", 0, Decline::JavaMethod(r"Bags!\sqsubseteq")),
+    missing_zero => (r"IF ((1 :> 0) \sqsubseteq EmptyBag) THEN 1 ELSE 0", 0, Decline::UncertainBagCount),
+    missing_negative => (r"IF ((1 :> -1) \sqsubseteq EmptyBag) THEN 1 ELSE 0", 0, Decline::UncertainBagCount),
+    missing_runtime => (r"IF ((1 :> (x-1)) \sqsubseteq EmptyBag) THEN 1 ELSE 0", 0, Decline::UncertainBagCount),
+    runtime_wrap => (r"IF ((1 :> (-2147483647 - 1 + x)) \sqsubseteq (1 :> 1)) THEN x ELSE 1", 0, Decline::UncertainBagCount),
+    unmatched_count => (r"IF ((1 :> 0) \sqsubseteq (2 :> FALSE)) THEN 1 ELSE 0", 0, Decline::UncertainBagCount),
+    subset_wrap => (r"IF ((1 :> (-2147483647 - 1)) \sqsubseteq (1 :> 1)) THEN 0 ELSE 1", 0, Decline::UncertainBagCount),
+    subset_wrap_negative => (r"IF ((1 :> 2147483647) \sqsubseteq (1 :> -1)) THEN 1 ELSE 0", 0, Decline::UncertainBagCount),
     difference_wrap => (r"IF ((1 :> (-2147483647 - 1)) \ominus (1 :> 1)) = (1 :> 2147483647) THEN 1 ELSE 0", 0, Decline::UncertainBagCount),
     difference_wrap_negative => (r"IF ((1 :> 2147483647) \ominus (1 :> -1)) = EmptyBag THEN 1 ELSE 0", 0, Decline::UncertainBagCount),
     invalid_count_diagnostic => ("BagCardinality(<<x, UNION {Nat}>>)", 75, Decline::JavaMethod("Bags!BagCardinality")),
@@ -1276,8 +1276,8 @@ crate::support::case_tests! {
     total_count => ("BagCardinality(1 :> UNION {Nat})", 75, Decline::JavaMethod("Bags!BagCardinality")),
     difference => (r"(UNION {Nat}) \ominus EmptyBag", 75, Decline::InfiniteSet),
     difference_right => (r"EmptyBag \ominus (UNION {Nat})", 75, Decline::InfiniteSet),
-    subset => (r"((UNION {Nat}) \sqsubseteq EmptyBag)", 75, Decline::JavaMethod(r"Bags!\sqsubseteq")),
-    subset_right => (r"(EmptyBag \sqsubseteq (UNION {Nat}))", 75, Decline::JavaMethod(r"Bags!\sqsubseteq")),
+    subset => (r"((UNION {Nat}) \sqsubseteq EmptyBag)", 75, Decline::InfiniteSet),
+    subset_right => (r"(EmptyBag \sqsubseteq (UNION {Nat}))", 75, Decline::InfiniteSet),
     image => ("BagOfAll(Identity, UNION {Nat})", 75, Decline::JavaMethod("Bags!BagOfAll")),
     register => ("TLCSet(UNION {Nat}, TRUE)", 75, Decline::InfiniteSet),
     model_value => ("TLCModelValue(UNION {Nat})", 75, Decline::JavaMethod("TLCExt!TLCModelValue")),
@@ -1317,8 +1317,8 @@ crate::support::case_tests! {
     bag_to_set => ("BagToSet(1)", 255),
     set_to_bag => ("SetToBag(Nat)", 255, Decline::InfiniteSet),
     bag_difference => (r"EmptyBag \ominus 1", 255, Decline::UncertainBagCount),
-    bag_subset => (r"(1 \sqsubseteq EmptyBag)", 255, Decline::JavaMethod(r"Bags!\sqsubseteq")),
-    bag_cast => (r"((1 :> FALSE) \sqsubseteq (1 :> 1))", 75, Decline::JavaMethod(r"Bags!\sqsubseteq")),
+    bag_subset => (r"(1 \sqsubseteq EmptyBag)", 255, Decline::UncertainBagCount),
+    bag_cast => (r"((1 :> FALSE) \sqsubseteq (1 :> 1))", 75, Decline::UncertainBagCount),
     bag_of_all => ("BagOfAll(Identity, 1)", 255, Decline::JavaMethod("Bags!BagOfAll")),
     model_value => ("TLCModelValue(1)", 255, Decline::JavaMethod("TLCExt!TLCModelValue")),
     to_trace => ("ToTrace(1)", 255, Decline::JavaMethod("TLCExt!ToTrace")),

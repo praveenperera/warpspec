@@ -67,9 +67,9 @@ pub(crate) fn can_parallelize(
         return false;
     }
     // the coordinator runs TLC's liveness step on each parent as it commits it, so a step sees
-    // what the steps before it did, but the workers' copies do not. A graph of views keeps the
-    // state each step reached, and a constant TLC may still normalize would change under both
-    if live.is_some_and(|g| g.view || !Reached::by_search(m).settled(prog)) {
+    // what the steps before it did, but the workers' copies do not. A graph whose nodes merge states
+    // keeps the state each step reached, and a constant TLC may still normalize would change under both
+    if live.is_some_and(|g| g.merges() || !Reached::by_search(m).settled(prog)) {
         return false;
     }
     if limits

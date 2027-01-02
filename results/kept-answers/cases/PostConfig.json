@@ -1,0 +1,235 @@
+{
+  "case": {
+    "id": "PostConfig",
+    "spec": "tests/specs/tlc/Post.tla",
+    "cfg": "PostConfig"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "Post.tla": "16bdc9e5b55eceae6e8be6c40f0653796f08bfe5e2908ce1cf328574d3e34646",
+    "PostConfig.cfg": "95bffc1844532e6396585b354dc076f4bedff55981138b5ad559b42e1873d1e0"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 4,
+          "distinct": 4,
+          "depth": 4
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [
+          "[ mode |-> \"bfs\",",
+          "  worker |-> 1,",
+          "  deadlock |-> FALSE,",
+          "  seed |-> \"0\",",
+          "  install |-> \"tla2tools.jar\",",
+          "  fingerprint |-> \"-7992595565342442794\" ]"
+        ],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 4,
+          "distinct": 4,
+          "depth": 4
+        },
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [
+          "[ mode |-> \"bfs\",",
+          "  worker |-> 1,",
+          "  deadlock |-> FALSE,",
+          "  seed |-> \"0\",",
+          "  install |-> \"tla2tools.jar\",",
+          "  fingerprint |-> \"-7992595565342442794\" ]"
+        ],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "walks": [
+        {
+          "exit": 0,
+          "failure": null
+        }
+      ]
+    },
+    "generate": {
+      "walks": [
+        {
+          "exit": 0,
+          "failure": null
+        }
+      ]
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "stopped": {
+        "kind": "generation",
+        "message": "POSTCONDITION Config: TLCGet(\"config\").seed: TLC picks its seed at random unless the command line gives one, so the value it reports is not known; give warpspec tlc -seed N"
+      }
+    },
+    "auto_cold": {
+      "stopped": {
+        "kind": "generation",
+        "message": "POSTCONDITION Config: TLCGet(\"config\").seed: TLC picks its seed at random unless the command line gives one, so the value it reports is not known; give warpspec tlc -seed N"
+      }
+    },
+    "auto_warm": {
+      "stopped": {
+        "kind": "generation",
+        "message": "POSTCONDITION Config: TLCGet(\"config\").seed: TLC picks its seed at random unless the command line gives one, so the value it reports is not known; give warpspec tlc -seed N"
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "generation",
+        "message": "POSTCONDITION Config: TLCGet(\"config\").seed: TLC picks its seed at random unless the command line gives one, so the value it reports is not known; give warpspec tlc -seed N"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "generation",
+        "message": "POSTCONDITION Config: TLCGet(\"config\").seed: TLC picks its seed at random unless the command line gives one, so the value it reports is not known; give warpspec tlc -seed N"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "generation",
+        "message": "POSTCONDITION Config: TLCGet(\"config\").seed: TLC picks its seed at random unless the command line gives one, so the value it reports is not known; give warpspec tlc -seed N"
+      }
+    },
+    "auto_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "POSTCONDITION Config: TLCGet(\"config\").seed: TLC picks its seed at random unless the command line gives one, so the value it reports is not known; give warpspec tlc -seed N"
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "POSTCONDITION Config: TLCGet(\"config\").seed: TLC picks its seed at random unless the command line gives one, so the value it reports is not known; give warpspec tlc -seed N"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "POSTCONDITION Config: TLCGet(\"config\").seed: TLC picks its seed at random unless the command line gives one, so the value it reports is not known; give warpspec tlc -seed N"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "POSTCONDITION Config: TLCGet(\"config\").seed: TLC picks its seed at random unless the command line gives one, so the value it reports is not known; give warpspec tlc -seed N"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "POSTCONDITION Config: TLCGet(\"config\").seed: TLC picks its seed at random unless the command line gives one, so the value it reports is not known; give warpspec tlc -seed N"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "POSTCONDITION Config: TLCGet(\"config\").seed: TLC picks its seed at random unless the command line gives one, so the value it reports is not known; give warpspec tlc -seed N"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "POSTCONDITION Config: TLCGet(\"config\").seed: TLC picks its seed at random unless the command line gives one, so the value it reports is not known; give warpspec tlc -seed N"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "POSTCONDITION Config: TLCGet(\"config\").seed: TLC picks its seed at random unless the command line gives one, so the value it reports is not known; give warpspec tlc -seed N"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "POSTCONDITION Config: TLCGet(\"config\").seed: TLC picks its seed at random unless the command line gives one, so the value it reports is not known; give warpspec tlc -seed N"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "POSTCONDITION Config: TLCGet(\"config\").seed: TLC picks its seed at random unless the command line gives one, so the value it reports is not known; give warpspec tlc -seed N"
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "POSTCONDITION Config: TLCGet(\"config\").seed: TLC picks its seed at random unless the command line gives one, so the value it reports is not known; give warpspec tlc -seed N"
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "POSTCONDITION Config: TLCGet(\"config\").seed: TLC picks its seed at random unless the command line gives one, so the value it reports is not known; give warpspec tlc -seed N"
+      }
+    },
+    "auto_dfid": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_dfid": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_simulate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "POSTCONDITION Config: TLCGet(\"config\").install: TLC reports the directory its own installation runs from, which warpspec does not know"
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "POSTCONDITION Config: TLCGet(\"config\").install: TLC reports the directory its own installation runs from, which warpspec does not know"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "usage",
+        "message": "-generate cannot yet expose \"generate\" via TLCGet(\"config\").mode; remove TLCGet(\"config\") reads or wait for generator RunMode::Generate support"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "usage",
+        "message": "-generate cannot yet expose \"generate\" via TLCGet(\"config\").mode; remove TLCGet(\"config\") reads or wait for generator RunMode::Generate support"
+      }
+    }
+  }
+}

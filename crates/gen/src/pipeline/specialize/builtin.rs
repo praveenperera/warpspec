@@ -17,6 +17,7 @@ mod sequence;
 mod union;
 
 use crate::pipeline::DeclineRule;
+pub(super) use arithmetic::LISTED_POWER;
 use sequence::is_sequence;
 use warpspec_abi::FaultCause;
 use warpspec_sema::evaluation::FunctionTarget;
@@ -82,6 +83,9 @@ impl<'a> Spec<'a> {
         }
         if let (B::BagMethod(BagCheck::Difference), [a, b, _]) = (b, args) {
             return self.combine_bags(Combine::Difference, [a, b], env, st, id);
+        }
+        if let (B::BagMethod(BagCheck::Subset), [a, b, _]) = (b, args) {
+            return self.combine_bags(Combine::Subset, [a, b], env, st, id);
         }
         if let Some(call) = BagCall::of(b, args) {
             return self.bag_query(call, env, st, id);

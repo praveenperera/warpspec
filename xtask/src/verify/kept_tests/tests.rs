@@ -7,6 +7,7 @@ use super::compare::{Change, Problem, problems};
 use super::inventory::{Inventory, TestId};
 use super::replaced::Replaced;
 use super::tables;
+use super::words::{Phrase, Sources};
 
 const FILE: &str = "tests/check.rs";
 const DELETED: Change = Change::Deleted {
@@ -198,6 +199,39 @@ fn a_test_that_also_accepts_a_stop_fails() {
         "{problem}"
     );
     assert_eq!(problems(&either, &was, &BTreeMap::new()), []);
+}
+
+#[test]
+fn an_edited_condition_fails_only_where_it_accepts_more_stops() {
+    let source = |condition: &str| {
+        inventory(&format!(
+            r#"
+            #[test]
+            fn listings() {{
+                let (code, v) = check(backend);
+                if {condition} {{ assert_declined(&v); }} else {{ assert_eq!(code, Some(12)); }}
+            }}
+            "#
+        ))
+    };
+    let was = source("BACKENDS.contains(&backend) && let Some(reason) = decline");
+    for same in [
+        "BACKENDS.all.contains(&backend) && let Some(reason) = decline",
+        "BACKENDS.contains(&backend) && !storage && let Some(reason) = decline",
+    ] {
+        assert_eq!(
+            problems(&was, &source(same), &BTreeMap::new()),
+            [],
+            "{same}"
+        );
+    }
+    for wider in [
+        "let Some(reason) = decline",
+        "(BACKENDS.contains(&backend) || storage) && let Some(reason) = decline",
+    ] {
+        let problem = only(problems(&was, &source(wider), &BTreeMap::new()));
+        assert_eq!(problem.test, id("listings"), "{wider}");
+    }
 }
 
 #[test]
@@ -445,7 +479,8 @@ fn an_entry_excuses_one_change_while_its_protecting_test_runs() {
         .split_once("    #[test]\n    fn an_assert")
         .unwrap();
     let now = inventory(front);
-    let deleted = only(problems(&inventory(ORIGINAL), &now, &BTreeMap::new()));
+    let was = inventory(ORIGINAL);
+    let deleted = only(problems(&was, &now, &BTreeMap::new()));
     let entry = |test: &str, change: &str, by: &str| {
         Replaced::parse(&format!(
             "[[replaced]]\ntest = \"{FILE}::{test}\"\nchange = {change}\n\
@@ -454,23 +489,29 @@ fn an_entry_excuses_one_change_while_its_protecting_test_runs() {
         .unwrap()
     };
     let good = entry("an_assert_exits_75", "\"deleted\"", "effects_match_tlc");
-    good.check(&now).unwrap();
-    assert!(good.excuses(&deleted));
+    good.check(&now, &Sources::default()).unwrap();
+    assert!(good.excuses(&deleted, &was));
     for other in [
         entry("effects_match_tlc", "\"deleted\"", "effects_match_tlc"),
         entry("an_assert_exits_75", "\"not_run\"", "effects_match_tlc"),
     ] {
-        assert!(!other.excuses(&deleted));
+        assert!(!other.excuses(&deleted, &was));
     }
 
     let gone = entry("an_assert_exits_75", "\"deleted\"", "an_assert_exits_75");
-    let missing = gone.check(&now).unwrap_err().to_string();
+    let missing = gone
+        .check(&now, &Sources::default())
+        .unwrap_err()
+        .to_string();
     assert!(
         missing.ends_with("an_assert_exits_75 does not exist"),
         "{missing}"
     );
     let off = inventory(&front.replace("#[test]", "#[test] #[ignore]"));
-    let ignored = good.check(&off).unwrap_err().to_string();
+    let ignored = good
+        .check(&off, &Sources::default())
+        .unwrap_err()
+        .to_string();
     assert!(
         ignored.ends_with("effects_match_tlc does not run"),
         "{ignored}"
@@ -489,9 +530,9 @@ fn an_entry_for_a_weaker_test_excuses_only_what_it_was_written_for() {
          protected_by = [\"{FILE}::effects_match_tlc\"]\nreason = \"TLC refuses it\"\n"
     ))
     .unwrap();
-    assert!(entry.excuses(&problem));
+    assert!(entry.excuses(&problem, &inventory(ORIGINAL)));
     let weaker_still = only(after("Answer::Ok(1, 2)", "Answer::Refused"));
-    assert!(!entry.excuses(&weaker_still));
+    assert!(!entry.excuses(&weaker_still, &inventory(ORIGINAL)));
 }
 
 #[test]
@@ -544,16 +585,165 @@ fn an_entry_for_deleted_code_holds_only_while_the_code_is_gone() {
         ))
     };
     let gone = entry("code_gone = [\"driver_absent\"]").unwrap();
-    gone.check(&both_went).unwrap();
-    assert!(gone.excuses(&change(&both_went)));
-    assert!(!gone.excuses(&change(&only_the_test_went)));
+    gone.check(&both_went, &Sources::default()).unwrap();
+    assert!(gone.excuses(&change(&both_went), &was));
+    assert!(!gone.excuses(&change(&only_the_test_went), &was));
     assert_eq!(
         change(&both_went).to_string(),
         "DELETED src/backend.rs::tests::a_driver_shows\n    the code is gone: driver_absent"
     );
     let untested = entry("code_gone = [\"load\"]").unwrap();
-    assert!(!untested.excuses(&change(&both_went)));
+    assert!(!untested.excuses(&change(&both_went), &was));
     assert!(entry("").is_err(), "an entry needs a ground");
+}
+
+#[test]
+fn an_entry_for_a_removed_command_holds_only_while_no_source_names_it() {
+    const SOURCE: &str = "xtask/tests/cli.rs";
+    let read = |source: &str| Inventory::of_file(SOURCE, source).unwrap();
+    let was = read(
+        "#[test] fn it_runs() { assert!(run(&[\"--root\", dir().path(), \"verify\", \"old-suite\"], &all)); } \
+         #[test] fn it_is_kept() { assert!(parse([\"new\"]).is_ok()); }",
+    );
+    let now = read("#[test] fn it_is_kept() { assert!(parse([\"new\"]).is_ok()); }");
+    let deleted = only(problems(&was, &now, &BTreeMap::new()));
+    let entry = |change: &str, ground: &str| {
+        Replaced::parse(&format!(
+            "[[replaced]]\ntest = \"{SOURCE}::it_runs\"\nchange = \"{change}\"\n{ground}\n\
+             reason = \"the command is gone\"\n"
+        ))
+    };
+    let sources = |text: &str| Sources::of([("scripts/all.sh".to_owned(), text.to_owned())]);
+    let none = sources("xtask verify new-suite");
+    let gone = entry("deleted", "words_gone = [\"verify old-suite\"]").unwrap();
+    gone.check(&now, &none).unwrap();
+    assert!(gone.excuses(&deleted, &was));
+
+    for still in [
+        "xtask verify old-suite --all",
+        "args([\"verify\", \"old-suite\"])",
+        "//! verify\n//! old-suite",
+        "\"first\\nverify old-suite\"",
+    ] {
+        let refused = gone.check(&now, &sources(still)).unwrap_err().to_string();
+        assert!(
+            refused.ends_with("scripts/all.sh still has \"verify old-suite\""),
+            "{still}: {refused}"
+        );
+    }
+    let script = entry("deleted", "words_gone = [\"scripts/all.sh\"]").unwrap();
+    let there = script.check(&now, &none).unwrap_err().to_string();
+    assert!(there.contains("scripts/all.sh still has"), "{there}");
+
+    for accepting in [
+        "#[derive(Debug, Subcommand)] enum Command { Verify(Suite), OldSuite }",
+        "#[derive(clap::Subcommand)] enum Command { Verify { old_suite: bool } }",
+        "#[derive(Args)] struct Verify { #[command(subcommand)] verify: Suite } \
+         #[derive(ValueEnum)] enum Suite { #[value(name = \"old-suite\")] First }",
+        "mod inner { #[derive(Parser)] struct Verify { verify: bool, \
+         #[arg(long, visible_aliases = [\"old-suite\"])] first: bool } }",
+    ] {
+        let now = Inventory::of_file("xtask/src/cli.rs", accepting).unwrap();
+        let named = gone.check(&now, &none).unwrap_err().to_string();
+        assert!(named.contains("still accept each word"), "{named}");
+    }
+    let other_code = "fn verify() {} enum Suite { OldSuite } struct Run { old_suite: bool } \
+         #[derive(Subcommand)] enum Command { /** verify old */ Verify }";
+    let now_other = Inventory::of_file("xtask/src/cli.rs", other_code).unwrap();
+    gone.check(&now_other, &none).unwrap();
+
+    let option = entry("deleted", "words_gone = [\"--old-option\"]").unwrap();
+    option.check(&now, &none).unwrap();
+    assert!(!option.excuses(&deleted, &was), "the test never said it");
+    let said = read("#[test] fn it_runs() { go(&[\"clean\", \"--old-option\"]); }");
+    let gone_option = only(problems(&said, &read("fn go() {}"), &BTreeMap::new()));
+    assert!(option.excuses(&gone_option, &said));
+    assert!(option.check(&now, &sources("clean --old-option")).is_err());
+    let field = "#[derive(Args)] struct Clean { #[arg(long)] old_option: bool }";
+    let accepts = Inventory::of_file("src/clean.rs", field).unwrap();
+    assert!(option.check(&accepts, &none).is_err());
+
+    let commented = read(
+        "/// verify other-suite\n#[test] fn it_runs() { /* verify other-suite */ go(\"new\"); }",
+    );
+    let gone_too = only(problems(&commented, &read("fn go() {}"), &BTreeMap::new()));
+    let other = entry("deleted", "words_gone = [\"verify other-suite\"]").unwrap();
+    other.check(&now, &none).unwrap();
+    assert!(!other.excuses(&deleted, &was), "the test never said it");
+    assert!(
+        !other.excuses(&gone_too, &commented),
+        "only its comments said it"
+    );
+    let one_of_two = "words_gone = [\"verify old-suite\", \"verify other-suite\"]";
+    assert!(!(entry("deleted", one_of_two).unwrap()).excuses(&deleted, &was));
+
+    for (text, because) in [
+        ("", "shorter than 4 characters"),
+        (" - ", "shorter than 4 characters"),
+        ("a b", "shorter than 4 characters"),
+        ("verify", "neither two words, a path nor an option"),
+        ("-verify", "neither two words, a path nor an option"),
+        ("- verify", "neither two words, a path nor an option"),
+    ] {
+        let refused = entry("deleted", &format!("words_gone = [\"{text}\"]"));
+        let why = refused.unwrap_err().to_string();
+        assert!(why.contains(because), "{why}");
+    }
+    let empty = entry("deleted", "words_gone = []").unwrap();
+    let why = empty.check(&now, &none).unwrap_err().to_string();
+    assert!(why.ends_with("names no words"), "{why}");
+    let still_there = entry("not_run", "words_gone = [\"verify old-suite\"]").unwrap();
+    assert!(still_there.check(&now, &none).is_err());
+    let two = "words_gone = [\"verify old-suite\"]\ncode_gone = [\"old_suite\"]";
+    assert!(entry("deleted", two).is_err(), "an entry has one ground");
+}
+
+#[test]
+fn words_are_looked_for_in_sources_workflows_documents_and_command_lists() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    let git = |args: &[&str]| {
+        let mut git = std::process::Command::new("git");
+        git.current_dir(root)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"]);
+        assert!(
+            git.args(args).output().unwrap().status.success(),
+            "{args:?}"
+        );
+    };
+    git(&["init", "-q"]);
+    let words = Phrase::try_from("verify old-suite".to_owned()).unwrap();
+    let list = "results/kept-answers/options.toml";
+    let write = |path: &str, text: &str| {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write(list, "ask = []\n");
+    for history in [
+        "CHANGELOG.md",
+        "results/kept-tests/replaced.toml",
+        "results/fuzz/a.json",
+    ] {
+        write(history, "verify old-suite\n");
+    }
+    for live in [
+        ".github/workflows/ci.yml",
+        "docs/a.md",
+        "tests/a.rs",
+        "justfile",
+        list,
+    ] {
+        write(live, "run: xtask verify old-suite\n");
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "with"]);
+        let sources = Sources::at(root, "HEAD").unwrap();
+        assert_eq!(sources.find(&words), Some(live));
+        write(live, "run: xtask verify new-suite\n");
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "without"]);
+        assert_eq!(Sources::at(root, "HEAD").unwrap().find(&words), None);
+    }
 }
 
 #[test]

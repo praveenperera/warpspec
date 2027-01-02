@@ -18,6 +18,7 @@
 mod callgraph;
 mod effects;
 mod forms;
+mod held;
 mod infer;
 #[cfg(feature = "fixtures")]
 mod misguess;
@@ -28,7 +29,7 @@ mod shape;
 use std::collections::BTreeSet;
 use std::fmt;
 
-use warpspec_sema::evaluation::Entry;
+use warpspec_sema::evaluation::{Entry, FunctionTarget};
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprKind, JavaNative, LocalSlot, OpId, VarId};
 use warpspec_sema::overrides::{BagCheck, JavaOverride};
 use warpspec_sema::startup::{CompilerInput, TemporalPlan};
@@ -44,6 +45,7 @@ pub(crate) use self::forms::{
     WitnessForms, computed, enumerates_distinct, func_kind, func_kind_at, inspect_set,
     lists_tuples, member_func_kind, over_interval, scan_target, set_form, unwrap_set,
 };
+pub(crate) use self::held::{Held, HeldFunctions, KeptFunctions};
 pub use self::infer::BoundProof;
 pub(crate) use self::recursion::{LoopShape, RecursionPlan, RecursionPlans, Shrink, kept_domain};
 use self::search::PreparedPlan;
@@ -55,7 +57,7 @@ pub(crate) use self::shape::{
     Row, Shape, Span, joined,
 };
 use crate::pipeline::control::{ControlledError, Polling};
-use crate::pipeline::survey::GpuRefusal;
+use crate::pipeline::survey::{GpuRefusal, RuntimeUse};
 use crate::pipeline::symmetry::Group;
 use crate::pipeline::types::{
     BitOp, Bounds, CompileOptions, CompilePlan, CompileTarget, DeclineReason, DeclineRule,
@@ -445,6 +447,7 @@ pub struct ProgramFacts<'i, 's> {
     pub(super) search: SearchPlan<'i>,
     pub(super) effects: EffectFacts,
     pub(super) recursion: RecursionPlans,
+    pub(super) held_functions: HeldFunctions,
     pub(super) forms: VarForms,
     pub(super) frozen: FrozenVars<'i>,
     constrained_sequences: BTreeSet<VarId>,
@@ -489,8 +492,9 @@ impl<'i, 's> ProgramFacts<'i, 's> {
         admission(input, &graph, &effects)?;
         startup_functions(input, &graph)?;
         let symmetry = Group::parse(input)?;
+        let steps = prepared.steps();
         let composition = composes(input, &graph);
-        let stepped = composition && composes(input, &CallGraph::new(input, prepared.steps()));
+        let stepped = composition && composes(input, &CallGraph::new(input, steps.clone()));
         let search = prepared.admit()?;
         if composition {
             // A pure operand can be replayed to visit its paths in order. Include
@@ -508,11 +512,16 @@ impl<'i, 's> ProgramFacts<'i, 's> {
             }
         }
         let recursion = RecursionPlans::of(input);
-        let (forms, frozen) = forms::variables(input, &recursion, &search);
+        let kept = KeptFunctions::of(input);
+        let (forms, frozen) = forms::variables(input, &recursion, &kept, &search);
+        let constants = FormScope::new(&forms, &recursion, &kept, FunctionTarget::Reduce);
+        let points = kept.points(input, &steps, &graph, constants);
+        let held_functions = HeldFunctions::new(kept, points);
         let constrained_sequences = constrained_sequences(input);
         Ok(ProgramFacts {
             effects,
             recursion,
+            held_functions,
             forms,
             frozen,
             constrained_sequences,
@@ -700,7 +709,10 @@ pub(super) fn survey<'i, 's>(
     control: Polling<'_>,
 ) -> Result<(PipelineFacts<'i, 's>, Vec<GpuRefusal>), ControlledError> {
     let program = ProgramFacts::read(input, options.into())?;
-    let mut refusals = runtime_operators(&program);
+    let mut refusals: Vec<GpuRefusal> = runtime_operators(&program)
+        .into_iter()
+        .map(GpuRefusal::Runtime)
+        .collect();
     if let Err(reason) = effects(&program)
         && refusals.is_empty()
     {
@@ -709,9 +721,16 @@ pub(super) fn survey<'i, 's>(
     Ok((with_hints(program, control)?, refusals))
 }
 
+/// What [`RuntimeUse::all`] gives
+pub(super) fn runtime_uses(input: &CompilerInput<'_>, options: CompileOptions) -> Vec<RuntimeUse> {
+    ProgramFacts::read(input, options.into())
+        .map(|program| runtime_operators(&program))
+        .unwrap_or_default()
+}
+
 /// Each TLC runtime operator the search may perform an effect with, once with every
 /// definition that calls it
-fn runtime_operators(program: &ProgramFacts<'_, '_>) -> Vec<GpuRefusal> {
+fn runtime_operators(program: &ProgramFacts<'_, '_>) -> Vec<RuntimeUse> {
     let mut found: Vec<(JavaOverride, Vec<OpId>)> = Vec::new();
     let mut visit = |within: OpId, e: &Expr| {
         let ExprKind::Builtin(b, _) = &e.kind else {
@@ -732,7 +751,7 @@ fn runtime_operators(program: &ProgramFacts<'_, '_>) -> Vec<GpuRefusal> {
     }
     found
         .into_iter()
-        .map(|(operator, within)| GpuRefusal::Runtime { operator, within })
+        .map(|(operator, within)| RuntimeUse { operator, within })
         .collect()
 }
 
@@ -806,6 +825,19 @@ fn startup_functions(input: &CompilerInput<'_>, graph: &CallGraph) -> Result<(),
     Ok(())
 }
 
+/// Whether the search can evaluate again the set a kept function is over. TLC tests a member of an
+/// intersection or difference by its operands, whether it has listed the set or not
+fn startup_bound(input: &CompilerInput<'_>, e: &Expr) -> bool {
+    use BuiltinId as B;
+    match &e.kind {
+        ExprKind::Label(x) => startup_bound(input, x),
+        ExprKind::Builtin(B::Union | B::Intersect | B::SetMinus, sets) => {
+            sets.iter().all(|s| startup_bound(input, s))
+        }
+        _ => startup_constructor(input, e),
+    }
+}
+
 /// Constructors whose source still describes the value startup kept. Leave membership,
 /// enumeration and whole-value demands to their respective specializers. In particular,
 /// never turn a filter with a deferred predicate into an eagerly computed set.
@@ -817,6 +849,10 @@ fn startup_constructor(input: &CompilerInput<'_>, e: &Expr) -> bool {
         ExprKind::Call(id, args) if args.is_empty() => {
             return input.program.ops[*id].body.is_bare_literal()
                 || matches!(input.startup.memos.get(id.index()), Some(Some(_)));
+        }
+        // TLC evaluates the bounds once and an entry at each use, as the search does
+        ExprKind::FuncCons(binds, _) => {
+            return binds.iter().all(|b| startup_bound(input, &b.set));
         }
         ExprKind::Label(_)
         | ExprKind::RecordSet(_)
@@ -845,6 +881,7 @@ fn startup_constructor(input: &CompilerInput<'_>, e: &Expr) -> bool {
 }
 
 /// A startup slot needs either a canonical value or a pure constructor the search can compile.
+/// The specializer admits the registers, each where the search reads it.
 fn admission(
     input: &CompilerInput<'_>,
     graph: &CallGraph,
@@ -852,13 +889,10 @@ fn admission(
 ) -> Result<(), DeclineReason> {
     let startup = &input.startup;
     let mut consts = std::collections::BTreeSet::new();
-    let mut reads_registers = false;
-    each_reached(input, graph, &mut |_, e| match &e.kind {
-        ExprKind::Const(c) => {
+    each_reached(input, graph, &mut |_, e| {
+        if let ExprKind::Const(c) = &e.kind {
             consts.insert(*c);
         }
-        ExprKind::Builtin(BuiltinId::TlcGet, _) => reads_registers = true,
-        _ => {}
     });
     for c in consts {
         if let Some(Err(err)) = startup.cfg.get(c.index()) {
@@ -873,8 +907,10 @@ fn admission(
             continue;
         }
         if let Some(Some(Err(err))) = startup.memos.get(id.index()) {
-            let replay = matches!(err, AdmissionError::Decline(Decline::Identity(_)))
-                && op.startup.keeps_value()
+            let replay = matches!(
+                err,
+                AdmissionError::Decline(Decline::Identity(_) | Decline::Lazy(_))
+            ) && op.startup.keeps_value()
                 && !op.startup_reads_state
                 && !op.recursive
                 && !effects.op(id).any()
@@ -894,14 +930,6 @@ fn admission(
                 err: err.clone(),
             });
         }
-    }
-    if reads_registers
-        && let Some((key, Err(err))) = startup.registers.iter().find(|(_, v)| v.is_err())
-    {
-        return Err(DeclineReason::StartupAdmission {
-            slot: format!("register {key:?}"),
-            err: err.clone(),
-        });
     }
     Ok(())
 }

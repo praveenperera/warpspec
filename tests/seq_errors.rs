@@ -62,9 +62,17 @@ fn reached_tail_of_empty_and_out_of_range_subseq_fail_as_in_tlc() {
     for (name, assume) in [
         ("TailAssume", "ASSUME Tail(<<>>) = <<>>"),
         ("SubSeqAssume", "ASSUME SubSeq(<<1>>, 1, 2) = <<1>>"),
+        ("SubSeqLowAssume", "ASSUME SubSeq(<<1, 2>>, 0, 1) = <<1>>"),
+        ("SubSeqOfEmptyAssume", "ASSUME SubSeq(<<>>, 1, 1) = <<>>"),
+        ("TailFnAssume", "ASSUME Tail([i \\in 2..3 |-> i]) = <<3>>"),
+        (
+            "SubSeqFnAssume",
+            "ASSUME SubSeq([i \\in 2..3 |-> i], 2, 1) = <<>>",
+        ),
     ] {
         let (code, v) = check(name, assume, "TRUE", "TRUE");
         assert_eq!(code, Some(10), "{name}: {v}");
+        assert_eq!(v["error"]["kind"], "assumption", "{name}: {v}");
     }
 }
 
@@ -74,7 +82,7 @@ fn valid_and_unreached_tail_and_subseq_pass_as_in_tlc() {
     // bounds, and an IF branch never taken is never evaluated
     let (code, v) = check(
         "SeqValid",
-        "",
+        "ASSUME SubSeq(<<1, 2, 3>>, 1, 3) = <<1, 2, 3>> /\\ Tail(<<1>>) = <<>>",
         "Tail(<<x, 1>>) = <<1>>",
         "SubSeq(<<>>, 1, 0) = <<>> /\\ SubSeq(<<1, 2>>, 2, 1) = <<>> /\\ SubSeq(<<1>>, 0, -1) = <<>> /\\ SubSeq(<<1, 2, 3>>, 2, 3) = <<2, 3>> /\\ Tail(<<1, 2>>) = <<2>>",
     );

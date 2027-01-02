@@ -1,7 +1,7 @@
 //! `same_module_text`: two module texts read as one module only when they differ in
 //! comments, blank lines, trailing whitespace or line endings
 
-use warpspec_syntax::same_module_text;
+use warpspec_syntax::{definitions_added, parse, same_module_text};
 
 const BASE: &str = concat!(
     "---- MODULE M ----\n",
@@ -66,4 +66,26 @@ fn tokens_their_columns_and_line_starts_are_compared() {
         bad,
         "---- MODULE M ----\nA == 1 `\n====\n"
     ));
+}
+
+#[test]
+fn added_definitions_leave_the_original_tokens_in_place() {
+    let added = |text: &str| {
+        definitions_added(BASE, text, &parse("M", text).unwrap())
+            .map(|names| names.iter().map(|n| n.to_string()).collect::<Vec<_>>())
+    };
+    assert_eq!(added(BASE), Some(vec![]));
+    let own = "Mine(n) == n + 2\nTwo == 2";
+    assert_eq!(
+        added(&BASE.replace("Two == 2", own)),
+        Some(vec!["Mine".to_owned()])
+    );
+    // a name the original text spells, a changed definition beside an added one, and a token
+    // the added definition moves
+    assert_eq!(added(&BASE.replace("Two == 2", "b == 1\nTwo == 2")), None);
+    assert_eq!(
+        added(&BASE.replace("Two == 2", "Mine == 1\nTwo == 3")),
+        None
+    );
+    assert_eq!(added(&BASE.replace("Two == 2", "Mine == 1 Two == 2")), None);
 }

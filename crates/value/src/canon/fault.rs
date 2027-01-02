@@ -148,6 +148,17 @@ impl fmt::Display for OpFault {
 
 impl std::error::Error for OpFault {}
 
+/// What is known of a lazy function or filter that lives in the machine that made it
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LazyState {
+    /// TLC still holds every function in the value unbuilt
+    Unbuilt,
+    /// The value is one function and TLC has built it
+    Built,
+    /// A filter, or functions that are not all held alike
+    Unsettled,
+}
+
 /// Why this core gives no canonical value or comparison where TLC may still give an answer:
 /// never TLC's error, so no caller may catch it as one. The reference evaluator, which keeps
 /// what TLC's heap keeps, must answer instead
@@ -174,6 +185,8 @@ pub enum Decline {
     /// as a lazy set, an order TLC has yet to normalize, or a Java class the canonical form
     /// does not stand for
     Identity(String),
+    /// A lazy function or filter, which has no value apart from its machine
+    Lazy(LazyState),
     /// A layout a canonical store never holds: members out of order or repeated, a function
     /// in the form of a sequence or record, or a part of another store
     Layout(String),
@@ -197,6 +210,15 @@ impl fmt::Display for Decline {
             Decline::Identity(why) => {
                 write!(f, "TLC holds this value in a form that matters: {why}")
             }
+            Decline::Lazy(state) => write!(
+                f,
+                "a lazy function or filter lives in one machine, {}",
+                match state {
+                    LazyState::Unbuilt => "and TLC holds it unbuilt",
+                    LazyState::Built => "where TLC has built it",
+                    LazyState::Unsettled => "which does not tell what TLC has built of it",
+                }
+            ),
             Decline::Layout(why) => write!(f, "not a canonical layout: {why}"),
             Decline::NameOrder(why) => write!(f, "TLC's order of names is not known here: {why}"),
             Decline::Refused(r) => f.write_str(r.message()),

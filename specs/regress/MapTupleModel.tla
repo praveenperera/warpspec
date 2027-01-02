@@ -1,7 +1,7 @@
 --------------------------- MODULE MapTupleModel ----------------------------
 \* a tuple compares its domain 1..n with a function's as large by testing each key an
 \* integer, so a model value key stops TLC; a constant tuple may be a function on a set of
-\* integers instead, which finds the model value only unequal, so the run stops there
+\* integers instead, which finds the model value only unequal, so the JIT stops there
 EXTENDS Integers
 CONSTANT m
 VARIABLES d, x

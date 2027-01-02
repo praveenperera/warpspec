@@ -335,13 +335,13 @@ fn a_non_integer_override_argument_exits_as_tlc_classifies_it() {
 /// The error a pruned successor raises in an invariant is classified on the invariant the
 /// model checks, on any state the run can name, and as the exception Java throws, as TLC
 /// 2026.12.01 exits: `OverridePruned` checks `Inv`, which the cfg replaces with `Alt`, whose
-/// Assert fails (14); `PrunedLazy`'s pruned successor holds a `y` TLC cannot print, so its
-/// trace printer throws a NullPointerException that interrupts the worker before TLC exits 14, and
-/// warpspec gives no answer; `PrunedEmptyKey` reads `TLCGet("-D")`, whose empty
+/// Assert fails (14); `PrunedLazy`'s pruned successor holds a `y` no action gives again, so its
+/// trace printer throws a NullPointerException, which `ModelChecker.printTraceAndStop` catches
+/// before the replay that exits 14; `PrunedEmptyKey` reads `TLCGet("-D")`, whose empty
 /// property name throws Java's IllegalArgumentException (75); and `PrunedGetBool` reads
 /// `TLCGet(TRUE)`, whose argument TLC refuses with its core EvalException (75), not a module's
-/// (255). A compiled search has no plan for those two `TLCGet` keys and declines them in every
-/// storage mode. DFID exits 76 on each, where a compiled search declines as it does breadth first
+/// (255). A compiled search has no plan for those two `TLCGet` keys nor for `PrunedLazy`'s
+/// infinite set, and declines them in every storage mode. DFID exits 76 on each, where a compiled search declines as it does breadth first
 #[test]
 fn pruned_invariant_errors_are_classified_as_tlc_raises_them() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -350,25 +350,25 @@ fn pruned_invariant_errors_are_classified_as_tlc_raises_them() {
             "OverridePruned",
             "VARIABLE x\nInit == x = 0\nNext == x' = x + 1\nKeep == x < 1\nInv == TRUE\nAlt == x = 0 \\/ Assert(FALSE, \"stop\")",
             "CONSTANT Inv <- Alt\n",
-            Some(14),
+            14,
         ),
         (
             "PrunedLazy",
             "VARIABLES x, y\nBad == (Int \\cap Nat) \\cap ({1} \\X {1})\nInit == x = 0 /\\ y = {}\nNext == x' = 1 /\\ y' = Bad\nKeep == x = 0\nInv == x = 0 \\/ Assert(FALSE, \"stop\")",
             "",
-            None,
+            14,
         ),
         (
             "PrunedEmptyKey",
             "VARIABLE x\nInit == x = 0\nNext == x' = x + 1\nKeep == x < 1\nInv == x = 0 \\/ (TLCGet(\"-D\") = \"\")",
             "",
-            Some(75),
+            75,
         ),
         (
             "PrunedGetBool",
             "VARIABLE x\nInit == x = 0\nNext == x' = x + 1\nKeep == x = 0\nInv == x = 0 \\/ TLCGet(TRUE) = 0",
             "",
-            Some(75),
+            75,
         ),
     ];
     for (name, body, cfg, bfs_want) in cases {
@@ -391,12 +391,12 @@ fn pruned_invariant_errors_are_classified_as_tlc_raises_them() {
         ]);
         for backend in BACKENDS {
             let compiled = matches!(backend, "jit" | "rustc");
-            let unplanned = matches!(name, "PrunedEmptyKey" | "PrunedGetBool");
+            let unplanned = name != "OverridePruned";
             for (i, mode) in runs.iter().enumerate() {
                 let (code, v) = check(&tla, &cfg, backend, mode);
                 let what = format!("{name} {mode:?} {backend}: {v}");
                 let declines = unplanned && (compiled || (1..3).contains(&i));
-                let Some(want) = bfs_want.filter(|_| !declines) else {
+                if declines {
                     assert_eq!(code, Some(1), "{what}");
                     assert_eq!(v["result"], "stopped", "{what}");
                     assert_eq!(v["error"]["reason"], "unsupported", "{what}");
@@ -404,11 +404,11 @@ fn pruned_invariant_errors_are_classified_as_tlc_raises_them() {
                         assert!(v[part].is_null(), "{part}: {what}");
                     }
                     continue;
-                };
-                assert_eq!(code, Some(want), "{what}");
+                }
+                assert_eq!(code, Some(bfs_want), "{what}");
             }
             let (code, v) = check(&tla, &cfg, backend, &["--dfid".into(), "2".into()]);
-            let declines = compiled && (bfs_want.is_none() || unplanned);
+            let declines = compiled && unplanned;
             assert_eq!(
                 code,
                 Some(if declines { 1 } else { 76 }),

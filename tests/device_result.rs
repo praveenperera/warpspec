@@ -15,7 +15,8 @@ use std::num::NonZeroU64;
 
 use device::{
     Backend, ConstraintNames, CudaCompiler, DeviceExit, DeviceRequest, DeviceStop, Disagreement,
-    Evidence, GraphSize, LevelProgress, Metadata, Mismatch, PassEnd, settle, settle_with,
+    Evidence, GraphSize, LevelProgress, Metadata, Mismatch, PassEnd, Sighting, Unsettled, settle,
+    settle_with,
 };
 use warpspec_abi::check_order::Fate;
 use warpspec_abi::search_counts::{InitPrefix, WorkerStop};
@@ -32,7 +33,9 @@ use warpspec_gpu::abi::{
 use warpspec_gpu::bfs::PlainOutcome;
 use warpspec_gpu::live::ProductWalk;
 use warpspec_gpu::trace::{TraceCounts, TraceDevice, Tracer};
-use warpspec_gpu::{SearchError, Totals, init_pruned_stop, resolve_init_stop};
+use warpspec_gpu::{
+    Ended, SearchError, Searched, Seeds, Totals, init_pruned_stop, resolve_init_stop,
+};
 use warpspec_lir::gpu::Kind;
 use warpspec_lir::meta::{
     self as lir_meta, ChecksRefusal, InitCutoff, InitError, LiveMeta, Liveness, ModelMeta, Pruned,
@@ -246,6 +249,7 @@ fn meta(init: Vec<u64>, deadlock: bool) -> ModelMeta {
         invariant_failed: false,
         pruned: Pruned::None,
         init_at: Vec::new(),
+        unkeyed_init: Vec::new(),
         tlc_action_ids: vec![0, 1, 2],
         cursor_words: 1,
         symmetry: false,
@@ -327,7 +331,7 @@ fn try_request(meta: &ModelMeta) -> Result<DeviceRequest<'_>, DeviceStop> {
     )
 }
 
-fn outcome(totals: Totals, stop: Option<Stop>) -> PlainOutcome {
+fn outcome(totals: Totals, stop: Option<Stop>) -> Searched {
     PlainOutcome {
         totals,
         stop,
@@ -342,11 +346,31 @@ fn outcome(totals: Totals, stop: Option<Stop>) -> PlainOutcome {
         frontier_grows: Vec::new(),
         frontier_restarts: Vec::new(),
     }
+    .into_searched(None)
+}
+
+/// `search` as it reads had the device reported `stop`
+fn with_stop(mut search: Searched, stop: Stop) -> Searched {
+    let partial = Some(*counted(&mut search));
+    search.ended = Ended::Stopped { stop, partial };
+    search
+}
+
+/// The counts of a search, which every engine but the spill tier keeps at a stop too
+fn counted(search: &mut Searched) -> &mut Totals {
+    match &mut search.ended {
+        Ended::Drained(totals)
+        | Ended::Stopped {
+            partial: Some(totals),
+            ..
+        } => totals,
+        Ended::Stopped { partial: None, .. } => panic!("a stop with no counts"),
+    }
 }
 
 /// The GPU's level-synchronous search over the device's successor function, stopping at the
 /// end of the first level any check failed in, or when its table of `table` states fills
-fn level_search(meta: &ModelMeta, dev: &Device, table: Option<usize>) -> PlainOutcome {
+fn level_search(meta: &ModelMeta, dev: &Device, table: Option<usize>) -> Searched {
     let pruned = init_pruned_stop(meta).unwrap();
     let (mut err, mut inv) = (pruned.err, pruned.inv);
     let mut seen = HashSet::new();
@@ -432,6 +456,15 @@ fn run(meta: &ModelMeta, dev: Device, table: Option<usize>) -> Result<DeviceExit
     let search = level_search(meta, &dev, table);
     let mut tracer = Tracer::new(dev, meta, 2).unwrap();
     settle(&request(meta), Ok(search), &mut tracer)
+}
+
+/// What a run that met a failure leaves to the CPU: what the failure says of the model, and why
+/// the device does not settle it
+fn left_to_cpu(stop: DeviceStop) -> (Sighting, warpspec_lir::Blocker) {
+    let DeviceStop::Unsettled(Unsettled { sighting, why }) = stop else {
+        panic!("not a failure for the CPU to settle: {stop:?}")
+    };
+    (sighting, *why)
 }
 
 fn answer(meta: &ModelMeta, dev: Device) -> SearchExit {
@@ -1405,10 +1438,10 @@ fn the_tracer_opens_only_for_an_end_the_ordered_walk_settles() {
             distinct: 1,
         })),
     );
-    assert!(matches!(
-        settle_with(&request(&m), Ok(view), never, no_pass),
-        Err(DeviceStop::Evidence(Evidence::InitView))
-    ));
+    let stop = settle_with(&request(&m), Ok(view), never, no_pass).unwrap_err();
+    let (sighting, why) = left_to_cpu(stop);
+    assert_eq!(sighting, Sighting::Certain);
+    assert_eq!(why.reason, Evidence::InitView.to_string());
     let full = Stop::new(ERR_FRONTIER_FULL, 0);
     let capacity = settle_with(
         &request(&m),
@@ -1453,10 +1486,11 @@ fn the_tracer_opens_only_for_an_end_the_ordered_walk_settles() {
         },
         Some(Stop::invariant(1)),
     );
-    assert!(matches!(
-        settle_with(&request(&m), Ok(failed), refused, no_pass),
-        Err(DeviceStop::Load(ref e)) if e == "the trace kernels would not load"
-    ));
+    // the search met a failure, which the CPU settles without the trace kernels
+    let left = settle_with(&request(&m), Ok(failed), refused, no_pass).unwrap_err();
+    let (sighting, why) = left_to_cpu(left);
+    assert_eq!(sighting, Sighting::Certain);
+    assert_eq!(why.reason, "the trace kernels would not load");
     let drained = outcome(
         Totals {
             init: 1,
@@ -1471,6 +1505,159 @@ fn the_tracer_opens_only_for_an_end_the_ordered_walk_settles() {
         settle_with(&request(&m), Ok(drained), refused, no_pass),
         Err(DeviceStop::Load(ref e)) if e == "the trace kernels would not load"
     ));
+}
+
+/// A failure in the level that filled a buffer is TLC's where the ordered walk reaches it, which
+/// needs none of the states the buffer lost. The full buffer stands where the walk finds no
+/// failure, and the CPU settles the run where the walk keeps too many states
+#[test]
+fn a_failure_beside_a_full_buffer_settles_where_the_walk_reaches_it() {
+    fn full(partial: Option<Totals>, seeds: Seeds) -> Searched {
+        Searched {
+            ended: Ended::Stopped {
+                stop: Stop::new(ERR_FRONTIER_FULL | ERR_DEADLOCK, 0),
+                partial,
+            },
+            seeds,
+            ..outcome(Totals::default(), None)
+        }
+    }
+    fn failing(s: u64) -> Vec<Build> {
+        vec![kept(0, s + 1, u32::from(s == 1))]
+    }
+    fn endless(s: u64) -> Vec<Build> {
+        vec![kept(0, s + 1, 0)]
+    }
+    fn closed(s: u64) -> Vec<Build> {
+        vec![kept(0, s, 0)]
+    }
+    let m = meta(vec![0], true);
+    let partial = Totals {
+        init: 1,
+        gen_all: 3,
+        distinct: 2,
+        depth: 2,
+        ..Totals::default()
+    };
+    let settled = |next: Next, search: Searched, limit: DeviceRequest<'_>| {
+        let dev = Device {
+            stream: None,
+            next,
+            inv: no_inv,
+        };
+        let mut tracer = Tracer::new(dev, &m, 2).unwrap();
+        settle(&limit, Ok(search), &mut tracer).map(|exit| exit.into_claim().outcome().clone())
+    };
+    let capacity = SearchExit::Stopped(EngineStop {
+        reason: ClaimStop::Capacity {
+            limit: CapacityKind::FrontierFull,
+        },
+        progress: Progress::Unavailable,
+    });
+    for (partial, seeds) in [
+        (Some(partial), Seeds::Listed),
+        (Some(partial), Seeds::Distinct),
+        (None, Seeds::Distinct),
+    ] {
+        let SearchExit::Bfs(BfsExit::ExpansionFailure(exit)) =
+            settled(failing, full(partial, seeds), request(&m)).unwrap()
+        else {
+            panic!("{partial:?}: the walk reaches the failure")
+        };
+        // the walk names the invariant, whatever the full level flagged
+        assert!(
+            matches!(
+                exit.failure,
+                ExpansionFault::Check(SuccessorCheck::Invariant { .. })
+            ),
+            "{:?}",
+            exit.failure
+        );
+        assert_eq!(exit.history.rows.len(), 2);
+        let unfailed = settled(closed, full(partial, seeds), request(&m)).unwrap();
+        assert_eq!(unfailed, capacity);
+        // the walk needs more than the 10 states `admit` keeps
+        let left = settled(endless, full(partial, seeds), admit(&m).unwrap()).unwrap_err();
+        let (sighting, why) = left_to_cpu(left);
+        assert_eq!(sighting, Sighting::Possible);
+        assert_eq!(why.reason, Evidence::TraceLimit(10).to_string());
+    }
+}
+
+/// Equal initial states count once in a search that keeps one state a key, and a search that
+/// counts no part of the level it stopped in settles its failure through the walk alone
+#[test]
+fn distinct_seeds_and_uncounted_stops_settle() {
+    let m = meta(vec![0, 0], true);
+    let totals = Totals {
+        init: 1,
+        gen_all: 3,
+        gen_in: 3,
+        distinct: 1,
+        depth: 1,
+        widest: 1,
+    };
+    let dev = |inv| Device {
+        stream: None,
+        next: |s| vec![kept(0, s, 0)],
+        inv,
+    };
+    for (seeds, settles) in [(Seeds::Distinct, true), (Seeds::Listed, false)] {
+        let search = Searched {
+            seeds,
+            ..outcome(totals, None)
+        };
+        let mut tracer = Tracer::new(dev(no_inv), &m, 2).unwrap();
+        let exit = settle(&request(&m), Ok(search), &mut tracer);
+        match exit {
+            Ok(exit) => {
+                assert!(settles);
+                let SearchExit::Bfs(BfsExit::Finished { totals, roots }) = exit.claim().outcome()
+                else {
+                    panic!("{:?}", exit.claim().outcome())
+                };
+                assert_eq!((totals.generated, totals.distinct, *roots), (3, 1, 1));
+            }
+            Err(stop) => {
+                assert!(!settles, "{stop}");
+                assert!(
+                    matches!(
+                        stop,
+                        DeviceStop::Evidence(Evidence::Disagree(Disagreement::Seeded {
+                            device: 1,
+                            ordered: 2
+                        }))
+                    ),
+                    "{stop}"
+                );
+            }
+        }
+    }
+    let m = meta(vec![0], true);
+    let uncounted = Searched {
+        ended: Ended::Stopped {
+            stop: Stop::invariant(1),
+            partial: None,
+        },
+        seeds: Seeds::Distinct,
+        ..outcome(Totals::default(), None)
+    };
+    let failing = Device {
+        stream: None,
+        next: |s| vec![kept(0, s + 1, 1)],
+        inv: no_inv,
+    };
+    let mut tracer = Tracer::new(failing, &m, 2).unwrap();
+    let exit = settle(&request(&m), Ok(uncounted), &mut tracer).unwrap();
+    assert!(exit.progress().is_none());
+    assert!(
+        matches!(
+            exit.claim().outcome(),
+            SearchExit::Bfs(BfsExit::ExpansionFailure(_))
+        ),
+        "{:?}",
+        exit.claim().outcome()
+    );
 }
 
 /// A failure past the states a trace walk may keep gives no answer, and the CPU can still
@@ -1498,12 +1685,14 @@ fn a_failure_past_the_trace_limit_is_a_capacity_decline() {
     let Err(stop) = settle(&admit(&m).unwrap(), Ok(failed), &mut tracer) else {
         panic!("a walk past its limit settled");
     };
-    assert!(matches!(
-        stop,
-        DeviceStop::Evidence(Evidence::TraceLimit(10))
-    ));
-    let blocker = stop.decline_blocker().expect("the CPU can still answer");
+    let (sighting, blocker) = left_to_cpu(stop);
+    assert_eq!(sighting, Sighting::Certain);
+    assert_eq!(blocker.reason, Evidence::TraceLimit(10).to_string());
     assert_eq!(blocker.kind, warpspec_lir::gpu::Kind::Capacity);
+    assert!(
+        blocker.hint.starts_with("raise --trace-limit"),
+        "{blocker:?}"
+    );
 }
 
 /// A tracer whose device has no memory for the ordered walk's buffers
@@ -1560,8 +1749,8 @@ impl Expand for OutOfMemory {
     }
 }
 
-/// A trace walk the device has no memory for stops the run as a search out of memory would,
-/// in a failure's walk and a drained search's ordered Init alike, never as damaged evidence
+/// A trace walk the device has no memory for stops a drained search as a search out of memory
+/// would, and leaves a failure to the CPU for that reason. Neither is damaged evidence
 #[test]
 fn a_trace_walk_out_of_memory_is_a_memory_stop() {
     let m = meta(vec![0], true);
@@ -1585,12 +1774,14 @@ fn a_trace_walk_out_of_memory_is_a_memory_stop() {
         },
         None,
     );
-    for end in [failed, drained] {
-        match settle(&request(&m), Ok(end), &mut OutOfMemory) {
-            Err(DeviceStop::Memory(why)) => assert_eq!(why, OUT_OF_MEMORY),
-            other => panic!("expected a memory stop, got {other:?}"),
-        }
+    match settle(&request(&m), Ok(drained), &mut OutOfMemory) {
+        Err(DeviceStop::Memory(why)) => assert_eq!(why, OUT_OF_MEMORY),
+        other => panic!("expected a memory stop, got {other:?}"),
     }
+    let left = settle(&request(&m), Ok(failed), &mut OutOfMemory).unwrap_err();
+    let (sighting, why) = left_to_cpu(left);
+    assert_eq!(sighting, Sighting::Certain);
+    assert_eq!(why.reason, OUT_OF_MEMORY);
 }
 
 /// A device report the ordered walk contradicts settles nothing
@@ -1757,6 +1948,134 @@ fn a_raising_constraint_names_its_check() {
     ));
 }
 
+/// An ACTION_CONSTRAINT that raises, reached with no state constraint before it, names itself
+#[test]
+fn a_raising_action_constraint_names_its_check() {
+    let m = meta(vec![1], true);
+    let dev = || Device {
+        stream: None,
+        next: |_| {
+            vec![build(
+                2,
+                0,
+                Candidate::BeforeInsertion {
+                    check: BeforeInsertion::ActionConstraint(0),
+                    state: vec![7],
+                    site: warpspec_abi::GENERATED_SITE,
+                    raised: RaisedKind::Module,
+                },
+            )]
+        },
+        inv: no_inv,
+    };
+    let moves: warpspec_abi::wire::NonEmpty = "Moves".to_owned().try_into().unwrap();
+    let names = ConstraintNames {
+        state: Vec::new(),
+        action: vec![moves.clone()],
+    };
+    let admitted = DeviceRequest::new(
+        Backend::Metal,
+        claim_request(true),
+        &m,
+        names,
+        NonZeroU64::new(10).unwrap(),
+    )
+    .unwrap();
+    let search = level_search(&m, &dev(), None);
+    let mut tracer = Tracer::new(dev(), &m, 2).unwrap();
+    let exit = settle(&admitted, Ok(search), &mut tracer).unwrap();
+    assert_eq!(
+        exit.claim().outcome(),
+        &SearchExit::Bfs(BfsExit::ExpansionFailure(ExpansionExit {
+            history: History {
+                roots: vec![new(1)],
+                rows: vec![row(0, vec![at(2, 0, 7, Admission::BeforeInsertion)])],
+            },
+            failure: ExpansionFault::Check(SuccessorCheck::ActionConstraint {
+                which: Check {
+                    index: 0,
+                    name: moves,
+                },
+                fault: Fault {
+                    site: warpspec_abi::GENERATED_SITE,
+                    raised: RaisedKind::Module,
+                },
+            }),
+            step: None,
+        }))
+    );
+    // with no names, the same failure cannot be reported
+    let search = level_search(&m, &dev(), None);
+    let mut tracer = Tracer::new(dev(), &m, 2).unwrap();
+    assert!(matches!(
+        settle(&request(&m), Ok(search), &mut tracer),
+        Err(DeviceStop::Evidence(Evidence::UnnamedActionConstraint(0)))
+    ));
+}
+
+/// A code for an invariant the model does not have is damage on a kept and a pruned successor,
+/// never a violation, and a deadlock bit beside it is no deadlock
+#[test]
+fn an_invariant_code_outside_the_model_is_no_verdict() {
+    for next in [(|_| vec![kept(0, 1, 99)]) as Next, |_| {
+        vec![pruned(0, 1, 99)]
+    }] {
+        let m = meta(vec![0], true);
+        let dev = || Device {
+            stream: None,
+            next,
+            inv: no_inv,
+        };
+        let stop = run(&m, dev(), None).expect_err("an unknown invariant settled");
+        assert!(
+            matches!(
+                stop,
+                DeviceStop::Evidence(Evidence::UnknownInvariant(98) | Evidence::Code(99))
+            ),
+            "{stop:?}"
+        );
+        let beside = with_stop(
+            level_search(&m, &dev(), None),
+            Stop::new(ERR_INVARIANT | ERR_DEADLOCK, 99),
+        );
+        let mut tracer = Tracer::new(dev(), &m, 2).unwrap();
+        let stop = settle(&request(&m), Ok(beside), &mut tracer)
+            .expect_err("an unknown invariant beside a deadlock settled");
+        assert!(stop.decline_blocker().is_none(), "{stop:?}");
+    }
+    // an invariant bit whose code names none, on a search where every invariant holds
+    for err in [ERR_INVARIANT, ERR_INVARIANT | ERR_DEADLOCK] {
+        let m = meta(vec![0], true);
+        let dev = || Device {
+            stream: None,
+            next: counter,
+            inv: no_inv,
+        };
+        let search = with_stop(level_search(&m, &dev(), None), Stop::new(err, 0));
+        let mut tracer = Tracer::new(dev(), &m, 2).unwrap();
+        let stop = settle(&request(&m), Ok(search), &mut tracer)
+            .expect_err("an invariant failure without a code settled");
+        assert!(stop.decline_blocker().is_none(), "{stop:?}");
+    }
+}
+
+/// The GPU and the CPU engines say the same of a VIEW that fails on an initial state
+#[test]
+fn the_gpu_and_the_drivers_name_the_init_view_error_alike() {
+    assert_eq!(
+        lir_meta::INIT_VIEW_ERROR,
+        warpspec_host::generated::INIT_VIEW_ERROR
+    );
+}
+
+#[test]
+fn the_lowering_and_the_drivers_agree_on_the_widest_state() {
+    assert_eq!(
+        warpspec_lir::cpu::MAX_WORDS,
+        warpspec_host::model_abi::MAX_WORDS
+    );
+}
+
 #[test]
 fn a_fully_pruned_init_passes_with_depth_one() {
     let mut m = meta(Vec::new(), true);
@@ -1845,7 +2164,58 @@ fn a_wrong_initial_distinct_cutoff_is_refused() {
 }
 
 #[test]
-fn kept_only_tracers_decline_pruned_init_for_passes_and_failures() {
+fn a_recorded_pruned_initial_state_settles_at_its_place() {
+    use warpspec_abi::wire::claim::UnkeyedInit;
+
+    let device = || Device {
+        stream: None,
+        next: counter,
+        inv: no_inv,
+    };
+    let pruned = |at: u32, state: u64| UnkeyedInit::Pruned {
+        at,
+        state: vec![state],
+    };
+    let skipped = |s: u64| Checked {
+        state: vec![s],
+        admission: Admission::Pruned,
+    };
+    for (kept, at, rows, want) in [
+        (vec![], vec![0], vec![pruned(0, 7)], vec![skipped(7)]),
+        (
+            vec![0],
+            vec![1, 2],
+            vec![pruned(0, 8), pruned(2, 7)],
+            vec![skipped(8), new(0), skipped(7)],
+        ),
+    ] {
+        let mut m = with_pruned_init(meta(kept, true), vec![1], at, want.len() as u64);
+        m.unkeyed_init = rows;
+        let SearchExit::Bfs(BfsExit::InitFailure(exit)) = answer(&m, device()) else {
+            panic!("a pruned initial state failed")
+        };
+        assert_eq!(exit.checked, want);
+        assert!(
+            matches!(
+                &exit.failure,
+                InitFault::Check(InitialCheck::Invariant {
+                    which,
+                    fate: Fate::Pruned,
+                    predicate: Predicate::Violated {},
+                }) if *which == safe()
+            ),
+            "{exit:?}"
+        );
+    }
+    // a place named twice, or a failure recorded at no pruned state, is damage
+    let mut twice = with_pruned_init(meta(vec![0], true), vec![], vec![0], 2);
+    twice.unkeyed_init = vec![pruned(0, 7)];
+    let dev = device();
+    assert!(Tracer::new(dev, &twice, 2).is_err());
+}
+
+#[test]
+fn tracers_decline_a_pruned_init_the_model_does_not_record() {
     use warpspec_gpu::trace::OrderedRecordError;
     use warpspec_lir::gpu::Kind;
 
@@ -1854,23 +2224,39 @@ fn kept_only_tracers_decline_pruned_init_for_passes_and_failures() {
         next: counter,
         inv: no_inv,
     };
-    for m in [
-        with_pruned_init(meta(vec![], true), vec![], vec![], 1),
-        with_pruned_init(meta(vec![], true), vec![1], vec![0], 1),
-        with_pruned_init(meta(vec![0, 0], true), vec![], vec![0, 2], 3),
-        with_pruned_init(meta(vec![0, 0], true), vec![1], vec![0, 2, 1], 3),
+    for (fails, m) in [
+        (
+            false,
+            with_pruned_init(meta(vec![], true), vec![], vec![], 1),
+        ),
+        (
+            true,
+            with_pruned_init(meta(vec![], true), vec![1], vec![0], 1),
+        ),
+        (
+            false,
+            with_pruned_init(meta(vec![0, 0], true), vec![], vec![0, 2], 3),
+        ),
+        (
+            true,
+            with_pruned_init(meta(vec![0, 0], true), vec![1], vec![0, 2, 1], 3),
+        ),
     ] {
         let stop = run(&m, device(), None).unwrap_err();
-        assert!(
-            matches!(
-                stop,
-                DeviceStop::Evidence(Evidence::OrderedRecord(OrderedRecordError::PrunedInit))
-            ),
-            "{stop:?}"
-        );
+        let why = if fails {
+            let (sighting, why) = left_to_cpu(stop);
+            assert_eq!(sighting, Sighting::Certain);
+            why
+        } else {
+            assert!(matches!(stop, DeviceStop::Evidence(_)), "{stop:?}");
+            stop.decline_blocker().unwrap()
+        };
         assert_eq!(
-            stop.decline_blocker().unwrap().kind,
-            Kind::UnsupportedConstruct
+            (why.kind, why.reason),
+            (
+                Kind::UnsupportedConstruct,
+                OrderedRecordError::PrunedInit.to_string()
+            )
         );
     }
     let duplicate = meta(vec![0, 0], true);
@@ -1911,7 +2297,7 @@ fn contradictions_take_precedence_over_missing_initial_words() {
 
     let failure = with_pruned_init(meta(vec![], true), vec![1], vec![0], 1);
     let mut search = level_search(&failure, &device(), None);
-    search.totals.gen_all = 0;
+    counted(&mut search).gen_all = 0;
     let mut tracer = Tracer::new(device(), &failure, 2).unwrap();
     let stop = settle(&request(&failure), Ok(search), &mut tracer).unwrap_err();
     assert!(matches!(stop, DeviceStop::Claim(_)));
@@ -1978,13 +2364,12 @@ fn contradictions_take_precedence_over_missing_initial_words() {
     );
     let mut tracer = Tracer::new(device(), &failure, 2).unwrap();
     let stop = settle(&request(&failure), Ok(valid_cut), &mut tracer).unwrap_err();
-    assert!(matches!(
-        stop,
-        DeviceStop::Evidence(Evidence::OrderedRecord(
-            warpspec_gpu::trace::OrderedRecordError::PrunedInit
-        ))
-    ));
-    assert!(stop.decline_blocker().is_some());
+    let (sighting, why) = left_to_cpu(stop);
+    assert_eq!(sighting, Sighting::Certain);
+    assert_eq!(
+        why.reason,
+        warpspec_gpu::trace::OrderedRecordError::PrunedInit.to_string()
+    );
 
     // partially pruned Init: distinct states cannot exceed kept Init states + generated successors
     let partial_failure = with_pruned_init(meta(vec![0], true), vec![1], vec![0, 1], 2);
@@ -2060,13 +2445,12 @@ fn contradictions_take_precedence_over_missing_initial_words() {
     );
     let mut tracer = Tracer::new(device(), &partial_failure, 2).unwrap();
     let stop = settle(&request(&partial_failure), Ok(valid_partial), &mut tracer).unwrap_err();
-    assert!(matches!(
-        stop,
-        DeviceStop::Evidence(Evidence::OrderedRecord(
-            warpspec_gpu::trace::OrderedRecordError::PrunedInit
-        ))
-    ));
-    assert!(stop.decline_blocker().is_some());
+    let (sighting, why) = left_to_cpu(stop);
+    assert_eq!(sighting, Sighting::Certain);
+    assert_eq!(
+        why.reason,
+        warpspec_gpu::trace::OrderedRecordError::PrunedInit.to_string()
+    );
 
     let corrupt_finished_distinct = outcome(
         Totals {
@@ -2085,8 +2469,8 @@ fn contradictions_take_precedence_over_missing_initial_words() {
 
     for (init, gen_all) in [(2, 6), (1, 1)] {
         let mut search = level_search(&m, &device(), None);
-        search.totals.init = init;
-        search.totals.gen_all = gen_all;
+        counted(&mut search).init = init;
+        counted(&mut search).gen_all = gen_all;
         let mut tracer = Tracer::new(device(), &m, 2).unwrap();
         let stop = settle(&request(&m), Ok(search), &mut tracer).unwrap_err();
         assert!(matches!(
@@ -2151,10 +2535,7 @@ fn symmetric_init_failure_with_unupdated_frontier_count_settles() {
 /// request for the temporal checks
 fn checked(m: &ModelMeta, dev: Device, pass: PassEnd) -> Result<DeviceExit, DeviceStop> {
     let search = level_search(m, &dev, None);
-    let size = GraphSize {
-        states: search.totals.distinct,
-        edges: search.totals.gen_in,
-    };
+    let drained = search.drained().map(|t| t.distinct);
     let mut tracer = Tracer::new(dev, m, 2).unwrap();
     let claim = Request {
         liveness: true,
@@ -2173,7 +2554,7 @@ fn checked(m: &ModelMeta, dev: Device, pass: PassEnd) -> Result<DeviceExit, Devi
         Ok(search),
         || Ok(&mut tracer),
         |got| {
-            assert_eq!(got.states, size.states);
+            assert_eq!(Some(got.states), drained);
             Ok(pass)
         },
     )
@@ -2267,6 +2648,7 @@ fn a_liveness_pass_settles_as_the_search_or_as_its_lasso() {
                 node(2, real(back)),
             ],
             close_to: 1,
+            views: None,
             acceptance: Acceptance::Unconditional {},
         }
     );
@@ -2374,8 +2756,9 @@ fn a_failure_the_liveness_pass_cannot_order_is_declined() {
     let m = live_meta(vec![0], true);
     let why = "Live fails on a step".to_owned();
     let stop = checked(&m, ring_device(), PassEnd::Unordered(why.clone())).unwrap_err();
-    assert_eq!(stop.decline_blocker().unwrap().kind, Kind::Liveness);
-    assert!(matches!(stop, DeviceStop::Liveness(got) if got == why));
+    let (sighting, blocker) = left_to_cpu(stop);
+    assert_eq!(sighting, Sighting::Possible);
+    assert_eq!((blocker.kind, blocker.reason), (Kind::Liveness, why));
 
     // state 3 has the deadlock, before any liveness pass
     let deadlocked = Device {
@@ -2389,7 +2772,9 @@ fn a_failure_the_liveness_pass_cannot_order_is_declined() {
         ..ring_device()
     };
     let stop = checked(&m, deadlocked, PassEnd::Holds).unwrap_err();
-    assert!(matches!(stop, DeviceStop::Liveness(_)), "{stop:?}");
+    let (sighting, blocker) = left_to_cpu(stop);
+    assert_eq!(sighting, Sighting::Certain);
+    assert_eq!(blocker.kind, Kind::Liveness);
 
     // PROPERTIES checked on states and steps alone need the pass, not a temporal request
     let mut steps = live_meta(vec![0], true);

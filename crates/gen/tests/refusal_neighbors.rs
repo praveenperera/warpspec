@@ -96,7 +96,7 @@ impl Case {
                 std::fs::write(&spec, &tla).map_err(|e| format!("write spec: {e}"))?;
                 std::fs::write(&cfg, self.cfg).map_err(|e| format!("write cfg: {e}"))?;
                 let opts = Options {
-                    simulate_mode: true,
+                    walk: Some(WalkKind::Simulate),
                     ..Options::default()
                 };
                 let plan = WalkPlan {
@@ -339,7 +339,7 @@ fn pair_for(rule: DeclineRule) -> RulePair {
                 "CONSTANT m1 = m1\nINIT Init\nNEXT Next\nINVARIANT Inv\n",
             ),
         },
-        DeclineRule::ValuelessVariable => RulePair { trigger: Case::cpu("EXTENDS Naturals\nVARIABLE x\nInit == x \\in {}\nNext == x' = 1 - x", "INIT Init\nNEXT Next\n"), neighbor: Case::cpu("EXTENDS Naturals\nVARIABLE x\nInit == x \\in {0}\nNext == x' = 1 - x", "INIT Init\nNEXT Next\n"), },
+        DeclineRule::ValuelessVariable => RulePair { trigger: Case::gpu("EXTENDS Naturals\nVARIABLE x\nInit == x \\in {}\nNext == x' = 1 - x", "INIT Init\nNEXT Next\n"), neighbor: Case::gpu("EXTENDS Naturals\nVARIABLE x\nInit == x \\in {0}\nNext == x' = 1 - x", "INIT Init\nNEXT Next\n"), },
         DeclineRule::ViewOfChangingDomain => RulePair { trigger: Case::cpu("EXTENDS Naturals\nVARIABLE f\nInit == f = [i \\in {5} |-> 0]\nNext == IF DOMAIN f = {5} THEN f' = [i \\in {5, 7} |-> 0] ELSE f' = [i \\in {5} |-> 0]\nV == f", "INIT Init\nNEXT Next\nVIEW V\n"), neighbor: Case::cpu("EXTENDS Naturals\nVARIABLE f\nInit == f = [i \\in {5} |-> 0]\nNext == IF DOMAIN f = {5} THEN f' = [i \\in {5, 7} |-> 0] ELSE f' = [i \\in {5} |-> 0]\nV == DOMAIN f", "INIT Init\nNEXT Next\nVIEW V\n"), },
         DeclineRule::LargeInitialFilter => RulePair { trigger: Case::cpu("EXTENDS Naturals, FiniteSets\nVARIABLE x\nInit == x \\in {E \\in SUBSET (SUBSET (1..4)) : \\A a, b, c \\in E : Cardinality(a \\cup b \\cup c) <= 4}\nNext == UNCHANGED x", "INIT Init\nNEXT Next\n"), neighbor: Case::cpu("EXTENDS Naturals, FiniteSets\nVARIABLE x\nInit == x \\in {E \\in SUBSET (SUBSET (1..2)) : \\A a, b, c \\in E : Cardinality(a \\cup b \\cup c) <= 4}\nNext == UNCHANGED x", "INIT Init\nNEXT Next\n"), },
         DeclineRule::VaryingShape => RulePair { trigger: Case::gpu("EXTENDS Integers, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = 1 - x\nInv == (IF x = 0 THEN 1 ELSE <<x>>) # 2", "INIT Init\nNEXT Next\nINVARIANT Inv\n"), neighbor: Case::gpu("EXTENDS Integers, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = 1 - x\nInv == (IF x = 0 THEN 1 ELSE x) # 2", "INIT Init\nNEXT Next\nINVARIANT Inv\n"), },

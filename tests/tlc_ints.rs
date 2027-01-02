@@ -30,7 +30,7 @@ struct Case {
 struct Error {
     /// The JSON report's `error.kind`
     kind: &'static str,
-    /// What an overflow was computing
+    /// What an overflow was computing, the JSON report's `error.computing`
     computing: Option<&'static str>,
     /// TLC's message, which TLC and `warpspec tlc` print
     message: &'static str,
@@ -242,13 +242,15 @@ fn assert_check(c: &Case, backend: &str, extra: &[&str]) {
         }
     }
     if let Some(e) = &c.error {
-        let kind = match c.cfg {
-            "InitOver" => "init_evaluation",
-            "InvInit" | "PropInit" | "InvLater" | "PropLater" => "evaluation",
-            _ => e.kind,
+        let site = match c.cfg {
+            "InitOver" => "init",
+            "InvInit" | "PropInit" | "InvLater" | "PropLater" => "invariant",
+            _ => "next",
         };
         assert_eq!(v["result"], "error", "{at}");
-        assert_eq!(v["error"]["kind"], kind, "{at}");
+        assert_eq!(v["error"]["kind"], e.kind, "{at}");
+        assert_eq!(v["error"]["site"], site, "{at}");
+        assert_eq!(v["error"]["computing"].as_str(), e.computing, "{at}");
         let message = e
             .computing
             .map(|x| format!("Overflow when computing {x}"))
@@ -280,10 +282,8 @@ fn arithmetic_errors_are_not_layout_failures() {
         for backend in [AUTO_COLD, "interp"] {
             assert_check(c, backend, &[]);
         }
-        if !matches!(
-            c.cfg,
-            "Cdot" | "Level" | "InvInit" | "InvLater" | "PropInit" | "PropLater"
-        ) {
+        // the compiler keeps no level of a step for `TLCGet`
+        if c.cfg != "Level" {
             for backend in crate::harness::active_backends(&["jit", "rustc"]) {
                 assert_check(c, backend, &[]);
             }
@@ -392,6 +392,85 @@ fn warpspec_tlc_uses_tlcs_integers() {
         for x in trace {
             assert!(text.contains(&format!("x = {x}")), "{text}");
         }
+    }
+}
+
+/// `warpspec tlc` on `cfg` of Overflow, and what it prints
+fn tlc(cfg: &str, flags: &[&str]) -> (Option<i32>, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .arg("tlc")
+        .args(flags)
+        .args(["-config", &format!("{cfg}.cfg"), "Overflow"])
+        .env("WARPSPEC_NO_GPU", "1")
+        .current_dir(repo().join(DIR))
+        .output()
+        .unwrap();
+    (out.status.code(), stdout(&out))
+}
+
+/// TLC overflows in the ACTION_CONSTRAINT `x' + 1 > 0` on the successor x = 2147483647, traces
+/// it as Stay's error and counts that successor
+#[test]
+fn an_overflow_in_an_action_constraint_is_tlcs_error() {
+    let (code, text) = tlc("Constr", &[]);
+    assert_eq!(code, Some(255), "{text}");
+    let stay = "<Stay line 23, col 9 to line 23, col 19 of module Overflow>";
+    assert!(
+        text.contains(&format!(
+            "Error: Overflow when computing 2147483647+1\n\
+             Error: The behavior up to this point is:\n\
+             State 1: <Initial predicate>\nx = 2147483647\n\n\
+             State 2: {stay}\nx = 2147483647\n"
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains("2 states generated, 1 distinct states found"),
+        "{text}"
+    );
+    // a compiled search, which keeps no trace here, gives the same error and counts
+    let constr = case(
+        "Constr",
+        255,
+        overflow("2147483647+1", "Overflow when computing 2147483647+1"),
+    );
+    assert_check(&constr, "jit", &["--no-trace"]);
+}
+
+/// The frames TLC (2026.11.28) prints for each error under `-tool`: its general error holds an
+/// overflow computing the initial states, the invariant's error holds it on a later state, and
+/// in an action it stands alone
+#[test]
+fn tool_frames_the_overflow_as_tlc_does() {
+    let frame = |code: u16, class: u8, text: &str| {
+        format!("@!@!@STARTMSG {code}:{class} @!@!@\n{text}\n@!@!@ENDMSG {code} @!@!@\n")
+    };
+    let says = "Overflow when computing 2147483647+1";
+    let nested = frame(2178, 0, says);
+    let nested = nested.trim_end();
+    let initial = frame(1000, 1, nested);
+    let later = |name: &str| {
+        frame(
+            2111,
+            1,
+            &format!("Evaluating invariant {name} failed.\n{nested}"),
+        )
+    };
+    let exponent = "The second argument of ^ should be a natural number, but instead it is:\n-1";
+    for (cfg, exit, want) in [
+        ("InitOver", 75, initial.clone()),
+        ("InvInit", 75, initial.clone()),
+        ("PropInit", 75, initial),
+        ("InvLater", 76, later("Inv")),
+        ("PropLater", 76, later("Prop")),
+        ("Add", 255, frame(2178, 1, says)),
+        ("Constr", 255, frame(2178, 1, says)),
+        ("ZeroPow", 255, frame(2180, 1, "0^0 is undefined.")),
+        ("NegExp", 255, frame(2169, 1, exponent)),
+    ] {
+        let (code, text) = tlc(cfg, &["-tool"]);
+        assert_eq!(code, Some(exit), "{cfg}: {text}");
+        assert!(text.contains(&want), "{cfg}: want\n{want}\nin\n{text}");
     }
 }
 
@@ -506,7 +585,8 @@ Next == UNCHANGED x
         ]);
         let v = json(&out);
         assert_eq!(out.status.code(), Some(75), "{v}");
-        assert_eq!(v["error"]["kind"], "init_evaluation");
+        assert_eq!(v["error"]["kind"], "int_overflow");
+        assert_eq!(v["error"]["site"], "init");
         assert_eq!(
             v["error"]["message"],
             "Overflow when computing 2147483647+1"
@@ -514,5 +594,46 @@ Next == UNCHANGED x
         assert_eq!(v["prints"], serde_json::json!([r#""startup""#]));
         assert_eq!(counts(&v), (0, 0, 0));
         assert!(v["trace"].is_null());
+    }
+}
+
+#[test]
+fn wide_fallback_keeps_tlc_counts_on_jit() {
+    for backend in [AUTO_COLD, "interp", "jit"] {
+        let out = run(&[
+            "check",
+            &format!("{DIR}/WideFallback.tla"),
+            &format!("{DIR}/WideFallback.cfg"),
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--tlc-ints",
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+        assert_eq!(v["exit_code"], 0, "{backend}: {v}");
+        assert_eq!(counts(&v), (1, 2, 1), "{backend}: {v}");
+        assert!(
+            v["error"].is_null() && v["trace"].is_null(),
+            "{backend}: {v}"
+        );
+        if backend == "jit" {
+            assert_eq!(v["cpu_backend"], "jit", "{backend}: {v}");
+        }
+    }
+}
+
+#[test]
+fn no_trace_keeps_add_and_inv_later_verdicts_on_jit() {
+    for name in ["Add", "InvLater"] {
+        let c = CASES.iter().find(|c| c.cfg == name).unwrap();
+        for backend in [AUTO_COLD, "interp", "jit"] {
+            assert_check(c, backend, &["--no-trace"]);
+            if backend == "jit" {
+                let v = json(&check(c, backend, &["--no-trace"]));
+                assert_eq!(v["cpu_backend"], "jit", "{name}: {v}");
+            }
+        }
     }
 }

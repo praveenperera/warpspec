@@ -72,9 +72,9 @@ impl From<&DeclineReason> for Declined {
     fn from(d: &DeclineReason) -> Self {
         match d {
             DeclineReason::IdentitySensitive { .. } => Declined::Identity,
-            DeclineReason::LayoutLimit { .. } | DeclineReason::InternedHandle { .. } => {
-                Declined::Layout
-            }
+            DeclineReason::LayoutLimit { .. }
+            | DeclineReason::StateWidth { .. }
+            | DeclineReason::InternedHandle { .. } => Declined::Layout,
             DeclineReason::UnsupportedEffect { .. } => Declined::Effect,
             DeclineReason::UnsupportedFeature { .. } => Declined::Feature,
             DeclineReason::ResourceLimit { stop, .. } => Declined::Resource(stop.clone()),
@@ -3217,6 +3217,23 @@ fn core_that_breaks_an_invariant_of_its_form_fails_verification() {
     for (name, p, want) in cases {
         assert_eq!(verify_program(p).err(), Some(want), "{name}");
     }
+    // a value TLC cannot list fails the successor that holds it, and no state of Init
+    let unlisted = || {
+        Action::Generate(Generated::Complete {
+            state: vec![one.clone()],
+            judge: Judge::Unlisted(site.id),
+        })
+    };
+    let step = program(vec![], vec![Sort::Int], unlisted());
+    assert_eq!(verify_program(step).err(), None);
+    let mut start = program(vec![], vec![Sort::Int], keep(x.clone()));
+    start.init = unlisted();
+    assert_eq!(
+        verify_program(start).err(),
+        Some(CoreVerifyError::Candidate(
+            "an unlisted value outside Next".into()
+        ))
+    );
     // an invariant may read a register afresh on each check, but never print or write one:
     // TLC does those on every check, which no numbered effect or trace recovery replays
     let state = EffectSite {
@@ -3925,6 +3942,45 @@ fn a_store_limit_at_compile_time_keeps_its_typed_cause() {
             Some(Declined::Resource(ResourceStop::TooLarge { what, size })),
             "{name}"
         );
+    }
+}
+
+/// TLC lists the subsets of a successor's value to fingerprint it, and its 32-bit count fails
+/// from 31 elements on: the compiled step raises that error at the set, under either integer
+/// policy, and no set of 30 elements does
+#[test]
+fn a_successor_raises_tlcs_error_for_subsets_it_cannot_list() {
+    use warpspec_sema::IntegerPolicy;
+    for integers in [IntegerPolicy::Math, IntegerPolicy::Tlc32] {
+        for (n, raises) in [(30, false), (31, true), (32, true), (63, true), (64, true)] {
+            let spec = format!(
+                "---- MODULE Large ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\n\
+                 Next == x' = IF x = 0 THEN SUBSET (1 .. {n}) ELSE 1\n====\n"
+            );
+            let ran = run_with(
+                &format!("large_successor_{n}_{integers:?}"),
+                &spec,
+                "INIT Init\nNEXT Next\n",
+                |_| vec![(Sort::Int, int(0, 1))],
+                Extra {
+                    integers,
+                    ..Extra::default()
+                },
+                ModelPurpose::VerdictReady,
+            );
+            let m = verdict(&ran);
+            let init = &m.meta.init[..m.meta.words as usize];
+            let stop = stop_site(m, init, 0);
+            if raises {
+                let site = warpspec_abi::GENERATED_SITE;
+                assert_eq!(stop, Some((site, Some(FaultKind::EvalError))), "{n}");
+            } else {
+                // the layout holds integers alone
+                let trap = FaultKind::Trap(warpspec_abi::TrapReason::Capacity);
+                assert_eq!(stop, Some((warpspec_abi::NO_SITE, Some(trap))), "{n}");
+            }
+            assert_eq!(both(&ran).stop.as_deref(), Some("fault"), "{n}");
+        }
     }
 }
 

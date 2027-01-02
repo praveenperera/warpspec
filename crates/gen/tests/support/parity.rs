@@ -69,9 +69,7 @@ pub enum Decline {
     Set,
     Startup,
     InitialEvaluation,
-    StateArithmetic,
     Integer,
-    Encoding(String),
     Interned,
     DeviceLiveness,
     Uncompiled(String),
@@ -83,14 +81,12 @@ impl From<&DeclineReason> for Decline {
             DeclineReason::Expansion(_) | DeclineReason::Budget { .. } => Self::Budget,
             DeclineReason::InitialEvaluation => Self::InitialEvaluation,
             DeclineReason::IntegerWidth => Self::Integer,
-            DeclineReason::StateArithmetic => Self::StateArithmetic,
-            DeclineReason::Encoding { name, .. } => Self::Encoding(name.clone()),
             DeclineReason::IdentitySensitive { .. } => Self::Identity,
             DeclineReason::StartupAdmission { .. } => Self::Startup,
             DeclineReason::UnsupportedEffect { .. } => Self::Effect,
             DeclineReason::UnboundedRecursion { .. } => Self::Recursion,
             DeclineReason::InternedHandle { .. } => Self::Interned,
-            DeclineReason::LayoutLimit { .. } => Self::Layout,
+            DeclineReason::LayoutLimit { .. } | DeclineReason::StateWidth { .. } => Self::Layout,
             DeclineReason::ResourceLimit { .. } => Self::Resource,
             DeclineReason::UnboundedSet { .. } => Self::Set,
             DeclineReason::UnsupportedFeature { .. } => Self::Feature,
@@ -501,7 +497,7 @@ impl From<Result<Report, Stop>> for Reference {
 fn totals(r: &Report) -> Option<Counts> {
     let at = match &r.verdict {
         Verdict::InitError {
-            at: InitStep::State(t),
+            at: InitStep::State(_, t),
             ..
         }
         | Verdict::InvariantError {

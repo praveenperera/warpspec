@@ -9,6 +9,7 @@
 use super::{InitCutoff, InitItem, InitStop, ModelMeta, Stop, first_failure};
 use std::collections::HashSet;
 use std::num::NonZeroU64;
+use warpspec_abi::wire::claim::UnkeyedInit;
 use warpspec_abi::{self as abi, DecodedPrunedCode, PrunedCodes};
 
 /// Incomplete or invalid evidence from a model or its seed kernel
@@ -261,7 +262,55 @@ pub struct Seed<'a> {
     fps: &'a [u64],
 }
 
+/// One state Init generated, at its index in Init's order
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InitRow<'a> {
+    /// The kept state at this index of the model's table
+    Kept(usize),
+    /// A state the constraints prune, with the code of the check it fails or 0
+    Pruned { state: &'a [u64], code: u32 },
+}
+
 impl ModelMeta {
+    /// Every state Init generated, in its order, or None where the model does not record the
+    /// words of one the constraints prune
+    pub fn init_rows(&self) -> Result<Option<Vec<InitRow<'_>>>, InitError> {
+        let evidence = self.init_evidence()?;
+        let codes = self.pruned.codes().map_or(&[][..], |c| &c.init);
+        let pruned = self.unkeyed_init.iter().filter_map(|row| match row {
+            UnkeyedInit::Pruned { at, state } => Some((*at, state.as_slice())),
+            UnkeyedInit::Constraint { .. } | UnkeyedInit::View { .. } => None,
+        });
+        let listed = self.init_states() + pruned.clone().count();
+        if listed as u64 != self.init_generated {
+            return Ok(None);
+        }
+        let mut rows = vec![None; listed];
+        for (at, state) in pruned {
+            if state.len() != self.words {
+                return Err(InitError::Width);
+            }
+            let row = rows.get_mut(at as usize).ok_or(InitError::Beyond {
+                at,
+                generated: self.init_generated,
+            })?;
+            if row.replace(InitRow::Pruned { state, code: 0 }).is_some() {
+                return Err(InitError::Repeated { at });
+            }
+        }
+        for (at, item) in evidence.items() {
+            // the evidence bounds every place by the generated count
+            let row = &mut rows[at as usize];
+            match (item, row) {
+                (InitItem::Kept(i), row @ None) => *row = Some(InitRow::Kept(i)),
+                (InitItem::Pruned(j), Some(InitRow::Pruned { code, .. })) => *code = codes[j],
+                (InitItem::Kept(_), Some(_)) => return Err(InitError::Repeated { at }),
+                (InitItem::Pruned(_), None | Some(InitRow::Kept(_))) => return Ok(None),
+            }
+        }
+        Ok(rows.into_iter().collect())
+    }
+
     /// Parse the order and all pruned failures before a backend uses them
     pub fn init_evidence(&self) -> Result<InitEvidence, InitError> {
         self.parse_init((!self.init_at.is_empty()).then_some(&self.init_at))

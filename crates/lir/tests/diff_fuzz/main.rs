@@ -474,42 +474,66 @@ fn interpreter_bounds_recursion_and_nested_blocks() {
         b.ret(b.call("down", vec![A::value(x.get().wrapping_sub(V::u32(1))?)])?)
     })
     .unwrap();
-    let mut m = m.finish().unwrap();
-    let run = |m: &warpspec_lir::ir::Module, x: u32| {
+    m.declare_func(
+        "sum",
+        vec![(Pass::Value, Ty::Int(U32))],
+        Ty::Int(U32),
+        false,
+    )
+    .unwrap();
+    m.func("sum", Ty::Int(U32), false, |f| {
+        let x = f.param("x", Ty::Int(U32), Pass::Value)?;
+        let mut b = f.body();
+        b.if_then(x.get().eq(V::u32(0))?, |b| b.ret(V::u32(0)))?;
+        let below = b.call("sum", vec![A::value(x.get().wrapping_sub(V::u32(1))?)])?;
+        b.ret(V::u32(1).wrapping_add(below.wrapping_mul(V::u32(3))?)?)
+    })
+    .unwrap();
+    let m = m.finish().unwrap();
+    let run = |f: &'static str, m: &warpspec_lir::ir::Module, x: u32| {
         let it = Interp::new(m).unwrap();
         std::thread::scope(|s| {
             std::thread::Builder::new()
                 .stack_size(512 << 10)
-                .spawn_scoped(s, || {
-                    it.call("down", &mut [Value::Int(U32, x.into())], None)
-                })
+                .spawn_scoped(s, || it.call(f, &mut [Value::Int(U32, x.into())], None))
                 .unwrap()
                 .join()
                 .unwrap()
         })
     };
-    assert_eq!(run(&m, 1), Ok(Value::Int(U32, 7)));
-    assert_eq!(run(&m, u32::MAX), Err(Error::OutOfFuel));
-    // construct and drop the deep tree on a separate stack, not on the test thread
+    assert_eq!(run("down", &m, 1), Ok(Value::Int(U32, 7)));
+    assert_eq!(run("down", &m, u32::MAX), Err(Error::OutOfFuel));
+    // a call nested in an expression
+    assert_eq!(run("sum", &m, 0), Ok(Value::Int(U32, 0)));
+    assert_eq!(run("sum", &m, 1), Ok(Value::Int(U32, 1)));
+    assert_eq!(run("sum", &m, u32::MAX), Err(Error::OutOfFuel));
+    // blocks nested with no expression or call between them, and under conditions. Construct
+    // and drop the deep trees on a separate stack, not on the test thread
     std::thread::Builder::new()
         .stack_size(256 << 20)
         .spawn(move || {
-            let f = &mut m.funcs[0];
-            let mut nested = Block::default();
-            for _ in 0..8192 {
-                nested = Block {
-                    stmts: vec![Stmt::If {
-                        cond: warpspec_lir::ir::Expr {
-                            ty: Ty::Bool,
-                            kind: ExprKind::Bool(true),
-                        },
-                        then: nested,
-                        els: None,
-                    }],
-                };
+            for bare in [true, false] {
+                for (depth, want) in [(4, Ok(Value::Int(U32, 7))), (8192, Err(Error::OutOfFuel))] {
+                    let mut nested = Block::default();
+                    for _ in 0..depth {
+                        let stmt = match bare {
+                            true => Stmt::Block(nested),
+                            false => Stmt::If {
+                                cond: warpspec_lir::ir::Expr {
+                                    ty: Ty::Bool,
+                                    kind: ExprKind::Bool(true),
+                                },
+                                then: nested,
+                                els: None,
+                            },
+                        };
+                        nested = Block { stmts: vec![stmt] };
+                    }
+                    let mut m = m.clone();
+                    m.funcs[0].body.stmts.insert(0, nested.stmts.pop().unwrap());
+                    assert_eq!(run("down", &m, 0), want, "{depth} blocks, bare: {bare}");
+                }
             }
-            f.body.stmts.insert(0, nested.stmts.pop().unwrap());
-            assert_eq!(run(&m, 0), Err(Error::OutOfFuel));
         })
         .unwrap()
         .join()

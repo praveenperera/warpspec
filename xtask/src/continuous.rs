@@ -18,8 +18,8 @@ use color_eyre::eyre::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::bench::cli::completion::{BuildReceipt, Capture, Change, Mode, Receipts, SearchReceipt};
-use compare::{Evidence, Finding, Growth, Owner};
+use crate::bench::cli::completion::{BuildReceipt, Capture, Change, Mode, SearchReceipt};
+use compare::{Before, Finding, Findings, Growth, NewCompile, Owner, Side};
 use panel::{Case, Plan, Pool};
 
 /// The version of saved reports and cached evidence
@@ -147,15 +147,28 @@ struct Row<'a> {
     /// The completion grade, absent for a row that could not be measured whole
     completion: Option<Change>,
     alerts: Vec<Alert>,
+    /// What the row could not show, where that is no failure
+    notes: Vec<Finding>,
     elapsed_ms: f64,
     complete: bool,
+}
+
+/// Shows a message inline in the workflow run
+fn annotate(level: &str, message: &str, opts: &Options) {
+    if opts.github_annotations {
+        let message = message
+            .replace('%', "%25")
+            .replace('\r', "%0D")
+            .replace('\n', "%0A");
+        println!("::{level}::{message}");
+    }
 }
 
 impl Row<'_> {
     fn alert(&mut self, finding: Finding, opts: &Options) {
         let repro = self
             .case
-            .probe(&opts.bin, Duration::from_secs(opts.timeout_secs.get()))
+            .probe(&opts.bin, self.case.limit(finding.mode, opts.timeout_secs))
             .repro(finding.mode);
         let alert = Alert { finding, repro };
         let message = format!(
@@ -164,73 +177,94 @@ impl Row<'_> {
             serde_json::to_string(&alert).unwrap()
         );
         println!("FAIL {message}");
-        if opts.github_annotations {
-            println!(
-                "::error::{}",
-                message
-                    .replace('%', "%25")
-                    .replace('\r', "%0D")
-                    .replace('\n', "%0A")
-            );
-        }
+        annotate("error", &message, opts);
         self.alerts.push(alert);
+    }
+
+    fn note(&mut self, finding: Finding, opts: &Options) {
+        let message = format!("{} {}", self.case.id, finding.delta);
+        println!("NOTE {message}");
+        annotate("notice", &message, opts);
+        self.notes.push(finding);
     }
 
     fn sample(&self, mode: Mode) -> Option<&Capture> {
         self.probes.get(&mode).map(|m| &m.pair.candidate)
     }
 
-    /// The captures of one side of the row, decoded together
-    fn receipts<'a>(
-        &'a self,
-        side: impl Fn(&'a Pair) -> Option<&'a Capture>,
-    ) -> Evidence<Receipts> {
+    /// The admission processes of one side of the row, or the one it has no sample of
+    fn side<'a>(&'a self, of: impl Fn(&'a Pair) -> Option<&'a Capture>) -> Result<Side, String> {
         let capture = |mode| {
             self.probes
                 .get(&mode)
-                .and_then(|m| side(&m.pair))
+                .and_then(|m| of(&m.pair))
                 .ok_or_else(|| format!("no {mode:?} sample of these inputs"))
         };
-        Receipts::parse(
+        Ok(Side::parse(
             capture(Mode::Build)?,
             capture(Mode::Jit)?,
             capture(Mode::Auto)?,
-        )
-        .map_err(|e| format!("{e:#}"))
+        ))
     }
 
     /// Grades every process the row ran, once all have run
     fn grade(&mut self, source: &Source, opts: &Options) {
-        let (change, mut findings) = compare::admission(
-            self.case,
-            &source
-                .is_binary()
-                .then(|| self.receipts(|pair| pair.baseline.as_ref())),
-            &self.receipts(|pair| Some(&pair.candidate)),
-        );
-        self.completion = Some(change);
+        let asked = source.is_binary();
+        let Findings {
+            mut alerts,
+            mut notes,
+        } = match self.side(|pair| Some(&pair.candidate)) {
+            Ok(candidate) => {
+                let before = match self.side(|pair| pair.baseline.as_ref()) {
+                    _ if !asked => Before::Unasked,
+                    Ok(side) => Before::Ran(side),
+                    Err(why) => Before::Unsampled(why),
+                };
+                let (change, found) = compare::admission(self.case, &before, &candidate);
+                self.completion = Some(change);
+                found
+            }
+            Err(why) => Findings {
+                alerts: vec![Owner::Dispatch.finding(Mode::Auto, "evidence", why)],
+                notes: vec![],
+            },
+        };
         if let Some(Measurement { pair, .. }) = self.probes.get(&Mode::Interp) {
             let parse =
                 |capture: &Capture| SearchReceipt::parse(capture).map_err(|e| format!("{e:#}"));
-            let baseline = source.is_binary().then(|| {
-                pair.baseline
-                    .as_ref()
-                    .ok_or_else(|| "no sample of these inputs".to_string())
-                    .and_then(parse)
-            });
-            findings.extend(compare::interpreter(
-                self.case,
-                &baseline,
-                &parse(&pair.candidate),
-            ));
+            let before = match &pair.baseline {
+                _ if !asked => Before::Unasked,
+                Some(capture) => Before::Ran(parse(capture)),
+                None => Before::Unsampled("no sample of these inputs".into()),
+            };
+            let found = compare::interpreter(self.case, &before, &parse(&pair.candidate));
+            alerts.extend(found.alerts);
+            notes.extend(found.notes);
         }
+        let build = self.probes.get(&Mode::Build).map(|build| &build.pair);
+        let compile = match build {
+            Some(Pair {
+                baseline: Some(baseline),
+                candidate,
+            }) => NewCompile::of(baseline, candidate),
+            Some(Pair { baseline: None, .. }) | None => NewCompile::default(),
+        };
         for (mode, Measurement { pair, .. }) in &self.probes {
             if let Some(baseline) = &pair.baseline {
-                findings.extend(compare::costs(*mode, baseline, &pair.candidate));
+                alerts.extend(compare::costs(
+                    self.case,
+                    *mode,
+                    baseline,
+                    &pair.candidate,
+                    compile,
+                ));
             }
         }
-        for finding in findings {
+        for finding in alerts {
             self.alert(finding, opts);
+        }
+        for finding in notes {
+            self.note(finding, opts);
         }
     }
 }
@@ -315,11 +349,12 @@ impl Report<'_> {
             writeln!(text, "{growth}").unwrap();
         }
         for row in &self.rows {
-            for a in &row.alerts {
+            let alerts = row.alerts.iter().map(|a| ("**alert**", &a.finding));
+            for (kind, f) in alerts.chain(row.notes.iter().map(|f| ("note", f))) {
                 writeln!(
                     text,
-                    "\n- {} {:?} · {} · {}",
-                    row.case.id, a.finding.mode, a.finding.metric, a.finding.delta
+                    "\n- {kind} {} {:?} · {} · {}",
+                    row.case.id, f.mode, f.metric, f.delta
                 )
                 .unwrap();
             }
@@ -333,7 +368,6 @@ struct Session<'a> {
     source: Source,
     start: Instant,
     budget: Duration,
-    timeout: Duration,
     binary: String,
     baseline: String,
 }
@@ -365,14 +399,15 @@ impl Session<'_> {
             );
             return Ok(Some(Measurement { pair, reused: true }));
         }
+        let limit = row.case.limit(mode, self.opts.timeout_secs);
         let run = |bin: &Path| -> Option<Capture> {
             let left = self.remaining();
             if left.is_zero() {
                 return None;
             }
-            let capture = row.case.probe(bin, left.min(self.timeout)).capture(mode);
+            let capture = row.case.probe(bin, left.min(limit)).capture(mode);
             // a limit the budget shortened says nothing about the model
-            (left >= self.timeout || !matches!(capture, Capture::TimedOut)).then_some(capture)
+            (left >= limit || !matches!(capture, Capture::TimedOut)).then_some(capture)
         };
         let baseline = match &self.source {
             Source::Oracle => None,
@@ -394,7 +429,7 @@ impl Session<'_> {
             candidate,
         };
         if let Some(path) = path
-            && self.reusable(mode, &pair)
+            && self.reusable(row.case, mode, &pair)
         {
             fs::write(path, serde_json::to_vec(&pair)?)?;
         }
@@ -406,11 +441,15 @@ impl Session<'_> {
 
     /// Whether running the pair again could only repeat it. Grades are computed from the saved
     /// evidence every time, so a saved failure still fails
-    fn reusable(&self, mode: Mode, pair: &Pair) -> bool {
+    fn reusable(&self, case: &Case, mode: Mode, pair: &Pair) -> bool {
         let finished = |capture: &Capture| capture.exited().is_ok();
         finished(&pair.candidate)
             && match &pair.baseline {
-                Some(old) => finished(old) && compare::costs(mode, old, &pair.candidate).is_empty(),
+                Some(old) => {
+                    let compile = NewCompile::default();
+                    finished(old)
+                        && compare::costs(case, mode, old, &pair.candidate, compile).is_empty()
+                }
                 None => !self.source.is_binary(),
             }
     }
@@ -425,7 +464,6 @@ fn monitor(opts: Options) -> Result<ExitCode> {
         source,
         start,
         budget: Duration::from_secs(opts.budget_secs.get()),
-        timeout: Duration::from_secs(opts.timeout_secs.get()),
         binary: hash(&opts.bin)?,
         baseline,
     };
@@ -463,6 +501,7 @@ fn monitor(opts: Options) -> Result<ExitCode> {
             probes: BTreeMap::new(),
             completion: None,
             alerts: vec![],
+            notes: vec![],
             elapsed_ms: 0.,
             complete: true,
         };

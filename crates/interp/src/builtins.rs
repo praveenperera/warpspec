@@ -36,7 +36,6 @@ use warpspec_value::integer::Division;
 
 use crate::error::{Fault, R};
 use crate::eval::{Ctx, Deferral, Effects, Env, Machine};
-use crate::java::Taken;
 use crate::value::{Dom, Items, Lazy, Value};
 
 pub(crate) use sets::{Keeps, subset_of};
@@ -64,16 +63,16 @@ fn unlisted(set: Lazy) -> R<Value> {
 }
 
 impl<'p> Machine<'p> {
-    /// The value of operator `bi` applied to `args`
+    /// The value of `e`, operator `bi` applied to `args`
     pub(crate) fn builtin(
         &self,
-        bi: BuiltinId,
+        (e, bi): (&Expr, BuiltinId),
         args: &'p [Expr],
         env: &Env<'p>,
         cx: &Ctx,
     ) -> R<Value> {
         if let BuiltinId::Java(op) = bi {
-            return self.java_call(op, args, env, cx, Taken::Whole);
+            return self.java_call(op, args, env, cx);
         }
         self.admit_builtin(bi, args, env, cx)?;
         let ev = |i: usize| self.eval(&args[i], env, cx);
@@ -97,7 +96,9 @@ impl<'p> Machine<'p> {
             BuiltinId::Gt => arithmetic::compare(both()?, i64::gt),
             BuiltinId::Le => arithmetic::compare(both()?, i64::le),
             BuiltinId::Ge => arithmetic::compare(both()?, i64::ge),
-            BuiltinId::Range => arithmetic::range(both()?),
+            BuiltinId::Range => {
+                arithmetic::range(both()?).inspect_err(|fault| self.raised_here(fault))
+            }
 
             BuiltinId::Nat => unlisted(Lazy::Nat),
             BuiltinId::IntSet => unlisted(Lazy::Int),
@@ -146,8 +147,7 @@ impl<'p> Machine<'p> {
             BuiltinId::AtAt => {
                 let (f, g) = both()?;
                 // MethodValue wraps errors inside CombineFcn, not errors evaluating its arguments
-                stdlib::override_function(&f, &g, self.budget())
-                    .inspect_err(|fault| self.raised_here(fault))
+                stdlib::override_function(&f, &g, self.budget()).map_err(|f| self.leaves_method(f))
             }
 
             // TLC checks that the base is a set only when an operation inspects it
@@ -155,10 +155,14 @@ impl<'p> Machine<'p> {
             BuiltinId::Len => self.sequence_len(&ev(0)?),
             BuiltinId::Concat => {
                 let (a, b) = both()?;
-                self.concat(&a, &b)
+                let joined = self.concat(&a, &b)?;
+                // TLC gives back one side where the other is empty
+                let holds_any = |v: &Value| matches!(v, Value::Seq(xs, _) if !xs.is_empty());
+                self.note_made(e.id(), holds_any(&a) && holds_any(&b));
+                Ok(joined)
             }
             BuiltinId::Append => {
-                let (s, x) = both()?;
+                let (s, x) = (ev(0)?, self.held(&args[1], env, cx)?);
                 self.append(&s, x)
             }
             BuiltinId::Head => self.head(&ev(0)?),
@@ -186,13 +190,13 @@ impl<'p> Machine<'p> {
             BuiltinId::DotDiGraph => self.dot_di_graph(args, env, cx),
 
             BuiltinId::Print => {
-                let (out, v) = both()?;
+                let (out, v) = (self.held(&args[0], env, cx)?, self.held(&args[1], env, cx)?);
                 let line = vec![self.print_operand(&out)?, self.print_operand(&v)?];
                 self.print_line(line)?;
                 Ok(v)
             }
             BuiltinId::PrintT => {
-                let out = self.print_operand(&ev(0)?)?;
+                let out = self.print_operand(&self.held(&args[0], env, cx)?)?;
                 self.print_line(vec![out])?;
                 Ok(Value::TRUE)
             }
@@ -212,7 +216,7 @@ impl<'p> Machine<'p> {
                 .map_err(|fault| self.leaves_method(fault.wrapped())),
             BuiltinId::TlcGet => self.tlc_get(self.tlc_get_key(args, env, cx)?, cx),
             BuiltinId::TlcSet => {
-                let (key, v) = both()?;
+                let (key, v) = (ev(0)?, self.held(&args[1], env, cx)?);
                 self.tlc_set(key, v)
             }
             BuiltinId::RandomElement => self.random_element(args, env, cx),
@@ -224,9 +228,12 @@ impl<'p> Machine<'p> {
     /// made, once its operands have raised the errors TLC meets first
     fn admit_builtin(&self, bi: BuiltinId, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<()> {
         let (replay, at) = match (bi.facts().replay(), self.effects()) {
-            (_, Effects::Run)
+            (_, Effects::Run | Effects::Deferred(Deferral::Recount))
             | (Replay::Direct | Replay::Native, _)
-            | (Replay::ReadRegister, Effects::Deferred(Deferral::FixedRegisters)) => return Ok(()),
+            | (
+                Replay::ReadRegister,
+                Effects::Deferred(Deferral::FixedRegisters | Deferral::Reading),
+            ) => return Ok(()),
             (replay, Effects::Deferred(at)) => (replay, at),
         };
         if matches!(at, Deferral::Verification | Deferral::FixedRegisters) {
@@ -254,6 +261,7 @@ mod tests {
         use warpspec_sema::hir::{ExprKind, Literal};
 
         let int = |n| Expr::new(ExprKind::Lit(Literal::Int(n)));
+        let call = int(0);
         let args = [int(1)];
         let nested = [
             Expr::new(ExprKind::Builtin(BuiltinId::PrintT, vec![int(1)])),
@@ -281,7 +289,7 @@ mod tests {
                 (BuiltinId::Print, nested.as_slice()),
             ] {
                 assert!(matches!(
-                    m.builtin(builtin, args, &None, &Ctx::CONSTANT),
+                    m.builtin((&call, builtin), args, &None, &Ctx::CONSTANT),
                     Err(Fault::Unsupported(reason)) if reason == "PrintT in compiled witness verification"
                 ));
             }

@@ -87,6 +87,8 @@ jobs:
     name: verify (${{ matrix.package }})
     strategy:
       fail-fast: false
+      # a pull request starts this beside CI, which needs the machines for its first jobs
+      max-parallel: ${{ github.event_name == 'pull_request' && 3 || 20 }}
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -103,7 +105,7 @@ jobs:
         run: |
           set -euo pipefail
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
-      - uses: actions/cache@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
+      - uses: actions/cache/restore@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
         id: kani
         with:
           path: |
@@ -115,6 +117,13 @@ jobs:
         run: |
           set -euo pipefail
           cargo install --locked kani-verifier --version "=$KANI_VERSION"
+      - uses: actions/cache/save@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
+        if: steps.kani.outputs.cache-hit != 'true' && (github.event_name == 'pull_request' || github.ref == 'refs/heads/master')
+        with:
+          path: |
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+          key: ${{ steps.kani.outputs.cache-primary-key }}
       - name: Set up the Kani toolchain and CBMC
         run: |
           set -euo pipefail

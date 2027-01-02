@@ -144,8 +144,19 @@ pub(super) struct Broken {
     /// The successor TLC traces after `from`, `None` where Next left a variable unassigned,
     /// with its action; none for an error evaluating Next itself
     pub(super) successor: Option<(Rc<[Option<Value>]>, Label)>,
+    /// The successor no fingerprint could be taken of, which TLC builds again after `from` and
+    /// fails to print for the same reason
+    pub(super) unprinted: Option<List<Value>>,
     /// TLC checks `from` for a deadlock once the error returns ([`Search::raised_first`])
     pub(super) then_deadlocked: bool,
+}
+
+impl Broken {
+    /// Whether the successor TLC traces assigns every variable, so that checking or keeping it
+    /// failed, and not Next
+    pub(super) fn generated(&self) -> bool {
+        self.successor.is_some() && self.cause != NextCause::Incomplete
+    }
 }
 
 impl Machine<'_> {
@@ -311,12 +322,12 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             }
             Failure::Next(b) => {
                 let path = self.path(&At::Kept(b.from));
+                let generated = b.generated();
                 let action = b.action.map(|a| a.to_string());
                 let head = Head::Next(action.as_deref(), b.cause);
-                let constraint = b.cause.constraint();
                 let last = b
                     .successor
-                    .map(|(vars, label)| (vars, Some(label), constraint));
+                    .map(|(vars, label)| (vars, Some(label), generated));
                 let t = self.render_with(&path, last.as_ref(), head)?;
                 let message = placed(b.message);
                 (

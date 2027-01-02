@@ -1,0 +1,242 @@
+{
+  "case": {
+    "id": "tlc-cases-scope_unrelated_known_lhs-M",
+    "spec": "tests/specs/tlc/cases/scope_unrelated_known_lhs/M.tla",
+    "cfg": "M"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "Helper.tla": "9d86c384eeab35b2fe67aca2de4c750bc618161f36545036bd8ab975f6dffc9e",
+    "M.cfg": "dd6ff4f06791f6ae765cf920e8dce9328ee521f22cf33c37183bc8307fd96a4d",
+    "M.tla": "c5a5f628653e0f44d3d7e13f77a0ae524418a5fa604f89e6822bab3946e216f8"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported by the interpreter: the cfg entry for Known, scoped to a module or at a point"
+      }
+    },
+    "auto_cold": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for Known in Helper, whose scope defines no such operator, and TLC refuses that (\"the identifier Known does not appear in the specification\")"
+      }
+    },
+    "auto_warm": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for Known in Helper, whose scope defines no such operator, and TLC refuses that (\"the identifier Known does not appear in the specification\")"
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for Known in Helper, whose scope defines no such operator, and TLC refuses that (\"the identifier Known does not appear in the specification\")"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for Known in Helper, whose scope defines no such operator, and TLC refuses that (\"the identifier Known does not appear in the specification\")"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for Known in Helper, whose scope defines no such operator, and TLC refuses that (\"the identifier Known does not appear in the specification\")"
+      }
+    },
+    "auto_fp128": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for Known in Helper, whose scope defines no such operator, and TLC refuses that (\"the identifier Known does not appear in the specification\")"
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for Known in Helper, whose scope defines no such operator, and TLC refuses that (\"the identifier Known does not appear in the specification\")"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for Known in Helper, whose scope defines no such operator, and TLC refuses that (\"the identifier Known does not appear in the specification\")"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for Known in Helper, whose scope defines no such operator, and TLC refuses that (\"the identifier Known does not appear in the specification\")"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for Known in Helper, whose scope defines no such operator, and TLC refuses that (\"the identifier Known does not appear in the specification\")"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for Known in Helper, whose scope defines no such operator, and TLC refuses that (\"the identifier Known does not appear in the specification\")"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for Known in Helper, whose scope defines no such operator, and TLC refuses that (\"the identifier Known does not appear in the specification\")"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for Known in Helper, whose scope defines no such operator, and TLC refuses that (\"the identifier Known does not appear in the specification\")"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for Known in Helper, whose scope defines no such operator, and TLC refuses that (\"the identifier Known does not appear in the specification\")"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for Known in Helper, whose scope defines no such operator, and TLC refuses that (\"the identifier Known does not appear in the specification\")"
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for Known in Helper, whose scope defines no such operator, and TLC refuses that (\"the identifier Known does not appear in the specification\")"
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for Known in Helper, whose scope defines no such operator, and TLC refuses that (\"the identifier Known does not appear in the specification\")"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for Known in Helper, whose scope defines no such operator, and TLC refuses that (\"the identifier Known does not appear in the specification\")"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for Known in Helper, whose scope defines no such operator, and TLC refuses that (\"the identifier Known does not appear in the specification\")"
+      }
+    },
+    "auto_simulate": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for Known in Helper, whose scope defines no such operator, and TLC refuses that (\"the identifier Known does not appear in the specification\")"
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for Known in Helper, whose scope defines no such operator, and TLC refuses that (\"the identifier Known does not appear in the specification\")"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for Known in Helper, whose scope defines no such operator, and TLC refuses that (\"the identifier Known does not appear in the specification\")"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "config",
+        "message": "the cfg substitutes for Known in Helper, whose scope defines no such operator, and TLC refuses that (\"the identifier Known does not appear in the specification\")"
+      }
+    }
+  }
+}

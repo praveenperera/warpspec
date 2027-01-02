@@ -2,6 +2,7 @@
 use super::{
     Output, TraceDisplay,
     answer::{AnswerKind, VerdictOutcome},
+    render::json::next_kind,
     totals::Search,
 };
 use serde_json::{Value, json};
@@ -69,26 +70,11 @@ pub(super) fn outcome(items: &[ContinueFailure], policy: ContinueExitPolicy) -> 
 }
 
 fn fields(f: &ContinueFailure) -> (&'static str, Option<&str>) {
-    use warpspec_interp::NextCause;
     match &f.kind {
         K::Invariant(name) => ("invariant", Some(name)),
         K::InvariantError { name, .. } => ("evaluation", Some(name)),
         K::InitError { .. } | K::InitIncomplete { .. } => ("init_evaluation", None),
-        K::NextError { action, cause, .. } => (
-            match cause {
-                NextCause::Assert | NextCause::ConstraintAssert(_) => "assert",
-                NextCause::Composed => "composed_evaluation",
-                NextCause::Incomplete => "incomplete_successor",
-                NextCause::Eval
-                | NextCause::Module
-                | NextCause::Overflow
-                | NextCause::ConstraintNotBoolean(_)
-                | NextCause::ConstraintEval(_)
-                | NextCause::ConstraintModule(_)
-                | NextCause::ConstraintOverflow(_) => "next_evaluation",
-            },
-            action.as_deref(),
-        ),
+        K::NextError { action, cause, .. } => (next_kind(*cause), action.as_deref()),
         K::Deadlock => ("deadlock", None),
     }
 }

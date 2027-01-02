@@ -29,6 +29,9 @@ pub(crate) trait Regenerate<'p> {
         s: &[Value],
         level: u64,
     ) -> R<Vec<(List<Value>, Label)>>;
+    /// Takes the successors of kept state `state` from its own expansion, which met each of
+    /// them, in place of every [`Self::next_states`] on it
+    fn repeated(&mut self, state: u32);
     /// The kept state successor `t` of `s`, at depth `level`, is, where the CONSTRAINT and the
     /// ACTION_CONSTRAINT keep it (`isInModel`, `isInActions`, then its fingerprint)
     fn kept(&mut self, s: &[Value], t: &List<Value>, level: u64) -> R<Option<u32>>;
@@ -44,6 +47,7 @@ impl<'p> Regenerate<'p> for NoRevisits {
     fn next_states(&mut self, _: usize, _: &[Value], _: u64) -> R<Vec<(List<Value>, Label)>> {
         Err(no_revisit())
     }
+    fn repeated(&mut self, _: u32) {}
     fn kept(&mut self, _: &[Value], _: &List<Value>, _: u64) -> R<Option<u32>> {
         Err(no_revisit())
     }
@@ -97,11 +101,13 @@ impl RevisitEdges<'_> {
 
 /// What TLC's tableau graph evaluates on a revisit, with the run's effects: atoms on the
 /// states it meets, checked against what the search recorded of their own states, and Next
-/// again through the search
+/// again through the search. A graph of orbits decides no PROPERTY, and the states of an orbit
+/// may differ in an atom, so there nothing is checked against the record
 pub(super) struct Revisits<'a, 'p> {
     pub(super) m: &'a Machine<'p>,
     pub(super) plan: &'a Plan<'p>,
     pub(super) solution: &'a Solution,
+    pub(super) orbits: bool,
     pub(super) edges: Option<RevisitEdges<'a>>,
     pub(super) kept: Kept<'a>,
     pub(super) sbits: &'a mut BudgetedVec<u64>,
@@ -113,7 +119,7 @@ pub(super) struct Revisits<'a, 'p> {
 }
 
 impl<'p> Revisits<'_, 'p> {
-    /// State atom `k` on `s`, checked against the shared graph state even under VIEW
+    /// State atom `k` on `s`, checked against the shared graph state under VIEW
     fn state(&mut self, k: usize, at: u32, s: &Visit) -> Result<bool, Stop> {
         if s.stored == Some(at)
             && self.kept.settled(at)
@@ -124,7 +130,9 @@ impl<'p> Revisits<'_, 'p> {
         let atom = &self.plan.state[k];
         let _level = self.m.at_level(s.level);
         let value = state_atom(self.m, atom, &s.values).map_err(|f| Stop::at(atom, f))?;
-        StateRow::new(at, self.sw, self.sbits, self.sbits_set).record(k, &atom.label, value)?;
+        if !self.orbits {
+            StateRow::new(at, self.sw, self.sbits, self.sbits_set).record(k, &atom.label, value)?;
+        }
         Ok(value)
     }
 }
@@ -174,7 +182,7 @@ impl<'p> Expand for Revisits<'_, 'p> {
                         .map_err(|f| Stop::at(atom, f))
                 },
             )?;
-            if let Some((k, value)) = bit {
+            if let Some((k, value)) = bit.filter(|_| !self.orbits) {
                 self.edges
                     .as_ref()
                     .expect("only expansions revisit edges")
@@ -194,6 +202,9 @@ impl<'p> Expand for Revisits<'_, 'p> {
             && self.kept.exact(from)
         {
             self.m.budget().tick()?;
+            if action == 0 {
+                self.regen.repeated(from);
+            }
             // every action's successors at the first, as none is checked again between them
             let successors = (action == 0).then(|| self.kept.successors(from));
             return Ok(successors
@@ -245,6 +256,10 @@ impl<'p> Expand for Revisits<'_, 'p> {
 
     fn end_pair(&mut self, pair: u32) {
         self.row.end_pair(self.m, pair);
+    }
+
+    fn reorder(&mut self) {
+        self.row.reorder();
     }
 
     fn reached(&mut self, pair: u32, s: &Visit, root: bool) -> Result<(), Stop> {

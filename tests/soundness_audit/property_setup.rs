@@ -327,3 +327,64 @@ Prop == <>[](x # 1 \/ PrintT("leaked"))
         }
     }
 }
+
+#[test]
+fn liveness_setup_evaluates_constant_parts_as_tlc_does() {
+    use crate::harness::{AUTO_COLD, counts};
+    use crate::support::check;
+
+    let cases = [
+        ("assert_false", r#"<>[](x # 1 \/ Assert(FALSE, "a"))"#, true),
+        ("assert_true", r#"<>[](x # 1 \/ Assert(TRUE, "a"))"#, false),
+        (
+            "assert_state",
+            r#"<>[](x # 1 \/ Assert(x = 0, "a"))"#,
+            false,
+        ),
+        (
+            "if_true",
+            r#"IF TRUE THEN <>(x = 0) ELSE <>Assert(FALSE, "b")"#,
+            false,
+        ),
+        (
+            "if_false",
+            r#"IF FALSE THEN <>(x = 0) ELSE <>Assert(FALSE, "b")"#,
+            true,
+        ),
+        (
+            "forall_assert",
+            r#"\A i \in {1} : <>(x = 0 \/ Assert(FALSE, "q"))"#,
+            true,
+        ),
+    ];
+
+    for (name, goal, raises) in cases {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let tla = format!(
+            "---- MODULE Main ----\nEXTENDS Integers, TLC\nVARIABLE x\n\
+             Init == x = 0\nNext == UNCHANGED x\nGoal == {goal}\n====\n"
+        );
+        let (spec, conf) = write_spec(
+            dir.path(),
+            "Main",
+            &tla,
+            "INIT Init\nNEXT Next\nPROPERTY Goal\n",
+        );
+        for backend in ["interp", AUTO_COLD, "jit"] {
+            let (code, v) = check(&spec, &conf, backend, &["--no-cache".to_string()]);
+            if raises {
+                assert_eq!(code, Some(255), "{name} on {backend}: {v}");
+                assert_eq!(v["result"], "error", "{name} on {backend}: {v}");
+                assert_eq!(
+                    v["error"]["kind"], "temporal_evaluation",
+                    "{name} on {backend}: {v}"
+                );
+                assert_eq!(v["error"]["property"], "Goal", "{name} on {backend}: {v}");
+            } else {
+                assert_eq!(code, Some(0), "{name} on {backend}: {v}");
+                assert_eq!(v["result"], "ok", "{name} on {backend}: {v}");
+                assert_eq!(counts(&v), (1, 2, 1), "{name} on {backend}: {v}");
+            }
+        }
+    }
+}

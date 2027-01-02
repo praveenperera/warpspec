@@ -13,12 +13,12 @@
 
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
-use warpspec_abi::search_counts::WorkerStop;
-use warpspec_lir::meta::{ChecksRefusal, InitEmission, ModelMeta, Stop};
+use serde_json::{Value, json};
+use warpspec_lir::meta::{ChecksRefusal, ModelMeta, Stop};
 
-use crate::error::{CapacityKind, Inconsistency, SearchError};
-use crate::{LevelStop, Progress, Totals};
+use crate::dense::DenseKey;
+use crate::error::SearchError;
+use crate::{Ended, Progress, Searched, Seeds, Totals};
 
 mod growth;
 mod ordered;
@@ -133,64 +133,30 @@ pub struct PlainOutcome {
     pub frontier_restarts: Vec<Value>,
 }
 
-/// How a plain search ended, read once from its outcome so that no caller decodes stop bits
-/// or reads partial counts as totals
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PlainEnd {
-    /// The queue drained with no error: the search's closing totals, Init's generated states
-    /// included, and the states its seed level held (every kept initial state with repeats,
-    /// or one per equivalence class under `SYMMETRY` or `VIEW`)
-    Finished { totals: WorkerStop, seeded: u64 },
-    /// Init generated no state, so the search checked nothing
-    EmptyInit,
-    /// A buffer filled; the counts reach partway into the level the search stopped in
-    Capacity { kind: CapacityKind, partial: Totals },
-    /// A check failed in the level the search stopped in. The counts reach partway into that
-    /// level, and only an ordered walk names the failure TLC meets first
-    Failed { stop: Stop, partial: Totals },
-}
-
 impl PlainOutcome {
-    /// How the search ended, against the Init evidence of `meta`, the model it ran. A buffer
-    /// that filled settles the search before any check failure the same level recorded,
-    /// since the kernels stop checking a level once a buffer fills
-    pub fn end(&self, meta: &ModelMeta) -> Result<PlainEnd, SearchError> {
-        let emission = meta.init_emission()?;
-        let t = self.totals;
-        let Some(stop) = self.stop else {
-            return match emission {
-                InitEmission::Empty if t.gen_all != 0 || t.distinct != 0 => {
-                    Err(SearchError::Inconsistent(Inconsistency::EmptyInitCounted {
-                        generated: t.gen_all,
-                        distinct: t.distinct,
-                    }))
-                }
-                InitEmission::Empty => Ok(PlainEnd::EmptyInit),
-                InitEmission::Emitted { generated } => Ok(PlainEnd::Finished {
-                    totals: WorkerStop {
-                        initial: generated.get(),
-                        generated: t.gen_all,
-                        distinct: t.distinct,
-                        queue: 0,
-                        // TLC reports depth 1 once Init generated any state, even when CONSTRAINT
-                        // pruned every candidate so no BFS level ran
-                        diameter: if t.distinct == 0 && t.depth == 0 && t.gen_all == generated.get()
-                        {
-                            1
-                        } else {
-                            t.depth
-                        },
-                    },
-                    seeded: t.init,
-                }),
-            };
-        };
-        Ok(
-            match LevelStop::try_from(stop).map_err(SearchError::Inconsistent)? {
-                LevelStop::Capacity(kind) => PlainEnd::Capacity { kind, partial: t },
-                LevelStop::Replay(stop) => PlainEnd::Failed { stop, partial: t },
-            },
-        )
+    /// How the search ended
+    pub fn ended(&self) -> Ended {
+        Ended::counted(self.totals, self.stop)
+    }
+
+    /// The outcome every search reports, `dense` the key its table was a bitmap of, if it was one
+    pub fn into_searched(self, dense: Option<DenseKey>) -> Searched {
+        Searched {
+            ended: self.ended(),
+            seeds: Seeds::Listed,
+            device: self.device,
+            setup_s: self.setup_s,
+            seconds: self.seconds,
+            extra: json!({
+                "slots": self.slots,
+                "dense": dense.map(|k| json!({"bits": k.bits(), "bytes": k.bytes()})),
+                "frontier": self.frontier,
+                "table_grows": self.table_grows,
+                "frontier_grows": self.frontier_grows,
+                "frontier_restarts": self.frontier_restarts,
+                "levels": self.per_level,
+            }),
+        }
     }
 }
 

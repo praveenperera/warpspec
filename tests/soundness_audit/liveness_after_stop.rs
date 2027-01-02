@@ -360,8 +360,7 @@ Live == <>((y = 1) => (1 \\div (y - 1) = 0))
         trace: 1,
     },
     // under a SYMMETRY TLC still runs its liveness step on the stopped state, where WF's
-    // ENABLED raises. Tier 0 checks the temporal PROPERTIES by a second search over every
-    // state, so it records no graph to run that step on, and every engine refuses
+    // ENABLED raises: TLC prints the call stack after the trace and keeps the exit
     Whole {
         name: "WF raising after an error computing a successor, under a SYMMETRY",
         tla: "---- MODULE M ----
@@ -380,15 +379,13 @@ Live == <>(y = 1)
 ",
         cfg: "CONSTANTS a = a b = b\nSPECIFICATION Spec\nPROPERTY Live\nSYMMETRY Sym\nCHECK_DEADLOCK FALSE\n",
         args: &[],
-        exits: exits(1, 1, 1, 1),
+        exits: exits(255, 255, 255, 255),
         counts: (2, 2, 0),
         trace: 2,
     },
     // under a SYMMETRY a false invariant stops the search, and TLC's liveness step on the
     // stopped state raises the property's \div by zero on the violating successor with no
-    // runtime operator in the spec: TLC prints the call stack after the trace and exits 12.
-    // Tier 0's reduced search records no graph to run that step on, and the compiled
-    // searches check no temporal property here, so every engine refuses
+    // runtime operator in the spec: TLC prints the call stack after the trace and exits 12
     Whole {
         name: "a liveness atom raising after a false invariant, under a SYMMETRY",
         tla: "---- MODULE M ----
@@ -406,7 +403,7 @@ Live == <>(1 \\div (1 - y) = 5)
 ",
         cfg: "CONSTANTS a = a b = b\nSPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Live\nSYMMETRY Sym\n",
         args: &[],
-        exits: exits(1, 1, 1, 1),
+        exits: exits(12, 12, 12, 12),
         counts: (2, 2, 0),
         trace: 2,
     },
@@ -429,7 +426,7 @@ Live == <>(y = 1)
 ",
         cfg: "CONSTANTS a = a b = b\nSPECIFICATION Spec\nPROPERTY Live\nSYMMETRY Sym\n",
         args: &[],
-        exits: exits(1, 1, 1, 1),
+        exits: exits(11, 11, 11, 11),
         counts: (2, 2, 0),
         trace: 2,
     },
@@ -773,10 +770,9 @@ fn the_liveness_step_prints_after_the_trace_and_its_finalizers() {
 }
 
 /// TLC's liveness step runs every solution before it reports the safety-temporal violation
-/// one of them met. Where the rest print or raise, or the step follows another stop, TLC
-/// prints more than one error, so every engine refuses; with nothing more to evaluate the
-/// violation stands, under an ALIAS too. TLC's answers are from TLC 2026.11.28, one worker,
-/// `-fp 0`
+/// one of them met. Where the rest print, every engine refuses; where they raise, or have
+/// nothing more to evaluate, the violation stands, under an ALIAS too. TLC's answers are from
+/// TLC 2026.11.28, one worker, `-fp 0`
 #[test]
 fn a_safety_temporal_violation_waits_for_the_rest_of_the_liveness_step() {
     const BFS: &str = "INIT Init\nNEXT Next\nPROPERTY Prop\n";
@@ -793,16 +789,17 @@ fn a_safety_temporal_violation_waits_for_the_rest_of_the_liveness_step() {
             "INIT Init\nNEXT Next\nPROPERTY Prop\nALIAS Al\n",
             serde_json::json!({"y": 10}),
         ),
+        // TLC reports the \div error before the violation, whose exit and trace it keeps
+        (
+            "Next == x' = 1\nProp == (~<>(x = 0)) /\\ (<>[](1 \\div (x - x) = 0))",
+            BFS,
+            serde_json::json!({"x": 0}),
+        ),
     ];
     let refused = [
         // TLC prints <<"LIVE", 0>> before the violation
         (
             "Next == x' = 1\nProp == (~<>(x = 0)) /\\ (<>[](PrintT(<<\"LIVE\", x>>)))",
-            BFS,
-        ),
-        // TLC reports the \div error, then the violation
-        (
-            "Next == x' = 1\nProp == (~<>(x = 0)) /\\ (<>[](1 \\div (x - x) = 0))",
             BFS,
         ),
         // TLC reports the false invariant, prints <<"LIVE", 0>>, then reports P1 violated

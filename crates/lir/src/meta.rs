@@ -8,7 +8,7 @@ use std::fmt;
 mod init;
 mod live;
 
-pub use init::{InitEmission, InitError, InitEvidence, PrunedFail, Seed};
+pub use init::{InitEmission, InitError, InitEvidence, InitRow, PrunedFail, Seed};
 pub(crate) use live::LiveEntry;
 pub use live::{Atom, Check, Fair, Literal, LiveMeta, Node, Solution, lowered_liveness_tables};
 
@@ -241,6 +241,9 @@ pub struct ModelMeta {
     /// `init`; omitted on the wire when the places are the entries' own indices
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub init_at: Vec<u32>,
+    /// The initial states no visited key stands for, each at its place in Init's order
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unkeyed_init: Vec<warpspec_abi::wire::claim::UnkeyedInit>,
     /// Ordered TLC action index per slot, absent in older models
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tlc_action_ids: Vec<u32>,
@@ -523,6 +526,7 @@ impl ModelMeta {
             },
             dropped_checks: m.dropped_checks,
             init_at: m.init_at.clone(),
+            unkeyed_init: m.unkeyed_init.clone(),
             tlc_action_ids: m.tlc_action_ids.clone(),
             cursor_words: module.checked().cursor_words().get() as usize,
         }
@@ -539,7 +543,7 @@ impl ModelMeta {
             let liveness = match live.as_bool() {
                 Some(false) => serde_json::Value::Null,
                 _ => serde_json::json!({
-                    "unsupported": "the model was lowered by a generator that predates the GPU liveness pass; update warpspec-gen or clear the cache"
+                    "unsupported": "the model was lowered by a generator that predates the GPU liveness pass; generate the model again or clear the cache"
                 }),
             };
             o.insert("liveness".into(), liveness);
@@ -691,6 +695,7 @@ mod tests {
             invariant_failed: false,
             pruned: Pruned::None,
             init_at: Vec::new(),
+            unkeyed_init: Vec::new(),
             tlc_action_ids: Vec::new(),
             cursor_words: 1,
             symmetry: false,
@@ -914,6 +919,52 @@ mod tests {
                 table: "order",
                 expected: 3,
                 actual: 2
+            })
+        );
+    }
+
+    #[test]
+    fn init_rows_put_kept_and_pruned_states_in_inits_order() {
+        use warpspec_abi::wire::claim::UnkeyedInit;
+
+        let pruned = |at, state| UnkeyedInit::Pruned {
+            at,
+            state: vec![state],
+        };
+        let mut m = meta();
+        m.init = vec![4, 5];
+        m.init_generated = 4;
+        m.init_at = vec![1, 3, 2];
+        m.pruned = Pruned::Checked(PrunedCodes {
+            init: vec![1],
+            property: warpspec_abi::PRUNED_PROPERTY,
+            truncated: warpspec_abi::PRUNED_TRUNCATED,
+        });
+        assert_eq!(m.init_rows(), Ok(None));
+        m.unkeyed_init = vec![pruned(0, 8), pruned(2, 9)];
+        assert_eq!(
+            m.init_rows(),
+            Ok(Some(vec![
+                InitRow::Pruned {
+                    state: &[8],
+                    code: 0
+                },
+                InitRow::Kept(0),
+                InitRow::Pruned {
+                    state: &[9],
+                    code: 1
+                },
+                InitRow::Kept(1),
+            ]))
+        );
+        m.unkeyed_init = vec![pruned(0, 8), pruned(1, 9)];
+        assert_eq!(m.init_rows(), Err(InitError::Repeated { at: 1 }));
+        m.unkeyed_init = vec![pruned(0, 8), pruned(4, 9)];
+        assert_eq!(
+            m.init_rows(),
+            Err(InitError::Beyond {
+                at: 4,
+                generated: 4
             })
         );
     }

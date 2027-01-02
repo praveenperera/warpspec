@@ -1376,7 +1376,7 @@ fn native_result(raw: &Value, report: Report, code: Option<i32>, backend: CpuBac
     // before a runner exists. Keep the actual backend in the coverage report
     let init_probe = report.result == "error"
         && report.exit_code == 75
-        && error.kind == "init_evaluation"
+        && util::raised_in_init(&error.kind, error.site.as_deref())
         && report.cpu_backend.as_deref() == Some("interp")
         && raw["runner"].is_null()
         && raw["compiled_bfs"].is_null();
@@ -2447,6 +2447,14 @@ mod tests {
         assert_eq!(
             parse_warpspec(temporal, Some(13), rustc).outcome,
             Outcome::Fault
+        );
+        let lasso = temporal.replace(
+            r#""property":"Prop"}"#,
+            r#""property":"Prop"},"lasso_trace":{"stem":[{"action":"Initial predicate","state":1,"tla":{"x":"0"}}],"cycle":[{"action":"Next","state":2,"tla":{"x":"1"}}],"back_to":{"action":"Stuttering","state":2}}"#,
+        );
+        assert_eq!(
+            parse_warpspec(&lasso, Some(13), rustc).outcome,
+            Outcome::Temporal("Prop".into())
         );
         let other = init.replace(
             r#""exit_code":75,"#,
