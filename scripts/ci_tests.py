@@ -1590,6 +1590,7 @@ def select_audit(names: list[str], requested: set[str], shard: str | None) -> li
     missing = requested - {n.partition("::")[0] for n in selected}
     if missing:
         fail(f"no audit tests for {sorted(missing)}")
+    selected = compared(selected)
     if shard is not None:
         try:
             k, n = (int(x) for x in shard.split("/"))
