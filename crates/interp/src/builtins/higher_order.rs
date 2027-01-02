@@ -2,12 +2,13 @@
 //! evaluates their arguments, then runs a Java method that walks the elements in its own order
 
 use warpspec_sema::hir::{BuiltinId, Expr};
+use warpspec_tlc_value::tlc_enumerable;
 
 use super::arg_error;
 use super::operators::JavaSignature;
-use crate::error::{Fault, R};
+use crate::error::{Fault, R, WalkFault};
 use crate::eval::{Closure, Ctx, Env, Machine, Members, apply};
-use crate::value::{self, Budget, Lazy, Value, is_unlisted};
+use crate::value::{self, Budget, Lazy, Value};
 
 impl<'p> Machine<'p> {
     /// A CommunityModules operator TLC overrides with a Java method taking an operator: TLC
@@ -38,7 +39,9 @@ impl<'p> Machine<'p> {
         self.java_run(bi, signature.operator, &op, &vals, cx)
             .map_err(|f| match f {
                 Fault::Eval(m) | Fault::Method(m) | Fault::Sourced(m) | Fault::Undefined(m) => {
-                    signature.exception(&m)
+                    let wrapped = signature.exception(&m);
+                    self.raised_here(&wrapped);
+                    wrapped
                 }
                 other => other,
             })
@@ -60,7 +63,7 @@ impl<'p> Machine<'p> {
         };
         match (bi, vals) {
             (BuiltinId::FoldSet, [base, set]) => {
-                let xs = java_enumerable(set, name, budget)?;
+                let xs = self.java_enumerable(set, name, budget)?;
                 let mut acc = base.clone();
                 for i in 0..xs.len() {
                     budget.tick()?;
@@ -88,7 +91,7 @@ impl<'p> Machine<'p> {
                 if !set.is_set() {
                     return Err(arg_error("fourth", name, "set", set));
                 }
-                let xs = java_enumerable(set, name, budget)?;
+                let xs = self.java_enumerable(set, name, budget)?;
                 self.fold_function(op, base.clone(), fun, &xs, cx)
             }
             (BuiltinId::FoldLeft | BuiltinId::FoldLeftDomain, [base, seq]) => {
@@ -257,6 +260,19 @@ impl<'p> Machine<'p> {
         }
         Ok(Value::Int(0))
     }
+    /// The members of `set`, an argument a Java override takes as an `Enumerable`, in the order
+    /// its `elements()` walks them. TLC fails the call on a value that is no `Enumerable`, with a
+    /// message from Java's reflection, which the interpreter does not reproduce
+    fn java_enumerable(&self, set: &Value, name: &str, budget: Budget<'_>) -> R<Members> {
+        if !set.is_set() {
+            return Err(Fault::unsupported(format!(
+                "{name} of {} {set}, which is no set",
+                set.describe()
+            )));
+        }
+        refuse_unlisted(set, name)?;
+        Members::walk_in(set, budget, false, Some(self)).map_err(WalkFault::into_fault)
+    }
 }
 
 /// The 1-based index of slot `i`
@@ -275,23 +291,10 @@ fn java_function(v: &Value, which: &str, name: &str) -> R<()> {
     }
 }
 
-/// The members of `set`, an argument a Java override takes as an `Enumerable`, in the order
-/// its `elements()` walks them. TLC fails the call on a value that is no `Enumerable`, with a
-/// message from Java's reflection, which the interpreter does not reproduce
-fn java_enumerable(set: &Value, name: &str, budget: Budget<'_>) -> R<Members> {
-    refuse_unlisted(set, name)?;
-    match set {
-        Value::Set(_) | Value::Lazy(_) => Members::of(set, budget),
-        v => Err(Fault::unsupported(format!(
-            "{name} of {} {v}, which is no set",
-            v.describe()
-        ))),
-    }
-}
-
-/// Refuses a set that Java lists no members of, which `name` would walk
+/// Refuses a set whose TLC class does not implement `Enumerable` (`UserValue`s such as `Nat`,
+/// `Int`, `STRING`, `Seq(S)`), which Java reflection rejects before the method runs
 fn refuse_unlisted(set: &Value, name: &str) -> R<()> {
-    if matches!(set, Value::Lazy(l) if is_unlisted(l)) {
+    if !tlc_enumerable(set) {
         return Err(Fault::unsupported(format!(
             "{name} of the non-enumerable set {set}"
         )));

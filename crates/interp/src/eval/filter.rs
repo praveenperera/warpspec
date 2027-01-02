@@ -116,10 +116,11 @@ impl<'p> FilterSite<'_, 'p> {
         // ValueVec, which -maxSetSize bounds, and keeps a filter of any other set as
         // a lazy SetPredValue
         let reducible = value::is_reducible(&set);
-        // TLC keeps these predicates unevaluated until a later operation needs
-        // their members. In particular, a discarded successor does not run them.
+        // TLC keeps a filter of any non-reducible value (including a non-set) as a lazy
+        // SetPredValue; in particular, a discarded successor or an unlisted tuple never lists it.
         if !reducible
-            && (matches!(&set, Value::Lazy(l) if value::is_unlisted(l))
+            && (!set.is_set()
+                || matches!(&set, Value::Lazy(l) if value::is_unlisted(l))
                 || expr_has_effects(self.body))
         {
             return self.keep_lazy(m, set);
@@ -151,9 +152,7 @@ impl<'p> FilterSite<'_, 'p> {
                 Err(WalkFault::UnionOrder(f)) if union.is_some() => return Err(f),
                 r => match r.map_err(WalkFault::into_fault) {
                     Err(f)
-                        if !reducible
-                            && set.is_set()
-                            && (f.is_tlc_error() || matches!(f, Fault::MaybeEval(_))) =>
+                        if !reducible && (f.is_tlc_error() || matches!(f, Fault::MaybeEval(_))) =>
                     {
                         // building the filter raises nothing in TLC, whatever class of error
                         // listing its base would raise
@@ -164,7 +163,7 @@ impl<'p> FilterSite<'_, 'p> {
                             "a filter TLC keeps lazy over a set it lists only where it must: {f}"
                         )));
                     }
-                    Err(Fault::Unsupported(_)) if !reducible && !gave_up() && set.is_set() => {
+                    Err(Fault::Unsupported(_)) if !reducible && !gave_up() => {
                         return self.keep_lazy(m, set);
                     }
                     r => r?,

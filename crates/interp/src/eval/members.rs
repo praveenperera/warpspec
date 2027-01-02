@@ -151,7 +151,7 @@ impl Members {
     /// [`Members::of`] with why a walk failed, over the unions `set` reaches as built for this
     /// walk where `fresh_unions` holds; when `machine` is given, lazy filters are walked through
     /// it directly so [`WalkFault::UnionOrder`] is preserved across nested filters
-    pub(super) fn walk_in(
+    pub(crate) fn walk_in(
         set: &Value,
         budget: value::Budget<'_>,
         fresh_unions: bool,
