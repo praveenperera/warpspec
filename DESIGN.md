@@ -16,8 +16,11 @@ source. Each rule below has one owner. No row gets a case of its own and no limi
 - **Owner:** `Stored::set_members` in `specialize/stored.rs`, beside `set_integers`, which already did this for integers.
 - Wrong inference: a set computed on the way got the universe of the *state variables* of its sort. `SUBSET X` beside a
   variable holding subsets of `{1, 2}` had no bit for `{3}`.
-- Now the universe also has the members the proven shape of each temporary lists, when at most 256 are new.
-  More than that keeps the stored universe and its checked stop.
+- Now the universe also has the members the proven shape of each temporary lists, as far as a set of bits holds them
+  (`MAX_SET_BITS`) and the node budget compiles them. There is no constant of its own. Past that the stored universe
+  and its checked stop stay.
+- A shape knew the most members its sets have and did not use it: sets of at most 2 of 12 tuples counted as 4,096, not
+  79. `Shapes::count` and `list` read the bound now. Without that the larger universe took over a minute to compile.
 
 ## 3. An action is read where it is used (row 12): written
 - **Owner:** `analysis/infer/reads.rs`, over `CallFacts`, the one walker of what a call reaches.
@@ -29,22 +32,42 @@ Today `Rep::Fun` holds `(u64, [value; keys])`. The `u64` says which keys are pre
   `has`, `add`, `bits` and `same`. No other file shifts or masks a presence word. About 20 sites do now.
 - **What is deleted:** `MAX_UNIVERSE`, `check_universe`, and the shifts at those sites.
 - **Room follows from the value.** A function on a fixed domain has as many words as its keys need, and the existing
-  budget for register parts (`NodeBudget`) is the only ceiling.
+  budget for register parts (`NodeBudget`) is the only ceiling. Such a function stores no presence in the state.
 - **Run-time domains over a large universe** (row 1: `[m \in msgs |-> ...]`, at most 4 of 10,000 records). A slot per
-  possible key would be 10,000 slots for 4 entries. It needs a second form, a sorted list of `(key, value)` with the
-  capacity of the set it ranges over, as v0.4.0 had (`stage/rtfun.rs`). Chosen where the domain set is itself held as a
-  member list, never by a key count.
+  possible key would be 10,000 slots for 4 entries. It needs a second form, a sorted list of `(key, value)`. v0.4.0 had
+  one (`stage/rtfun.rs`) and called `RuntimeFcn` eligible for the GPU, which the interned arena is not.
+  - One place chooses the form of a sort. Where a list and a slot form of one sort meet (`=`, `IF`, `CASE`, a union,
+    `EXCEPT`, a store), that owner converts or declines. There is no second comparison.
+  - Keys are kept in TLC's order, so equal functions have equal words whatever order their keys arrived in.
+  - Its capacity is the capacity of the set it ranges over. Where that is a guess, an overflow is the typed stop that
+    names the guess, so the retry of section 1 widens it.
+- **Readers.** Cranelift, the LIR interpreter, Metal, PTX and NVRTC read the form through the shared trace walk and
+  change together. A GPU form that cannot be run here stays refused.
 
 ## 5. A fixed length is not stored (rows 9, 10): next
 - **Owner:** `Bounds::SeqLen` in `schema.rs`. It keeps only the longest length. A function on `1..1024` is stored as a
   sequence with a length of 11 bits that never changes, which makes 512 words 513.
-- It gets a shortest length too. The stored length is its distance from that, so a fixed one takes no bits.
+- It says whether every sequence has its longest length (`fixed`). Then the state stores none (`Length::Fixed`).
+- That counts only where the bounds settled before any widening and no CONSTRAINT lets a pruned successor have another
+  length. Everywhere else the length is stored as before.
+- A store still compares the length with the one length, so a shorter or longer sequence is the checked stop.
+- A saved state or cached model of the other layout has another code hash, so it is refused or compiled again.
 
-## 6. `-maxSetSize` (rows 14, 15, 16): next
+## 6. `-maxSetSize` (rows 14, 15): next
 - **Owner:** `RawEntries` in `specialize/entries.rs`.
 - Prove first: removing members cannot add repeats, so `@ \ {id}` keeps what was known of `@`.
 - Count second: where the entries have no proven bound, the run counts the entries TLC lists while it builds the set,
   and stops only past TLC's limit.
+- A register that is full before TLC's limit is WarpSpec's typed stop, never TLC's error.
+
+## 7. Room for a set built at run time (row 16): next
+`MAX_UNROLL` (4,096) says how many members the compiler lists one by one. `produce` in `specialize/sets.rs` also uses it
+as the most members a run-time set may have room for, and `UNSIZED_ROOM` (64) is a second number for the same question.
+- **Owner:** a type `SetRoom` beside `produce`: `Proven(n)` where the shape bounds the members and the register budget
+  holds them, else `Guessed(n)`. Nothing else turns a shape into a capacity.
+- A guess starts at `UNSIZED_ROOM`, and a set that outgrows it is the typed stop of a guessed size, so the retry of
+  section 1 gives it more room. The budget for register parts is the ceiling.
+- `MAX_UNROLL` keeps its value and its one meaning.
 
 ## States of more than 512 words
 Nothing here needs them: rows 9 and 10 need exactly 512 once the length is gone. The session that measures wider states

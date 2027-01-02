@@ -28,14 +28,18 @@ WORKING
 "Expected answer" is the exit code and counts of the brief's table. TLC itself has not been run here yet.
 
 ## Now
-The retry is pushed as `684171a7`. `tests/check.rs` and the repository checks were still running on it then.
+The retry is pushed as `684171a7`. Its checks are still running.
 
 | Rows | State |
 | --- | --- |
 | `Ind`, `IndInt`, `Ninety`, 7, 8 | answered by the retry |
-| 11, 13 | answered, second commit, in test |
-| 12 | answered, second commit, in test |
-| 1-6, 9, 10, 14-16 | open, see `DESIGN.md` |
+| 11, 13 | answered, committed here, in test |
+| 12 | answered, committed here, in test |
+| 9, 10 | the state fits 512 words now, still stopped by the 64-key limit of section 4 |
+| 1-6, 14-16 | open, see `DESIGN.md` |
+
+Universes of 255, 256, 257 and 1,001 new members give TLC's counts on forced `jit`. At 3,999 the node budget refuses
+the set constructor before any search. v0.4.0 gave no answer within 40 s at 1,001 or 3,999.
 
 `RuntimeFcn` (rows 1, 2) spends its time in `Universes::collect`, which compares every temporary's sort with each of
 10,000 keys. It ends in the 64-key stop. Both go with section 4 of the design.
