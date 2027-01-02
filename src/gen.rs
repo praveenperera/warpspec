@@ -2,19 +2,34 @@ use crate::{
     cache,
     commands::generate::{Gen, Target},
     dispatch::{COMPILED_EFFECTS, Engine},
+    report::Hint,
 };
-use color_eyre::eyre::{Result, ensure, eyre};
+use color_eyre::eyre::{Report, Result, ensure, eyre};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::Write,
+    num::NonZeroU64,
     path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
+use warpspec_gen::pipeline::types::{GenerationLimit, LowerError};
 use warpspec_gen::pipeline::{CompileOptions, CompilePlan, CompileRequest, CompileTarget};
 use warpspec_interp::{Options, PackedModel, RunConfig, StartupOutcome, Stop, startup};
 use warpspec_lir::{Dialect, wire};
+
+/// Why no model was generated, with what would let it compile
+fn not_compiled(error: LowerError) -> Report {
+    let hint = match &error {
+        LowerError::Declined(reason) => Hint::of_decline(reason),
+        LowerError::Internal(_) => None,
+    };
+    match hint {
+        Some(hint) => eyre!("{error}\nhint: {hint}"),
+        None => eyre!("{error}"),
+    }
+}
 
 pub(crate) fn run(mut args: Gen) -> Result<()> {
     // held until the generation ends, so an upgrade never replaces this warpspec while it
@@ -32,6 +47,11 @@ pub(crate) fn run(mut args: Gen) -> Result<()> {
         seq_words: args.seq_words,
         set_cap: args.set_cap,
         seq_cap_room: args.seq_cap_room,
+        max_code_bytes: (args.max_code_mb)
+            .and_then(|mb| NonZeroU64::new(mb.saturating_mul(1 << 20))),
+        max_temps: (args.max_temps)
+            .and_then(NonZeroU64::new)
+            .map(GenerationLimit::Requested),
         ..CompileOptions::default()
     };
     // startup is the only reader of the spec and cfg, either of which may be a pipe, so the key
@@ -140,16 +160,10 @@ pub(crate) fn run(mut args: Gen) -> Result<()> {
         let input = snap
             .compiler_input(CompileRequest::verdict(target))
             .map_err(|e| eyre!("{e}"))?;
-        let package = plan.compile(&input).map_err(|e| eyre!("{e}"))?;
+        let package = plan.compile(&input).map_err(not_compiled)?;
         let m = package
             .lir()
             .ok_or_else(|| eyre!("expected a verdict module"))?;
-        if let Some(limit) = args.max_temps.filter(|n| *n != 0) {
-            let temps = m
-                .all_funcs()
-                .fold(0u64, |n, f| n.saturating_add(f.locals.len() as u64));
-            ensure!(temps <= limit, "generated temporaries exceed --max-temps");
-        }
         ensure!(
             package.startup() == input.identity,
             "cache input does not identify the verdict package"
@@ -171,15 +185,7 @@ pub(crate) fn run(mut args: Gen) -> Result<()> {
         };
         for t in targets {
             let (ext, bytes, target_key) = match t {
-                Target::Rust => {
-                    ensure!(
-                        !args.max_code_mb.is_some_and(
-                            |n| n != 0 && rust.len() as u64 > n.saturating_mul(1 << 20)
-                        ),
-                        "generated Rust exceeds --max-code-mb"
-                    );
-                    ("rs", rust.as_bytes().to_vec(), &package_key)
-                }
+                Target::Rust => ("rs", rust.as_bytes().to_vec(), &package_key),
                 Target::Lir | Target::GpuLir => (
                     "gpu.lir",
                     wire::to_string(m.module(), &rust)?.into_bytes(),

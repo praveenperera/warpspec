@@ -380,8 +380,8 @@ Startup runs as it does in a check, but the build writes no file and starts no p
 | `--skip-liveness` | Skip liveness, initial-state and `[][A]_v` `PROPERTY` checks (retaining only `[]P` invariants) |
 | `--lib DIR` | Add a module search directory. Repeat for more directories |
 | `--cache-dir DIR` | Select the cache directory for compiled code |
-| `--max-code-mb MB` | Cap generated Rust output at MB MiB. Zero removes the limit |
-| `--max-temps N` | Limit the number of lowered temporaries. Zero removes the limit |
+| `--max-code-mb MB` | Stop if the model's generated Rust exceeds MB MiB, naming the limit that admits it. Zero removes the limit |
+| `--max-temps N` | Stop if the compiler needs more than N temporaries, naming the limit that admits them. Zero removes the limit |
 
 The manifest gives the intermediate code format, `skip_liveness`, and each file's target, path, SHA-256 and key. Relative paths start at the manifest directory. Keep the Rust file with its intermediate code. The reader checks the Rust file's digest. Generation stages all files first, then replaces each file atomically, with the manifest last.
 

@@ -64,7 +64,7 @@ pub(crate) struct Gen {
     /// Cache directory for compiled code
     #[arg(long)]
     pub cache_dir: Option<PathBuf>,
-    /// Maximum Rust output size in MiB, zero for no limit
+    /// Maximum generated Rust size in MiB, zero for no limit
     #[arg(long)]
     pub max_code_mb: Option<u64>,
     /// Limit the number of lowered temporaries, zero for no limit
