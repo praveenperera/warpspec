@@ -811,6 +811,19 @@ fn startup_functions(input: &CompilerInput<'_>, graph: &CallGraph) -> Result<(),
     Ok(())
 }
 
+/// Whether the search can evaluate again the set a kept function is over. TLC tests a member of an
+/// intersection or difference by its operands, whether it has listed the set or not
+fn startup_bound(input: &CompilerInput<'_>, e: &Expr) -> bool {
+    use BuiltinId as B;
+    match &e.kind {
+        ExprKind::Label(x) => startup_bound(input, x),
+        ExprKind::Builtin(B::Union | B::Intersect | B::SetMinus, sets) => {
+            sets.iter().all(|s| startup_bound(input, s))
+        }
+        _ => startup_constructor(input, e),
+    }
+}
+
 /// Constructors whose source still describes the value startup kept. Leave membership,
 /// enumeration and whole-value demands to their respective specializers. In particular,
 /// never turn a filter with a deferred predicate into an eagerly computed set.
@@ -825,7 +838,7 @@ fn startup_constructor(input: &CompilerInput<'_>, e: &Expr) -> bool {
         }
         // TLC evaluates the bounds once and an entry at each use, as the search does
         ExprKind::FuncCons(binds, _) => {
-            return binds.iter().all(|b| startup_constructor(input, &b.set));
+            return binds.iter().all(|b| startup_bound(input, &b.set));
         }
         ExprKind::Label(_)
         | ExprKind::RecordSet(_)

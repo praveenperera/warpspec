@@ -13,7 +13,7 @@ use super::super::{R, Spec, St, members, sorts, static_int, static_str, unsuppor
 use super::Made;
 use super::build::ranked;
 use super::compare::{COMPARED_KEYS, comparable, mixed};
-use crate::pipeline::analysis::{ExceptUpdate, FuncKind, GraphKeys, Held};
+use crate::pipeline::analysis::{ExceptUpdate, FuncKind, GraphKeys, Held, SetClass};
 use crate::pipeline::core_ir::{ArenaOp, CoreExpr, CoreVal, Sort};
 
 /// What the first key of an EXCEPT is tested against
@@ -150,9 +150,15 @@ impl<'a> Spec<'a> {
                 }
                 // the two forms take the same keys wherever neither test fails
                 Receiver::Either(c) => {
-                    if let Some(graph) = kind.converted().graph_keys() {
-                        self.unsettled(|s| s.has_key(&fv, graph, key, id))?;
-                    }
+                    let graph = match c.binds {
+                        [b] => match self.form(st, &b.set, &c.env) {
+                            SetClass::Interval => GraphKeys::Interval,
+                            SetClass::Enumerated | SetClass::Lazy(_) => GraphKeys::Listed,
+                            SetClass::Reduced | SetClass::Unknown => GraphKeys::Mixed,
+                        },
+                        _ => GraphKeys::Listed,
+                    };
+                    self.unsettled(|s| s.has_key(&fv, graph, key, id))?;
                     Some(self.unsettled(|s| s.in_bounds(c, key, st, id))?)
                 }
                 Receiver::Built | Receiver::Value => None,
@@ -166,9 +172,7 @@ impl<'a> Spec<'a> {
                 (None, Receiver::Built) => {
                     self.except_at(UpdateBase::Listed(fv), update, &keys, env, st, id)?
                 }
-                (None, Receiver::Value | Receiver::Either(_) | Receiver::Unbuilt(_)) => {
-                    self.except_at(UpdateBase::Open(fv), update, &keys, env, st, id)?
-                }
+                (None, _) => self.except_at(UpdateBase::Open(fv), update, &keys, env, st, id)?,
             };
         }
         Ok(fv)

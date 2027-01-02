@@ -399,14 +399,22 @@ enum Reader {
     None,
 }
 
+/// What startup tells of the value it kept for the definition `op`, where that is a function or
+/// filter TLC does not list
+pub(super) fn lazy_state(input: &CompilerInput<'_>, op: OpId) -> Option<LazyState> {
+    match input.startup.memos.get(op.index()) {
+        Some(Some(Err(AdmissionError::Decline(Decline::Lazy(state))))) => Some(*state),
+        _ => None,
+    }
+}
+
 /// Every function startup kept unbuilt as the value of a definition
 fn functions(input: &CompilerInput<'_>) -> HashMap<OpId, Function> {
     let mut functions = HashMap::new();
     // a definition finds the value of an earlier one, and evaluates a later one itself
     for step in &input.plan.startup.steps {
         if let StartupStep::Define(site, _) = step
-            && let Some(Some(Err(AdmissionError::Decline(Decline::Lazy(state))))) =
-                input.startup.memos.get(site.op.index())
+            && let Some(state) = lazy_state(input, site.op)
             && let def = &input.program.ops[site.op]
             && !def.recursive
             && !def.rec_fn
@@ -415,7 +423,7 @@ fn functions(input: &CompilerInput<'_>) -> HashMap<OpId, Function> {
             functions.entry(site.op).or_insert(Function {
                 owner,
                 bounds,
-                state: *state,
+                state,
             });
         }
     }

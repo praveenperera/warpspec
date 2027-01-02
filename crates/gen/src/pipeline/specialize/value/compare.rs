@@ -647,7 +647,9 @@ impl<'a> Spec<'a> {
         let Sort::Function { dom, .. } = sorts::of(f) else {
             return None;
         };
-        (matches!(kind, FuncKind::Lazy | FuncKind::NonInterval)
+        // an empty part of the domain tests its keys too, and the graph does not show its kind
+        (kind == FuncKind::LazyAlike
+            && !sorts::contains(&dom, &Sort::Bottom)
             && matches!(ks, Sort::Set(_) | Sort::Model | Sort::Bool)
             && self.keyed_alike(k, &dom))
         .then_some(GraphKeys::Mixed)

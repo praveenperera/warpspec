@@ -29,6 +29,9 @@ pub(crate) enum FuncKind {
     Built,
     /// Single ordinary bound over a SetEnumValue. Its membership and graph key tests agree.
     LazyListed,
+    /// One ordinary bound over sets of one kind, or an enumeration. Testing a key of that kind
+    /// against the lazy domain never fails, and agrees with the test of the graph
+    LazyAlike,
     /// An unconverted constructor over an interval
     LazyInterval,
     /// A `FcnLambdaValue` with a lazy domain (`[i \in SUBSET S |-> ..]`):
@@ -64,6 +67,7 @@ impl FuncKind {
             Self::BuiltNonInterval | Self::Built => Some(GraphKeys::Mixed),
             Self::Lazy
             | Self::LazyListed
+            | Self::LazyAlike
             | Self::LazyInterval
             | Self::NonInterval
             | Self::Unknown
@@ -83,6 +87,7 @@ impl FuncKind {
             | Self::BuiltNonInterval
             | Self::Lazy
             | Self::LazyListed
+            | Self::LazyAlike
             | Self::NonInterval => Some(true),
             Self::Interval | Self::LazyInterval => Some(false),
             Self::Built | Self::NotFunction | Self::Unknown => None,
@@ -98,9 +103,9 @@ impl FuncKind {
     }
 
     /// This once TLC has built the graph of the function
-    pub(crate) fn converted(self) -> Self {
+    fn converted(self) -> Self {
         match self {
-            Self::Lazy | Self::LazyListed => Self::Listed,
+            Self::Lazy | Self::LazyListed | Self::LazyAlike => Self::Listed,
             Self::LazyInterval => Self::Interval,
             Self::NonInterval => Self::BuiltNonInterval,
             Self::Unknown => Self::Built,
@@ -120,6 +125,10 @@ impl FuncKind {
         }
         if self == Self::NotFunction {
             return other;
+        }
+        let alike = |kind| matches!(kind, Self::Listed | Self::LazyListed | Self::LazyAlike);
+        if alike(self) && alike(other) {
+            return Self::LazyAlike;
         }
         let non_interval = self.converts_empty_to_record() == Some(true)
             && other.converts_empty_to_record() == Some(true);
@@ -236,6 +245,11 @@ impl<'a, 'v> Forms<'a, 'v> {
                         (true, SetClass::Reduced) => FuncKind::Built,
                         (false, SetClass::Interval) => FuncKind::LazyInterval,
                         (false, SetClass::Enumerated) if !b.tuple => FuncKind::LazyListed,
+                        (false, SetClass::Lazy(_))
+                            if !b.tuple && self.of_one_kind(&b.set, frames, next) =>
+                        {
+                            FuncKind::LazyAlike
+                        }
                         (false, SetClass::Enumerated | SetClass::Lazy(_)) => FuncKind::Lazy,
                         (true, SetClass::Lazy(_))
                         | (false, SetClass::Reduced)
