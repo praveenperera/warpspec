@@ -717,11 +717,13 @@ def focused_plan(workspace: Workspace, claim: Claim) -> dict[str, object]:
         "focused", linux_parts, macos=macos,
         windows=[job for job in windows_parts() if windows and job["part"] == "core-fast"],
         host=HOST in linked or any(target.package == HOST for target in whole),
-        action=any(target.package == ACTION for target in whole))
+        action=any(target.package == ACTION for target in whole),
+        soundness=bool(whole or linked))
 
 
 def plan_jobs(scope: str, linux: list[dict[str, object]], *, macos: list[dict[str, object]],
-              windows: list[dict[str, object]], host: bool, action: bool) -> dict[str, object]:
+              windows: list[dict[str, object]], host: bool, action: bool,
+              soundness: bool = True) -> dict[str, object]:
     direct, prebuilt = _split_linux_matrix(linux)
     return {
         "scope": scope,
@@ -732,7 +734,9 @@ def plan_jobs(scope: str, linux: list[dict[str, object]], *, macos: list[dict[st
         "windows_matrix": windows,
         "run_tests": bool(direct),
         "run_tests_prebuilt": bool(prebuilt),
-        "run_build_linux": True,
+        # the soundness job runs the tests and lists the inventory of this build too
+        "run_build_linux": bool(prebuilt) or soundness,
+        "run_soundness": soundness,
         "run_host": host,
         "run_macos": bool(macos),
         "run_windows": bool(windows),
