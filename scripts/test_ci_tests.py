@@ -147,20 +147,19 @@ class FastLocal(unittest.TestCase):
         self.assertIn("tests/soundness_audit.rs", out.getvalue())
         self.assertIn("python3 scripts/ci_tests.py run soundness_audit 7/18 --full", out.getvalue())
 
-    def test_platform_shell_failure_expands_the_reproduction_command(self):
+    def test_a_failed_shell_command_names_its_owner_and_hides_none_after_it(self):
         workflow = (ci.ROOT / ".github/workflows/ci.yml").read_text()
         report = workflow.split("  REPORT_CHECK: |\n")[1].split("\n\n")[0]
         with tempfile.TemporaryDirectory() as tmp:
             summary = Path(tmp) / "summary"
-            env = dict(os.environ, GITHUB_JOB="windows", GITHUB_STEP_SUMMARY=str(summary),
-                       CLI_TESTS_CORE_FAST="--test alias", SKIP_SLOW="--skip real_rustc")
-            command = "false warpspec-gen $CLI_TESTS_CORE_FAST -- $SKIP_SLOW"
+            env = dict(os.environ, GITHUB_JOB="host", GITHUB_STEP_SUMMARY=str(summary))
+            command = "false crates/host --test chaos"
             result = subprocess.run(["bash", "-ec", report + "\n" + command], env=env,
                                     capture_output=True, text=True)
             self.assertEqual(result.returncode, 1)
             self.assertIn("::error::", result.stdout)
-            self.assertIn("crates/gen", summary.read_text())
-            self.assertIn("false warpspec-gen --test alias -- --skip real_rustc", summary.read_text())
+            self.assertIn("failed in crates/host\n\n    false crates/host --test chaos",
+                          summary.read_text())
 
             def step(script):
                 return subprocess.run(["bash", "-ec", f"{report}\n{script}"], env=env,
@@ -172,12 +171,12 @@ class FastLocal(unittest.TestCase):
             self.assertEqual(step("set +e\ntrue\necho last").returncode, 0)
             self.assertNotIn("last", step("false\necho last").stdout)
 
-    def test_a_platform_step_that_hides_a_failure_is_refused(self):
+    def test_a_step_that_hides_a_failure_is_refused(self):
         workflow = (ci.ROOT / ".github/workflows/ci.yml").read_text()
         ci.validate_workflow(workflow)
-        for part in (" --no-fail-fast", "          set +e\n"):
+        for part, least in ((" --no-fail-fast", 9), ("          set +e\n", 3)):
             starts = [found.start() for found in re.finditer(re.escape(part), workflow)]
-            self.assertGreater(len(starts), 4)
+            self.assertGreaterEqual(len(starts), least)
             for at in starts:
                 mutant = workflow[:at] + workflow[at + len(part):]
                 with redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
@@ -409,11 +408,12 @@ class Preflight(unittest.TestCase):
             ("macos, windows, action]", "macos, action]"),
             ("length == 15", "length == 14"),
             ("fail-fast: false", "fail-fast: true"),
-            ("--skip real_rustc", "--skip real_rustc --skip slow"),
+            ("check metal:: -- --test-threads 2", "check metal:: -- --skip slow"),
             ('all(.[]; .result == "success")', 'all(.[]; .result != "failure")'),
             ('all(.[]; .result == "success" or .result == "skipped")', 'all(.[]; .result != "cancelled")'),
             ("if: always()\n", "if: success()\n"),
-            ('if [ "$SCOPE" = focused ]', 'if [ "$GITHUB_EVENT_NAME" = pull_request ]'),
+            ('python3 scripts/ci_tests.py run "macos-$PART" $SHARD',
+             'if [ "$GITHUB_EVENT_NAME" = pull_request ]; then exit 0; fi'),
         ]:
             with self.subTest(old=old), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 ci.validate_workflow(workflow.replace(old, new, 1))
@@ -425,8 +425,8 @@ class Preflight(unittest.TestCase):
         self.assertTrue(full["run_macos"])
         self.assertTrue(full["run_windows"])
         self.assertTrue(full["run_action"])
-        self.assertEqual(len(full["macos_matrix"]), 5)
-        self.assertEqual(len(full["windows_matrix"]), 2 + ci.WINDOWS_TLC_SHARDS)
+        self.assertEqual(full["macos_matrix"], ci.platform_jobs("macos"))
+        self.assertEqual(full["windows_matrix"], ci.platform_jobs("windows"))
 
         docs = ci.pr_plan({"README.md", "docs/cli.md"})
         self.assertFalse(docs["run_tests"])
@@ -443,7 +443,7 @@ class Preflight(unittest.TestCase):
 
         gen_only = ci.pr_plan({"crates/gen/src/pipeline/analysis.rs"})
         self.assertEqual([j["name"] for j in gen_only["matrix"]["include"]],
-                         ["crates", "crates-gen", "crates-lir", f"cli 1/{ci.CLI_SHARDS}",
+                         ["crates-gen", "crates-lir", "crates", f"cli 1/{ci.CLI_SHARDS}",
                           f"check 1/{ci.SHARDED['check']}", f"tlc 1/{ci.SHARDED['tlc']}"])
         self.assertFalse(gen_only["run_host"])
         self.assertFalse(gen_only["run_macos"])
@@ -817,17 +817,19 @@ class PlatformSuites(unittest.TestCase):
                for job, suites in self.recorded.items()}
         self.rejected("macos, and no job runs them there now: warpspec/pipeline_e2e", moved,
                       recorded=now)
-        given = self.workflow.replace("CLI_TESTS_CORE_FAST: ", "CLI_TESTS_CORE_FAST: --test pipeline_e2e ")
-        ci.validate_platforms(moved, given, now)
+        with patch.object(ci, "PLATFORM_CLI", (*ci.PLATFORM_CLI, "pipeline_e2e")):
+            ci.validate_platforms(moved, self.workflow, now)
 
     def test_a_suite_dropped_from_either_platform_is_refused(self):
-        self.rejected("no job runs them there now: warpspec/conform",
-                      workflow=self.workflow.replace(" --test conform", ""))
-        mac, windows = self.workflow.split("\n  windows:\n")
-        line = "-p warpspec-gen --no-fail-fast\n"
-        self.assertIn(line, windows)
-        self.rejected("ran on windows, and no job",
-                      workflow=f"{mac}\n  windows:\n{windows.replace(line, line.replace('-gen', '-gen --lib'))}")
+        with patch.object(ci, "PLATFORM_CLI", tuple(s for s in ci.PLATFORM_CLI if s != "conform")):
+            self.rejected("ran on macos, and no job runs them there now: warpspec/conform")
+        for system in ("macos", "windows"):
+            jobs = ci.platform_jobs
+            with patch.object(ci, "platform_jobs", lambda name, system=system: [
+                    job for job in jobs(name) if name != system or job["part"] != "generator"]):
+                self.rejected(f"ran on {system}, and no job runs them there now: warpspec-gen/")
+            self.rejected(f"ci.yml's {system} job must run its part",
+                          workflow=self.workflow.replace(f'run "{system}-$PART" $SHARD', "plan cli"))
 
     def test_a_new_platform_suite_has_to_be_recorded(self):
         self.rejected("add the macos suites to scripts/ci_platform_suites.json, so that they stay: "
@@ -1058,31 +1060,20 @@ class KaniPlan(unittest.TestCase):
         self.assertEqual(ci.affected_kani_crates(ci.ROOT, {"README.md"}), [])
 
 
-class WindowsShards(unittest.TestCase):
-    core = [
-        {"name": "core-fast", "part": "core-fast", "save": True},
-        {"name": "core-slow", "part": "core-slow", "save": False},
-    ]
-
-    def matrix(self, *args):
-        with redirect_stdout(io.StringIO()) as output:
-            ci.main(["windows-matrix", *args])
-        key, value = output.getvalue().split("=", 1)
-        self.assertEqual(key, "windows_matrix")
-        return json.loads(value)
-
+class JobShards(unittest.TestCase):
     def test_the_linux_jobs_of_a_full_batch(self):
         with redirect_stdout(io.StringIO()) as output:
             ci.main(["matrix"])
         jobs = json.loads(output.getvalue().removeprefix("matrix="))["include"]
         self.assertEqual([job["part"] for job in jobs],
-                         ["crates", "crates-gen", "crates-lir", *["cli"] * 4, "cache_eviction", "xtask",
-                          *["check"] * 3, *["tlc"] * 2, "cross_product"])
+                         ["crates-gen", "crates-lir", "crates", *["cli"] * 4,
+                          *["check"] * 3, *["tlc"] * 2, "cross_product", "xtask", "cache_eviction"])
         cli = [job for job in jobs if job["part"] == "cli"]
         self.assertEqual([job["shard"] for job in cli], ["1/4", "2/4", "3/4", "4/4"])
-        self.assertEqual([job["name"] for job in jobs if job["cache"] == "cli" and job["save"]],
-                         ["cli 1/4"])
-        for key in {job["cache"] for job in jobs}:
+        # those that restore no cache build nothing
+        self.assertEqual({job["part"] for job in jobs if not job["cache"]},
+                         ci.PREBUILT_CONSUMER_PARTS - {"xtask", "soundness_audit"})
+        for key in {job["cache"] for job in jobs if job["cache"]}:
             savers = [job["name"] for job in jobs if job["cache"] == key and job["save"]]
             self.assertEqual(len(savers), 1, f"{key}: {savers}")
         suites = ["alias", "check", "cache_eviction", "soundness_audit", "tlc", "widen",
@@ -1097,7 +1088,7 @@ class WindowsShards(unittest.TestCase):
             cargo.reset_mock()
             ci.main(["run", "cache_eviction"])
             calls = cargo.call_args_list
-            self.assertEqual([c.args[5] for c in calls], ["cache_eviction", "upgrade"])
+            self.assertEqual([c.args[6] for c in calls], ["cache_eviction", "upgrade"])
             self.assertEqual(len({c.kwargs["env"]["WARPSPEC_TEST_CACHE_DIR"] for c in calls}), 2)
             self.assertIn("--test-threads=1", calls[0].args)
 
@@ -1170,13 +1161,80 @@ class WindowsShards(unittest.TestCase):
                           if any(t.package == crate for t in ci.part_targets(workspace, part, ""))
                           and part not in parts}, set())
 
-    def test_the_full_matrix_runs_each_planned_shard_once(self):
-        fast, slow, *jobs = self.matrix()
-        self.assertEqual([fast, slow], self.core)
-        self.assertEqual(jobs, [
-            {"name": f"tlc {k}/3", "part": "tlc", "shard": f"{k}/3", "save": False}
-            for k in range(1, 4)
-        ])
+    def platform_runs(self, system, part, shard=None, failing=lambda args: False):
+        """The cargo commands of a macOS or Windows job, and the shards of tlc.rs among them"""
+        ran = []
+
+        def cargo(*args, **_):
+            ran.append(args)
+            if failing(args):
+                raise subprocess.CalledProcessError(101, "cargo")
+
+        with patch.dict(os.environ, WARPSPEC_CARGO_PROFILE=""), patch.object(ci, "cargo", cargo), \
+                patch.object(ci, "run_shard", lambda part, shard, *_: ran.append((part, shard))):
+            try:
+                ci.main(["run", f"{system}-{part}", *([shard] if shard else [])])
+            except subprocess.CalledProcessError:
+                ran.append("failed")
+        return ran
+
+    def test_each_platform_job_builds_once_and_the_shards_run_every_unit_once(self):
+        for system, serial in (("macos", 1), ("windows", 0)):
+            units, n = [], ci.PLATFORM_SHARDS[system]
+            for k in range(1, n + 1):
+                runs = self.platform_runs(system, "cli", f"{k}/{n}")
+                built = [args for args in runs if args[-1] == "--no-run"]
+                self.assertEqual(runs[:len(built)], built)
+                ran = runs[len(built):]
+                # one build for warpspec's suites, and one more for the Metal crate's tests
+                self.assertEqual(len([args for args in built if "--lib" not in args]), 1, system)
+                self.assertEqual({arg for args in ran for flag, arg in zip(args, args[1:])
+                                  if flag == "--test"} | {"tlc" for args in ran if args[0].endswith("-tlc")},
+                                 {arg for args in built for flag, arg in zip(args, args[1:])
+                                  if flag == "--test"})
+                for args in ran:
+                    if args[0] != "test":
+                        units.append(args)
+                        continue
+                    command = " ".join(args)
+                    self.assertIn("--no-fail-fast", command)
+                    self.assertEqual("--skip metal" in command, system == "macos", command)
+                    self.assertEqual("--test-threads=1" in command,
+                                     bool(serial) and "cache_eviction" in command)
+                    self.assertEqual("--skip real_rustc" in command, "--lib" not in command)
+                    units += re.findall(r"--test (\w+)|(--bins|-p warpspec-metal --lib)", command)
+            self.assertEqual(sorted(map(str, units)), sorted(map(str, [
+                *((suite, "") for suite in ci.PLATFORM_CLI), ("", "--bins"),
+                *([("", "-p warpspec-metal --lib")] if system == "macos" else []),
+                *((f"{system}-tlc", f"{k}/{t}") for t in [ci.SHARDED_PARTS[f"{system}-tlc"][1]]
+                  for k in range(1, t + 1))])), system)
+
+    def test_a_focused_platform_job_runs_the_suites_that_differ_by_system(self):
+        mac = "test --locked --no-fail-fast -p "
+        slow = ["cache_eviction", "upgrade"]
+        for system, suites in (("macos", ci.PLATFORM_CORE), ("windows", [*ci.PLATFORM_CORE, *slow])):
+            runs = [" ".join(args) for args in self.platform_runs(system, "core") if args[-1] != "--no-run"]
+            self.assertIn(mac + "warpspec-cachefile", runs)
+            self.assertEqual(mac + "warpspec-gen --lib" in runs, system == "macos")
+            self.assertEqual(mac + "warpspec -p warpspec-metal --lib -- --skip metal" in runs,
+                             system == "macos")
+            named = next(run for run in runs if "--bins" in run)
+            self.assertEqual(re.findall(r"--test (\w+)", named), sorted(suites))
+
+    def test_the_generator_has_a_platform_job_of_its_own(self):
+        for system in ("macos", "windows"):
+            self.assertEqual(self.platform_runs(system, "generator")[1:],
+                             [("test", "--locked", "--no-fail-fast", "-p", "warpspec-gen",
+                               "-p", "warpspec-cachefile")])
+
+    def test_platform_loads_are_balanced_around_the_longest_unit(self):
+        for system in ("macos", "windows"):
+            timings = ci.load_timings(f"{system}-cli")
+            self.assertEqual(set(timings), set(ci.platform_units(system)))
+            loads = [sum(timings[unit] for unit in shard) for shard in ci.platform_shards(system)]
+            self.assertLess(max(loads), 1.05 * max(*timings.values(), sum(loads) / len(loads)))
+
+    def test_each_windows_tlc_shard_runs_its_part_of_the_plan(self):
         names = list("abcdefghijklm")
         tests = binary("tlc", names)
         with patch.object(ci, "listed", return_value=tests) as listed, \
@@ -1184,12 +1242,12 @@ class WindowsShards(unittest.TestCase):
                 redirect_stderr(io.StringIO()):
             ci.main(["plan", "windows-tlc"])
             listed.assert_called_once_with("tlc")
-            for i, job in enumerate(jobs):
+            for i, shard in enumerate(("1/3", "2/3", "3/3")):
                 mine = names[i::3]
-                ci.main(["run", "windows-tlc", job["shard"], "--", "--quiet"])
+                ci.main(["run", "windows-tlc", shard, "--", "--quiet"])
                 run.assert_called_once_with(tests, mine, ["--quiet"])
                 run.reset_mock()
-                expected = f"tlc {job['shard']}: {len(mine)} tests\n"
+                expected = f"tlc {shard}: {len(mine)} tests\n"
                 self.assertIn(expected + "".join(f"  {name}\n" for name in mine), plan.getvalue())
 
     def test_windows_weights_drive_execution_and_cover_new_tests(self):
@@ -1208,54 +1266,17 @@ class WindowsShards(unittest.TestCase):
         self.assertEqual(actual, expected)
         self.assertEqual(sorted(name for group in actual for name in group), names)
 
-    def test_windows_core_runs_the_original_commands_once(self):
+    def test_the_metal_job_runs_what_hosted_macos_skips(self):
         workflow = (ci.ROOT / ".github/workflows/ci.yml").read_text()
-        windows = workflow.split("\n  windows:\n")[1].split("\n  action:\n")[0]
-        self.assertIn("include: ${{ fromJSON(needs.test-plan.outputs.windows_matrix) }}", windows)
-        self.assertIn("  SKIP_SLOW: --skip real_rustc\n", workflow)
-        branches = re.split(r'(?:if|elif) \[ "\$PART" = "(core-\w+)" \]; then', windows)
-        self.assertCountEqual(branches[1::2], [job["part"] for job in self.core])
-        commands = {part: re.findall(r"^ +(cargo test .+)$", body, re.M)
-                    for part, body in zip(branches[1::2], branches[2::2])}
-        # a focused plan runs core-fast alone
-        self.assertEqual(commands, {
-            "core-slow": [
-                "cargo test --locked --profile ci-test -p warpspec-gen --no-fail-fast"],
-            "core-fast": [
-                "cargo test --locked --profile ci-test -p warpspec-cachefile --no-fail-fast",
-                "cargo test --locked --profile ci-test -p warpspec --no-fail-fast --bins "
-                "$CLI_TESTS_CORE_FAST $CLI_TESTS_CORE_SLOW -- $SKIP_SLOW"],
-        })
-
-    def test_macos_core_covers_windows_suites_and_routes_metal_tests(self):
-        workflow = (ci.ROOT / ".github/workflows/ci.yml").read_text()
-        groups = {}
-        for line in workflow.splitlines():
-            if line.startswith("  CLI_TESTS_CORE_"):
-                key, args = line.strip().split(": ")
-                self.assertEqual(set(args.split()[::2]), {"--test"})
-                groups[key] = args.split()[1::2]
-        fast = groups["CLI_TESTS_CORE_FAST"]
-        slow = groups["CLI_TESTS_CORE_SLOW"]
-        self.assertCountEqual(fast + slow, [
-            "alias", "cache_doctor", "cache_eviction", "code_cache", "conform", "dfid",
-            "metamorphic", "progress", "schema", "seq_errors", "single_binary", "upgrade",
-            "warm_traced_cache",
-        ])
-        self.assertCountEqual(slow, ["cache_eviction", "upgrade"])
         mac = workflow.split("\n  macos:\n")[1].split("\n  windows:\n")[0]
-        self.assertIn("$CLI_TESTS_CORE_FAST -- --skip metal", mac)
-        self.assertIn("--test cache_eviction -- --skip metal $SKIP_SLOW --test-threads=1", mac)
-        self.assertIn("--test upgrade -- --skip metal $SKIP_SLOW", mac)
         self.assertIn("--test alias --test cache_doctor -- metal", mac)
-        for suite in set(fast + slow + ["tlc"]) - {"alias", "cache_doctor"}:
+        for suite in {*ci.PLATFORM_CLI, "tlc"} - {"alias", "cache_doctor"}:
             source = (ci.ROOT / "tests" / f"{suite}.rs").read_text()
             self.assertNotRegex(source, r"(?m)^\s*(?:fn|mod)\s+\w*metal\w*\b", suite)
         self.assertIn("matrix.part == 'metal' && needs.choose-runner.outputs.macos", mac)
 
     def test_hosted_macos_skips_every_unit_test_that_opens_a_metal_device(self):
         workflow = (ci.ROOT / ".github/workflows/ci.yml").read_text()
-        self.assertIn("cargo test --locked --no-fail-fast --profile ci-test -p warpspec -p warpspec-metal --lib -- --skip metal\n", workflow)
         self.assertIn("cargo test --locked --no-fail-fast -p warpspec-metal --lib\n", workflow)
         opens = []
         for path in sorted((ci.ROOT / "crates/metal/src").rglob("*.rs")):
@@ -1525,6 +1546,21 @@ class TimingWeightedShards(unittest.TestCase):
             manifest = root / "prebuilt-manifest.json"
             built = {"warpspec": "target/ci-test/warpspec",
                      "suites": {"check": "target/ci-test/deps/check-123"}}
+            suites = built["suites"] | {"alias": "target/ci-test/deps/alias-1",
+                                        "cache_eviction": "target/ci-test/deps/alias-1"}
+            (exe.parent / "alias-1").write_text(f'#!/bin/sh\necho "$@" >> {root}/ran\nexit 3\n')
+            (exe.parent / "alias-1").chmod(0o755)
+            manifest.write_text(json.dumps(built | {"commit_sha": "a" * 40, "suites": suites}))
+            with patch.object(ci, "ROOT", root), patch.object(ci, "cargo") as cargo, \
+                    patch.object(ci, "head_commit", return_value="a" * 40), \
+                    patch.dict(os.environ, WARPSPEC_PREBUILT_MANIFEST=str(manifest)), \
+                    redirect_stderr(io.StringIO()), self.assertRaises(subprocess.CalledProcessError), \
+                    ci.every_command() as attempt:
+                ci.run_suites(attempt, ["alias", "cache_eviction"], ["--quiet"])
+            cargo.assert_not_called()
+            # a suite runs after one that failed, and where it has to, one test at a time
+            self.assertEqual((root / "ran").read_text(), "--quiet\n--quiet --test-threads=1\n")
+            self.assertTrue((root / "target/tmp").is_dir())
             for commit in ({}, {"commit_sha": "b" * 40}):
                 manifest.write_text(json.dumps(built | commit))
                 with patch.object(ci, "ROOT", root), \

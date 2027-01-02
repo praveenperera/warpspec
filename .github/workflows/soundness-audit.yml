@@ -149,16 +149,6 @@ jobs:
           jq -r '.warpspec, .suites[]' prebuilt-manifest.json | xargs chmod +x
           echo "WARPSPEC_PREBUILT_MANIFEST=$GITHUB_WORKSPACE/prebuilt-manifest.json" >> "$GITHUB_ENV"
 
-      # the rustc-cli suites are not prebuilt
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: matrix.part == 'rustc-cli'
-        with:
-          workspaces: |
-            . -> target
-            xtask -> target
-          shared-key: test-cli-ci-test
-          save-if: false
-
       - name: Fetch the corpus and libraries the tests parse
         run: cargo fetch-corpus
 

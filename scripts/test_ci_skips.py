@@ -23,7 +23,7 @@ class Skips(unittest.TestCase):
         self.assertEqual(self.problems(), [])
         named = {(job.workflow, job.name or job.job) for job in self.jobs}
         self.assertLessEqual({
-            ("ci.yml", "cli 2/4"), ("ci.yml", "core-slow"), ("ci.yml", "tlc 3/3"),
+            ("ci.yml", "cli 2/4"), ("ci.yml", "generator"), ("ci.yml", "cli 4/4"),
             ("soundness-audit.yml", "rustc-tlc 1/1"), ("soundness-audit.yml", "soundness_audit 18/18"),
             ("release.yml", "upload-assets")}, named)
 
