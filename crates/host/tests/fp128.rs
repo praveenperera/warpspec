@@ -2,13 +2,17 @@
 //! every model whose 64-bit fingerprints do not collide, with the same verdict, counts, trace
 //! and liveness pass, and every mode that keeps 64-bit keys must refuse it before it searches
 
-use std::path::PathBuf;
-use std::process::{Command, Output};
+#[path = "support/runner.rs"]
+mod runner;
 
+use std::path::PathBuf;
+use std::process::Output;
+
+use runner::warpspec_host;
 use serde_json::Value;
 
 fn host(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_warpspec-host")).args(args).output().expect("run warpspec-host")
+    warpspec_host().args(args).output().expect("run warpspec-host")
 }
 
 fn stderr(o: &Output) -> String {

@@ -3,9 +3,12 @@
 //! traces must match TLC's and the fixed-table search's, and the spill directory must be empty
 //! once the run ends
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+#[path = "support/runner.rs"]
+mod runner;
 
+use std::path::{Path, PathBuf};
+
+use runner::warpspec_host;
 use serde_json::Value;
 
 /// A run's exit status, its JSON summary (null when it printed none) and its stdout and stderr
@@ -17,7 +20,7 @@ struct Run {
 }
 
 fn host(args: &[&str]) -> Run {
-    let out = Command::new(env!("CARGO_BIN_EXE_warpspec-host")).args(args).output().expect("run warpspec-host");
+    let out = warpspec_host().args(args).output().expect("run warpspec-host");
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let json = stdout.lines().last().and_then(|l| serde_json::from_str(l).ok()).unwrap_or(Value::Null);
     Run { ok: out.status.success(), json, stdout, stderr: String::from_utf8_lossy(&out.stderr).into_owned() }

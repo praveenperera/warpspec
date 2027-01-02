@@ -3,9 +3,13 @@
 //! trace must match TLC's. Only a runner built with the `dynamic` feature loads one
 #![cfg(feature = "dynamic")]
 
+#[path = "support/runner.rs"]
+mod runner;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use runner::warpspec_host;
 use serde_json::Value;
 
 fn fixtures() -> PathBuf {
@@ -35,7 +39,7 @@ fn host(args: &[&str]) -> (bool, Value, String) {
 
 /// `warpspec-host` with `args`, run in `dir`
 fn host_in(dir: &Path, args: &[&str]) -> (bool, Value, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_warpspec-host")).args(args).current_dir(dir).output().expect("run warpspec-host");
+    let out = warpspec_host().args(args).current_dir(dir).output().expect("run warpspec-host");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let json = stdout.lines().last().and_then(|l| serde_json::from_str(l).ok()).unwrap_or(Value::Null);
     (out.status.success(), json, String::from_utf8_lossy(&out.stderr).into_owned())
@@ -192,7 +196,7 @@ fn c_model_checkpoints_resume_under_the_same_library() {
     };
     // a checkpoint at this depth pauses the run, as SIGINT would
     let pause = |lib: &Path, d: &Path| {
-        let out = Command::new(env!("CARGO_BIN_EXE_warpspec-host"))
+        let out = warpspec_host()
             .args(["gen-cpu-bfs", "--threads", "2", "--checkpoint-interval", "0", "--lib"])
             .arg(lib)
             .arg("--checkpoint")
