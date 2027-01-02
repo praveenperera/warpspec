@@ -161,11 +161,12 @@ SHARDED_PARTS = {
     "rustc-cross_product": ("cross_product", RUSTC_SHARDS["rustc-cross_product"]),
 }
 
+# How the name of a test ends that runs only the rustc backend. With TEST_RUSTC off it would pass
+# and check nothing, so a job without it leaves the test out
+ONLY_RUSTC = "_on_rustc"
 # cross_product names a test for each backend, and its rustc cells took 10 of the suite's 13
-# minutes. They would pass without comparing anything when TEST_RUSTC is off, so they run only in
-# the job that sets it, which leaves out the cells of the others. Its tests named for no backend go
-# through several, so both jobs run them
-RUSTC_CELLS = "_on_rustc"
+# minutes. The job that compares them leaves out the cells of the others. Its tests named for no
+# backend go through several, so both jobs run them
 OTHER_CELLS = ("_on_jit", "_on_auto_cold")
 
 # The parts that build nothing of the workspace themselves: they wait for build-linux and run its
@@ -1182,13 +1183,28 @@ def check_shard_args(extra: list[str]) -> None:
                  f"it accepts: {', '.join(sorted(SHARD_FLAGS | SHARD_OPTIONS))}")
 
 
+def compared(names: list[str]) -> list[str]:
+    """The tests among `names` that check something with TEST_RUSTC as it is"""
+    on = os.environ.get(TEST_RUSTC) == "1"
+    return [name for name in names if on or not name.endswith(ONLY_RUSTC)]
+
+
+def left_out(suites: Iterable[str]) -> list[str]:
+    """The libtest arguments that leave out the tests of `suites` that would check nothing"""
+    def holds_one(suite: str) -> bool:
+        sources = [ROOT / f"tests/{suite}.rs", *(ROOT / "tests" / suite).rglob("*.rs")]
+        return any(re.search(rf"\w{ONLY_RUSTC}\b", path.read_text()) for path in sources if path.is_file())
+
+    return [] if os.environ.get(TEST_RUSTC) == "1" or not any(map(holds_one, suites)) else ["--skip", ONLY_RUSTC]
+
+
 def shard_names(part: str, names: list[str]) -> list[str]:
     """The tests of its suite that `part` shares among its shards"""
     if part == "macos-tlc":
         return [name for name in names if "metal" not in name and "real_rustc" not in name]
     if part == "rustc-cross_product":
         return [name for name in names if not name.endswith(OTHER_CELLS)]
-    return names
+    return names if part in RUSTC_SHARDS else compared(names)
 
 
 def run_shard(part: str, shard: str | None, extra: list[str], full: bool) -> None:
@@ -1286,9 +1302,8 @@ def run_suites(attempt: Callable[..., bool], suites: list[str], extra: list[str]
     """Whole suites of warpspec, from the prebuilt binaries where there are any"""
     def arguments(group: list[str]) -> list[str]:
         named = any(a.split("=", 1)[0] == "--test-threads" for a in extra)
-        idle = "cross_product" in group and os.environ.get(TEST_RUSTC) != "1"
         return [*extra, *(["--test-threads=1"] if SERIAL_CLI & {*group} and not named else []),
-                *(["--skip", RUSTC_CELLS] if idle else [])]
+                *left_out(group)]
 
     built = [binary for suite in suites if (binary := prebuilt(suite))]
     if built:
@@ -1394,8 +1409,9 @@ def run_platform(system: str, part: str, shard: str | None) -> None:
             if command.tlc:
                 attempt(f"{system}-tlc", command.tlc, [], False, run=run_shard)
             else:
-                attempt(*test, *command.selection,
-                        *(["--", *command.arguments] if command.arguments else []))
+                arguments = [*command.arguments, *left_out(
+                    value for flag, value in itertools.pairwise(command.targets) if flag == "--test")]
+                attempt(*test, *command.selection, *(["--", *arguments] if arguments else []))
 
 
 def run(part: str, shard: str | None, extra: list[str], full: bool) -> None:
@@ -1739,6 +1755,11 @@ def slice_checks(paths: set[str], found: Slice) -> Iterator[Check]:
         if target.package == ACTION or needs_gpu(target):
             continue
         owner = target_owner(target)
+        idle = left_out([target.suite]) if target.package == CLI and target.suite else []
+        if idle and isinstance(part, Tests):
+            names = tuple(compared(list(part.names)))
+            part = replace(part, names=names) if names else Suite(target, f"{part.reason}, for rustc alone")
+            edited.add(target)
         match part:
             case Tests(names=names, reason=reason):
                 print(f"slice: {len(names)} tests of {owner}, reached from {reason}", file=sys.stderr)
@@ -1757,8 +1778,8 @@ def slice_checks(paths: set[str], found: Slice) -> Iterator[Check]:
                     yield Check("fast-audit", owner, ("python3", "scripts/ci_tests.py", "fast-audit"))
             case Suite(reason=reason):
                 print(f"slice: all tests of {owner}, because of {reason}", file=sys.stderr)
-                yield Check("test", owner,
-                            ("cargo", "test", *prof, *target_args(target)))
+                yield Check("test", owner, ("cargo", "test", *prof, *target_args(target),
+                                            *(["--", *idle] if idle else [])))
     for (package, reason), held in itertools.groupby(sorted(left), key=lambda row: row[:2]):
         names = [name for _, _, name in held]
         print(f"slice: left to CI ({reason}): {package} {', '.join(names)}", file=sys.stderr)

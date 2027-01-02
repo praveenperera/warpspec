@@ -1136,16 +1136,49 @@ class RustcComparison(unittest.TestCase):
     def test_the_cells_of_one_backend_run_where_they_compare_something(self):
         source = (ci.ROOT / "tests/cross_product.rs").read_text()
         cells = re.findall(r"^    (\w+): &\w+, [\w\"]+;$", source, re.M)
-        rustc = [name for name in cells if name.endswith(ci.RUSTC_CELLS)]
+        rustc = [name for name in cells if name.endswith(ci.ONLY_RUSTC)]
         self.assertEqual((len(cells), len(rustc)), (12, 4))
         self.assertEqual(ci.shard_names("rustc-cross_product", cells), rustc)
-        for value, skipped in (("", True), ("1", False)):
-            attempt = Mock()
-            with patch.dict(os.environ, {ci.TEST_RUSTC: value}), \
-                    patch.object(ci, "prebuilt", return_value=None):
-                ci.run_suites(attempt, ["upgrade", "cross_product"], [])
-            arguments = attempt.call_args.args
-            self.assertEqual(arguments[-2:] == ("--skip", ci.RUSTC_CELLS), skipped, arguments)
+        # `--skip` takes any part of a name
+        self.assertEqual({path for path, text in self.workspace.text.items()
+                          if path.startswith("tests/") and re.search(rf"fn \w*{ci.ONLY_RUSTC}\w", text)}, set())
+        for part in ("check", "tlc", "soundness_audit"):
+            self.assertEqual(ci.shard_names(part, cells), [n for n in cells if n not in rustc])
+
+    def test_no_job_passes_a_test_that_would_check_nothing(self):
+        target = ci.Target("warpspec", "planted")
+        command = ci.PlatformCommand(("warpspec",), ("--test", "planted"))
+        named = [ci_slice.Tests(target, ("one_on_jit", "one_on_rustc"), "an edit"),
+                 ci_slice.Tests(target, ("one_on_rustc",), "an edit")]
+
+        def arguments(variable, source):
+            """What each way to run a suite passes to libtest"""
+            attempt, given = Mock(return_value=True), []
+            with tempfile.TemporaryDirectory() as tmp, patch.object(ci, "ROOT", Path(tmp)), \
+                    patch.dict(os.environ, {ci.TEST_RUSTC: variable}), \
+                    patch.object(ci, "prebuilt", return_value=None), patch.object(ci, "keep_cache"), \
+                    patch.object(ci, "needs_gpu", return_value=False), \
+                    patch.object(ci, "workspace_at", return_value=self.workspace), \
+                    patch.object(ci, "platform_commands", return_value=[command]), \
+                    patch.object(ci, "every_command", return_value=contextlib.nullcontext(attempt)), \
+                    redirect_stderr(io.StringIO()):
+                (Path(tmp) / "tests/planted").mkdir(parents=True)
+                (Path(tmp) / "tests/planted/cells.rs").write_text(source)
+                ci.run_suites(attempt, ["alias", "planted"], [])
+                given.append(attempt.call_args.args)
+                ci.run_platform("windows", "core", None)
+                given.append(attempt.call_args.args)
+                given += [check.command for part in named
+                          for check in ci.slice_checks(set(), ci_slice.Slice((part,)))]
+            return [args[args.index("--") + 1:] if "--" in args else () for args in given]
+
+        gated = "#[test]\nfn one_on_rustc() {}\n"
+        left_out = ("--skip", "_on_rustc")
+        self.assertEqual(arguments("", gated),
+                         [left_out, left_out, ("--exact", "one_on_jit"), left_out])
+        self.assertEqual(arguments("1", gated),
+                         [(), (), ("--exact", "one_on_jit", "one_on_rustc"), ("--exact", "one_on_rustc")])
+        self.assertEqual(arguments("", "#[test]\nfn one_on_jit() {}\n")[:2], [(), ()])
 
     def test_every_reader_has_a_job_that_turns_the_comparison_on(self):
         ci.validate_rustc(self.workspace, self.workflows)
@@ -2104,6 +2137,8 @@ class TimingWeightedShards(unittest.TestCase):
                                         "cache_eviction": "target/ci-test/deps/alias-1"}
             (exe.parent / "alias-1").write_text(f'#!/bin/sh\necho "$@" >> {root}/ran\nexit 3\n')
             (exe.parent / "alias-1").chmod(0o755)
+            (root / "tests").mkdir()
+            (root / "tests/cross_product.rs").write_text('packed_on_rustc: &PACKED, "rustc";')
             manifest.write_text(json.dumps(built | {"commit_sha": "a" * 40, "suites": suites}))
             with patch.object(ci, "ROOT", root), patch.object(ci, "cargo") as cargo, \
                     patch.object(ci, "head_commit", return_value="a" * 40), \
