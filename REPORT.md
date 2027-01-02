@@ -1,4 +1,7 @@
-HANDOVER: 7e32ce302792ae7a87953215552dada455f66dd8
+WORKING: a new session took over at 7e32ce302792ae7a87953215552dada455f66dd8
+Mode: 1 "permissionMode":"auto"
+
+Setup of the new session: clone and push work, Rust 1.100.1, v0.4.0 binary installed, TLC builds from the pinned commit, free disk 60 GB. No rule is implemented yet. R09 comes first. Everything below is the survey of the earlier session.
 
 # Library operators, startup and action shapes
 
