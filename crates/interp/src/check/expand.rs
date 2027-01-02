@@ -228,8 +228,10 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 // TLC's Worker.addElement increments statesGenerated before checking whether
                 // every variable is assigned, so an incomplete successor counts once in
                 // generated without entering the distinct set or the queue
-                if f.partial.is_some() {
+                if let Some(partial) = &f.partial {
                     count += 1;
+                    let name = &partial.label.name;
+                    self.m.output.regenerated.successors(name, 1);
                 }
             }
         }
@@ -264,6 +266,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 message,
                 cause,
                 successor,
+                unprinted: self.unprinted.take(),
                 then_deadlocked,
             });
             // TLC's -continue stops at that deadlock, after the error
@@ -583,7 +586,11 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         // class of the exception as it does in Next: 255 for a standard module's
         // `EvalException` (`\div` by 0, `Head(<<>>)`), 75 for another error (an index outside
         // a tuple)
+        // the steps of the search have none to a successor that is not admitted or pruned, but
+        // TLC counted it as Next gave it
+        let uncounted = || self.m.output.regenerated.successors(&act.name, 1);
         let broken = |message: CheckError, cause| {
+            uncounted();
             Ok(Some(Failure::Next(Broken {
                 from: i,
                 in_compose: false,
@@ -591,6 +598,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 message,
                 cause,
                 successor: Some((t.iter().cloned().map(Some).collect(), act.label())),
+                unprinted: None,
                 // a constraint's error comes after TLC generated the successor
                 then_deadlocked: false,
             })))
@@ -621,6 +629,8 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             let derived = match self.derived_key(State::Held(t), depth) {
                 Ok(d) => d,
                 Err(f) => {
+                    uncounted();
+                    self.unprinted = Some(t.to_list());
                     if self.prog.plan.view.is_some() {
                         self.evidence.failed_view(
                             self.m.budget(),

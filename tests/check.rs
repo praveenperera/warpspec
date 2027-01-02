@@ -12221,8 +12221,8 @@ fn dump_dot_and_coverage_match_tlc() {
         assert_eq!((g.states, g.ranks), (vec![], vec![]), "{spec}");
     }
 
-    // an action PROPERTY's dump and coverage stop at the first step that fails it, where TLC's
-    // dump and totals do
+    // an action PROPERTY's dump and totals stop at the first step that fails it, where TLC's do,
+    // and the coverage adds what TLC generates rebuilding the trace to it twice
     let act = dir.path().join("actfirst.dot");
     let act_arg = act.to_str().expect("utf-8 path");
     let out = run(&[
@@ -12245,7 +12245,7 @@ fn dump_dot_and_coverage_match_tlc() {
     );
     assert_eq!(
         coverage_rows(&v),
-        [("Init".to_string(), 1, 1), ("Next".to_string(), 1, 1)]
+        [("Init".to_string(), 2, 2), ("Next".to_string(), 1, 5)]
     );
 
     // and at the first step whose action PROPERTY fails to evaluate: A's step to x = 1, so

@@ -41,8 +41,8 @@ struct Case {
     /// Generated, distinct, depth and queue
     counts: [u64; 4],
     trace: &'static [State],
-    /// Generated and distinct states of `Init`, `A` and `B`. TLC's own table adds what
-    /// its diagnostic passes after an error generate, for any check that raises
+    /// Generated and distinct states of `Init`, `A` and `B`, with what TLC's passes after an
+    /// error generate again
     coverage: [(u64, u64); 3],
     /// The states in the order TLC writes them
     states: &'static [State],
@@ -62,7 +62,7 @@ V == <<x, y, 6 \div (2 - x)>>",
         message: r"The second argument of \div is 0.",
         counts: [4, 3, 2, 1],
         trace: &[(0, 0), (1, 1)],
-        coverage: [(1, 1), (1, 1), (1, 1)],
+        coverage: [(2, 2), (5, 1), (1, 1)],
         states: &[(0, 0), (1, 1), (1, 0)],
         edges: &[((0, 0), "A", (1, 1)), ((0, 0), "B", (1, 0))],
         ranks: &[&[(0, 0)]],
@@ -81,7 +81,7 @@ Keep == ~(x = 1 /\ y = 1)",
         message: "Attempted to access index 3 of tuple\n<<10, 20>>\nwhich is out of bounds.",
         counts: [5, 3, 3, 1],
         trace: &[(0, 0), (1, 0)],
-        coverage: [(1, 1), (2, 2), (1, 0)],
+        coverage: [(2, 2), (5, 2), (4, 0)],
         states: &[(0, 0), (1, 0), (2, 0)],
         edges: &[((0, 0), "A", (1, 0)), ((1, 0), "A", (2, 0))],
         ranks: &[&[(0, 0)], &[(1, 0)]],
@@ -96,7 +96,7 @@ C == 6 \div (2 - x) > 0",
         message: r"The second argument of \div is 0.",
         counts: [4, 3, 2, 1],
         trace: &[(0, 0), (1, 1), (2, 0)],
-        coverage: [(1, 1), (1, 1), (1, 1)],
+        coverage: [(2, 2), (5, 1), (1, 1)],
         states: &[(0, 0), (1, 1), (1, 0)],
         edges: &[((0, 0), "A", (1, 1)), ((0, 0), "B", (1, 0))],
         ranks: &[&[(0, 0)]],

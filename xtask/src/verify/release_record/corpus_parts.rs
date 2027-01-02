@@ -974,7 +974,6 @@ mod tests {
     use super::*;
     use summaries::{PairResult, judge_pair};
 
-
     fn ok(counts: &Counts) -> RawRun {
         let report = json!({
             "tool": "warpspec", "version": "0.5.0", "exit_code": 0, "result": "ok",

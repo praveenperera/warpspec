@@ -131,7 +131,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         let mut step = 0u64;
         m.start_diagnostic(DiagnosticPass::Step);
         let met = 'actions: {
-            for index in 0..actions.len() {
+            for (index, action) in actions.iter().enumerate() {
                 let mut states = Vec::new();
                 let mut collect = |vars: &[Option<Value>], act: &crate::action::Act| {
                     Batch::check_size(states.len(), self.prog.max_set_size)?;
@@ -166,7 +166,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 }
                 m.output
                     .regenerated
-                    .successors(&actions[index].act.name, states.len() as u64);
+                    .successors(&action.act.name, states.len() as u64);
                 if matches!(counts, ReplayCounts::AddVectors) {
                     self.stats.credit(states.len() as u64)?;
                 }

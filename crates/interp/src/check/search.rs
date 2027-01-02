@@ -60,6 +60,8 @@ pub(super) struct Search<'m, 'p, E> {
     pub(super) past_slots: bool,
     /// States kept since the memory the process holds was last read
     pub(super) since_measured: u32,
+    /// The successor the search could take no fingerprint of, where it stops
+    pub(super) unprinted: Option<crate::list::List<crate::value::Value>>,
     /// The state graph the liveness checks search, recorded when the program has any
     pub(super) live: Option<Recorder<'p>>,
     /// Why the search records no graph to run TLC's liveness step on, though it checks
@@ -271,6 +273,7 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
         full: false,
         past_slots: false,
         since_measured: 0,
+        unprinted: None,
         live,
         unrecorded: None,
         exec: exec.clone(),

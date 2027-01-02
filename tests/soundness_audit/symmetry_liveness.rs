@@ -673,7 +673,8 @@ fn graph_options_keep_the_answer_of_symmetry_liveness() {
 
 /// A temporal check that passes over every state still writes the dump of the search by orbits,
 /// whose 9 states TLC (2026.12.27, `-workers 1`) dumps, and its `--coverage` counts the successors
-/// TLC's liveness step generates again
+/// TLC's liveness step generates again. Its plain list shows each of the 9 once more, as the
+/// liveness step adds the expanded state to its successors
 #[test]
 fn a_passing_symmetry_liveness_check_dumps_the_search_by_orbits() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -683,9 +684,9 @@ fn a_passing_symmetry_liveness_check_dumps_the_search_by_orbits() {
     let runs = (BACKENDS.into_iter().map(|b| (b, &[][..])))
         .chain([("jit", &spilling[..]), ("auto", &spilling[..])]);
     for (backend, storage) in runs {
-        for (flag, path, state) in [
-            ("--dump-dot", &dot, "[label=\"/\\"),
-            ("--dump-states", &states, "State "),
+        for (flag, path, state, listed) in [
+            ("--dump-dot", &dot, "[label=\"/\\", 9),
+            ("--dump-states", &states, "State ", 18),
         ] {
             let extra = [&[flag, arg(path)], storage].concat();
             let (r, v) = check_with("SymLive", "SymLiveLive", backend, "1", &extra);
@@ -696,7 +697,7 @@ fn a_passing_symmetry_liveness_check_dumps_the_search_by_orbits() {
             );
             let dump = std::fs::read_to_string(path).expect("the dump");
             let dumped = dump.lines().filter(|l| l.contains(state)).count();
-            assert_eq!(dumped, 9, "{backend} {extra:?}: {dump}");
+            assert_eq!(dumped, listed, "{backend} {extra:?}: {dump}");
             std::fs::remove_file(path).expect("to remove the dump");
         }
     }
