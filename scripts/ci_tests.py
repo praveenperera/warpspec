@@ -1730,6 +1730,20 @@ def target_args(target: Target) -> tuple[str, ...]:
     return args
 
 
+INTERP_UNITS = Target("warpspec-interp", None)
+
+
+def unit_test_level(target: Target) -> tuple[str, ...]:
+    """Cargo's setting that compiles the interpreter's own unit tests unoptimized
+
+    The slice optimizes the interpreter for the suites that search with it. Its unit tests take a
+    second at either level, and four times as long to compile at that one.
+    """
+    if target != INTERP_UNITS or profile_args():
+        return ()
+    return ("--config", f"profile.dev.package.{target.package}.opt-level=0")
+
+
 def target_owner(target: Target) -> str:
     package = workspace_at(ROOT).packages[target.package]
     if target.suite:
@@ -1790,8 +1804,8 @@ def slice_checks(paths: set[str], found: Slice) -> Iterator[Check]:
     parts += tuple(Suite(target, "edited") for target in sorted(edited - held, key=target_owner))
     parts = join(parts)
     left = []
-    for part in sorted(parts, key=lambda p: (isinstance(p, Suite), target_owner(p.target)
-                                             if p.target.package != ACTION else "")):
+    for part in sorted(parts, key=lambda p: (p.target != INTERP_UNITS, isinstance(p, Suite),
+                                             target_owner(p.target) if p.target.package != ACTION else "")):
         target = part.target
         if target.package == ACTION:
             continue
@@ -1808,7 +1822,8 @@ def slice_checks(paths: set[str], found: Slice) -> Iterator[Check]:
             case Tests(names=names, reason=reason):
                 print(f"slice: {len(names)} tests of {owner}, reached from {reason}", file=sys.stderr)
                 yield Check("slice", owner, (
-                    "cargo", "test", *prof, *target_args(target), "--", "--exact", *names))
+                    "cargo", "test", *prof, *unit_test_level(target), *target_args(target),
+                    "--", "--exact", *names))
             case Suite(reason=reason) if target not in edited:
                 left.append((target.package, reason, target.suite or "unit tests"))
             case Suite() if target == Target(CLI, "soundness_audit"):
@@ -1822,8 +1837,9 @@ def slice_checks(paths: set[str], found: Slice) -> Iterator[Check]:
                     yield Check("fast-audit", owner, ("python3", "scripts/ci_tests.py", "fast-audit"))
             case Suite(reason=reason):
                 print(f"slice: all tests of {owner}, because of {reason}", file=sys.stderr)
-                yield Check("test", owner, ("cargo", "test", *prof, *target_args(target),
-                                            *(["--", *idle] if idle else [])))
+                yield Check("test", owner, (
+                    "cargo", "test", *prof, *unit_test_level(target), *target_args(target),
+                    *(["--", *idle] if idle else [])))
     for (package, reason), held in itertools.groupby(sorted(left), key=lambda row: row[:2]):
         names = [name for _, _, name in held]
         print(f"slice: left to CI ({reason}): {package} {', '.join(names)}", file=sys.stderr)

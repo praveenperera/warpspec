@@ -55,6 +55,10 @@ depends on the policy. In `ci.yml`, `preflight` checks only the plan and its con
 every job waits for it. The tests of the scripts run beside the others in `script-tests`, on every
 pull request, and `ci-required` needs them. See [local audit limits](../xtask/README.md#select-soundness-tests).
 
+The interpreter's own unit tests run first and compile it unoptimized, since they take about a
+second at either level and the optimized build takes four times as long. Every suite that searches
+with the interpreter keeps it optimized there, and so do all tests of `ci.yml`.
+
 On a pull request the one job of `pr-fast-feedback.yml` runs the same slice first, so that it
 answers on one runner. It builds the product and runs the sentinel models only when the change
 can reach them. The tests of the sentinel's grader run only when the change can reach `xtask`, a
