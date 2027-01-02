@@ -428,37 +428,97 @@ fn a_shared_union_only_enumerated_keeps_tlcs_repeats() {
     ];
     for (name, tla, cfg_src, want) in cases {
         let (tla, cfg) = write_spec(dir.path(), name, &tla, cfg_src);
-        match name {
-            "CupShared" | "RcdOverlap" => {
-                let reason = if name == "CupShared" {
-                    SHARED_S
-                } else {
-                    SHARED_R
-                };
-                refused(
-                    &tla,
-                    &cfg,
-                    Refusals {
-                        compiled: Decline::SetOrder,
-                        ..Refusals::same(reason)
-                    },
-                );
+        // the interpreter does not track which use builds a shared union
+        let interp = match name {
+            "CupShared" | "CupSharedInit" => Some(SHARED_S),
+            "RcdOverlap" => Some(SHARED_R),
+            _ => None,
+        };
+        let answer = Answer::passed(want);
+        for backend in BACKENDS {
+            for (i, mode) in modes(dir.path(), name).iter().enumerate() {
+                let (code, v) = check(&tla, &cfg, backend, mode);
+                assert_answer(&format!("{name} mode {i} {backend}"), code, &v, &answer);
             }
-            "CupSharedInit" => refused(
-                &tla,
-                &cfg,
-                Refusals {
-                    interp: SHARED_S,
-                    compiled: SHARED,
-                    cold: Decline::Generation(
-                        "walking the constant definition S, an unbuilt union with a member on both sides",
-                    ),
-                },
-            ),
-            "ProdUnion" | "NamedSeqSet" | "MixedIfApart" => {
-                verify(&tla, &cfg, Some(SHARED), Answer::passed(want))
+        }
+        let (code, v) = check(&tla, &cfg, "interp", &[]);
+        match interp {
+            Some(stop) => assert_declined(&format!("{name} interp"), code, &v, stop),
+            None => assert_answer(&format!("{name} interp"), code, &v, &answer),
+        }
+    }
+}
+
+/// Which uses of a shared definition build it. An ASSUME, a definition or a check that only
+/// enumerates S or tests membership leaves it unbuilt, and Init meets {} and {2} twice. Any
+/// other use may build it, used by the search or not, and the walk is refused: TLC 2026.11.28
+/// gives 6 initial states for each of those here
+#[test]
+fn a_use_that_may_build_a_shared_union_refuses_its_walk() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let enumerated = Answer::passed((6, 8, 1));
+    let cases = [
+        ("Exists", r"ASSUME \E y \in S : y = {3}", None),
+        ("Forall", r"ASSUME \A y, z \in S : y # {7}", None),
+        ("Chosen", r"ASSUME (CHOOSE y \in S : y # {7}) # {8}", None),
+        (
+            "Mapped",
+            r"ASSUME Cardinality({y \cup {5} : y \in S}) > 0",
+            None,
+        ),
+        (
+            "Filtered",
+            r"ASSUME Cardinality({y \in S : y # {7}}) > 0",
+            None,
+        ),
+        ("Member", r"ASSUME {2} \in S /\ {7} \notin S", None),
+        (
+            "Domain",
+            r"ASSUME [y \in S |-> 1] # [y \in {1} |-> 2]",
+            Some(SHARED),
+        ),
+        (
+            "Powerset",
+            r"ASSUME Cardinality(SUBSET S) > 0",
+            Some(SHARED),
+        ),
+        ("UnusedCount", r"N == Cardinality(S)", Some(SHARED)),
+        ("Alias", "T == S\nASSUME Cardinality(T) > 0", Some(SHARED)),
+        (
+            "Argument",
+            "P(a) == Cardinality(a) > 0\nASSUME P(S)",
+            Some(SHARED),
+        ),
+        (
+            "LetBound",
+            r"ASSUME LET l == S IN Cardinality(l) > 0",
+            Some(SHARED),
+        ),
+        (
+            "Equal",
+            "R == [a |-> S]\nASSUME R # [a |-> {1}]",
+            Some(SHARED),
+        ),
+    ];
+    for (name, used, why) in cases {
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS Integers, FiniteSets\nVARIABLE x\n\
+             S == (SUBSET {{2, 3}}) \\cup (SUBSET {{1, 2}})\n{used}\n\
+             Init == x \\in S\nNext == FALSE /\\ UNCHANGED x\n====\n"
+        );
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &tla,
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        );
+        for backend in ["jit", "rustc"] {
+            let (code, v) = check(&tla, &cfg, backend, &[]);
+            let at = format!("{name} {backend}");
+            match why {
+                Some(stop) => assert_declined(&at, code, &v, stop),
+                None => assert_answer(&at, code, &v, &enumerated),
             }
-            _ => verify(&tla, &cfg, None, Answer::passed(want)),
         }
     }
 }

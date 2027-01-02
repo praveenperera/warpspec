@@ -24,6 +24,7 @@ mod misguess;
 mod recursion;
 mod search;
 mod shape;
+mod shared;
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -54,6 +55,7 @@ pub(crate) use self::shape::{
     MAX_SET_BITS, Maps, ProvenShape, ProvenShape as ShapeId, ProvenShapes, ProvenShapes as Shapes,
     Row, Shape, Span, joined,
 };
+use self::shared::SharedSets;
 use crate::pipeline::control::{ControlledError, Polling};
 use crate::pipeline::survey::GpuRefusal;
 use crate::pipeline::symmetry::Group;
@@ -442,6 +444,7 @@ pub struct ProgramFacts<'i, 's> {
     pub(super) compilation: CompilePlan,
     pub(super) search: SearchPlan<'i>,
     pub(super) effects: EffectFacts,
+    pub(super) shared: SharedSets,
     pub(super) recursion: RecursionPlans,
     pub(super) forms: VarForms,
     pub(super) frozen: FrozenVars<'i>,
@@ -512,6 +515,7 @@ impl<'i, 's> ProgramFacts<'i, 's> {
         let constrained_sequences = constrained_sequences(input);
         Ok(ProgramFacts {
             effects,
+            shared: SharedSets::of(input),
             recursion,
             forms,
             frozen,
