@@ -3937,6 +3937,31 @@ fn spec_parts_action_properties_cdot_and_primes_match_tlc() {
         // the first action reads x' as x's current value, so x' = x holds there
         case("CdotState", "CdotStatePrior", 12, None, None),
         case("CdotState", "CdotStateEnabled", 0, Some((2, 5, 2)), None),
+        case(
+            "CdotState",
+            "CdotStatePartialEnabled",
+            0,
+            Some((2, 5, 2)),
+            None,
+        ),
+        case(
+            "CdotState",
+            "CdotStatePartialRead",
+            75,
+            None,
+            Some(Message(
+                "the identifier y is either undefined or not an operator",
+            )),
+        ),
+        case(
+            "CdotState",
+            "CdotStatePartialUnchanged",
+            75,
+            None,
+            Some(Message(
+                "the identifier y is either undefined or not an operator",
+            )),
+        ),
         // each step holds only where each action and conjunct reads TLC's level
         case("CdotState", "CdotStateLevel", 0, Some((3, 5, 3)), None),
         // TLC exits 255 for an error evaluating a [][A]_v property
@@ -4132,10 +4157,8 @@ fn spec_parts_action_properties_cdot_and_primes_match_tlc() {
     let interpreted = [
         "SpecPartsInitOnly",
         "SpecPartsInitOnlyStarts",
-        "CdotStateEnabled",
         "SpecLevelsEnabled",
         "PropIgnoreArg",
-        "CdotAssigned",
         "ActionFnOrder",
     ];
     // the totals of a finished search, or those where a failure stopped it

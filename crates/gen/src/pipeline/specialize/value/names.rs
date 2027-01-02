@@ -3,7 +3,7 @@
 
 use warpspec_abi::FaultCause;
 use warpspec_sema::evaluation::{FunctionTarget, OperatorSource};
-use warpspec_sema::hir::{Expr, ExprKind, LetGroup, LocalSlot, VarId};
+use warpspec_sema::hir::{Expr, ExprId, ExprKind, LetGroup, LocalSlot, VarId};
 
 use super::super::entries::Evaluated;
 use super::super::env::{
@@ -323,11 +323,8 @@ impl<'a> Spec<'a> {
             Mode::Next | Mode::Witness | Mode::Step | Mode::Edge
                 if let Some(mid) = &self.intermediate =>
             {
-                Ok(mid.primed[v.index()]
-                    .as_ref()
-                    .expect("complete intermediate")
-                    .observe()
-                    .clone())
+                let now = mid.primed[v.index()].as_ref().map(|b| b.observe().clone());
+                now.map_or_else(|| self.undefined(v, Some(e.id())), Ok)
             }
             Mode::Post => Ok(self.read_post(v)),
             Mode::Init | Mode::Candidate | Mode::Primed | Mode::WitnessPrime => {
@@ -350,18 +347,23 @@ impl<'a> Spec<'a> {
         }
     }
 
+    /// TLC's error for a variable the state it reads gives no value
+    pub(super) fn undefined(&mut self, v: VarId, site: Option<ExprId>) -> R<CoreVal> {
+        self.fail(
+            FaultCause::UndefinedIdent,
+            format!(
+                "In evaluation, the identifier {} is either undefined or not an operator",
+                self.input.program.var_name(v)
+            ),
+            site,
+        )
+    }
+
     pub(super) fn read_primed(&mut self, v: VarId, st: &St<'a>, e: &Expr) -> R<CoreVal> {
         match st.mode {
             Mode::Next | Mode::Witness | Mode::Step => self.assigned(v, st, e),
             // TLC evaluates a CONSTRAINT with no next state, where `x'` names nothing
-            Mode::Candidate => self.fail(
-                FaultCause::UndefinedIdent,
-                format!(
-                    "In evaluation, the identifier {} is either undefined or not an operator",
-                    self.input.program.var_name(v)
-                ),
-                Some(e.id()),
-            ),
+            Mode::Candidate => self.undefined(v, Some(e.id())),
             Mode::Edge => Ok(self.read_post(v)),
             Mode::Primed | Mode::WitnessPrime | Mode::Post => {
                 unsupported("a doubly primed variable")

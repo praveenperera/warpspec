@@ -467,7 +467,9 @@ impl<'a> Spec<'a> {
                 Ok(Action::Generate(Generated::Intermediate))
             }
             Cont::Compose(right) => {
-                if st.primed.iter().any(Option::is_none) {
+                // `Tool.enabled` takes any state its first action reaches
+                let searched = st.mode == Mode::Witness;
+                if !searched && st.primed.iter().any(Option::is_none) {
                     return unsupported("a partially assigned intermediate state");
                 }
                 // Keep primed reads on the output and isolate cached local values
@@ -1650,14 +1652,10 @@ impl<'a> Spec<'a> {
         }
         for (i, part) in parts.iter().enumerate().skip(at) {
             let (slot, now) = match part {
-                Part::Variable(v) if let Some(mid) = &self.intermediate => (
-                    *v,
-                    mid.primed[v.index()]
-                        .as_ref()
-                        .expect("complete intermediate")
-                        .value
-                        .clone(),
-                ),
+                Part::Variable(v) if let Some(mid) = &self.intermediate => {
+                    let now = mid.primed[v.index()].as_ref().map(|b| b.value.clone());
+                    (*v, now.map_or_else(|| self.undefined(*v, None), Ok)?)
+                }
                 Part::Variable(v) => {
                     let sort = self.var_sort(*v);
                     let now = match self.fixed.get(v) {
