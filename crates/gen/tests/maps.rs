@@ -86,7 +86,8 @@ fn quantifier_errors_follow_the_member_taken_first() {
     Case::regress("MapQuant", "MapQuantOrder").compiles(invariant_error("Order"), (2, 2, 1));
     // bfs::search counts both initial states before checking Err on the first
     let err = Case::regress("MapQuant", "MapQuantErr").run();
-    assert_eq!(err.reference.end, End::Refused);
+    assert_eq!(err.reference.end, invariant_error("Err"));
+    assert_eq!(err.reference.counts, Some((1, 1, 1)));
     err.compiled
         .expect("MapQuantErr snapshot")
         .expect("MapQuantErr compiles")
@@ -116,7 +117,16 @@ fn comparisons_of_unlike_keys() {
         (2, 2, 1),
         Decline::Identity,
     );
-    Case::regress("MapTupleModel", "MapTupleModelConst").stops(End::Refused, None, None);
+    Case::regress("MapTupleModel", "MapTupleModelConst").stops(
+        invariant_error("Const"),
+        Some((1, 1, 1)),
+        None,
+    );
+    Case::regress("MapSortShapes", "MapSortShapesMixed").stops(
+        End::NextError,
+        Some((2, 2, 1)),
+        Some(TrapReason::SetCharge),
+    );
     Case::regress("MapTupleSource", "MapTupleSourceSet").stops(End::Pass, Some((2, 4, 1)), None);
     Case::regress("MapSortInterval", "MapSortIntervalModel").stops(
         End::NextError,
