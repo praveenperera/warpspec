@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 use super::{
     Build, CheckError, Decline, Name, NameTable, Node, OpError, Read, ResourceStop, Sealed, SortId,
-    Sorts, Store, TableId, cmp, eq, ops, write_tlc,
+    Sorts, Store, TableId, cmp, eq, ops, order::listed, write_tlc,
 };
 
 /// An immutable canonical value that owns its parts: the form the compiler sees a constant in
@@ -249,6 +249,18 @@ impl Tree {
     /// TLC's order on `a` and `b`, or its error, as [`super::compare`] says
     pub fn cmp(&self, a: &CanonValue, b: &CanonValue) -> Result<Ordering, CheckError> {
         cmp(self, a, b)
+    }
+
+    /// Whether TLC orders every two of `xs`, so that it can sort any set of them
+    pub fn orders_all<'v>(&self, xs: impl IntoIterator<Item = &'v CanonValue>) -> bool {
+        self.sorts
+            .join_all(xs.into_iter().map(CanonValue::sort))
+            .is_some()
+    }
+
+    /// `xs` once each, in an order that agrees with TLC's on every two it orders
+    pub fn listed(&self, xs: &[CanonValue]) -> Vec<CanonValue> {
+        listed(self, xs)
     }
 
     /// TLC's equality on `a` and `b`, or its error, as [`super::compare`] says

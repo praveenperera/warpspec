@@ -13,7 +13,7 @@
 use std::cmp::Ordering;
 
 use super::ops::held_members;
-use super::{CheckError, Decline, Node, OpFault, Read, Store, to_tlc_string};
+use super::{CheckError, Decline, Held, Node, OpFault, Read, Store, Told, to_tlc_string};
 use crate::kind::{Clash, Top, clash};
 use crate::operation::{DomainOrder, FcnKind, GraphDomain, Keys, LookupStrategy};
 
@@ -224,6 +224,10 @@ fn compare_nodes<'s, S: Store + ?Sized>(s: &'s S, a: Node<'s, S>, b: Node<'s, S>
         return Compared::Fails;
     }
     if let (Node::Set(xs), Node::Set(ys)) = (a, b) {
+        // TLC tells an unlisted set that is empty from one that is not before it compares parts
+        if s.held().unlisted && !xs.is_empty() && !ys.is_empty() {
+            return Compared::Unfixed;
+        }
         return parts(xs.len(), ys.len(), |i| {
             compare(s, s.child(&xs[i]), s.child(&ys[i]))
         });
@@ -359,8 +363,14 @@ pub(crate) enum Sorting<T> {
 }
 
 /// `ValueVec.sort` on values in the order TLC holds them: a binary insertion sort in which
-/// the value inserted is the receiver, and one equal to a value already there is dropped
+/// the value inserted is the receiver, and one equal to a value already there is dropped. TLC
+/// orders a set by its members, listing first one it has not listed
 pub(crate) fn sort<S: Store + ?Sized>(s: &S, held: &[S::Child]) -> Sorting<S::Child> {
+    let listing = Held {
+        unlisted: false,
+        ..s.held()
+    };
+    let s = &Told::new(s, listing);
     let mut out: Vec<S::Child> = Vec::with_capacity(held.len());
     for x in held {
         let place = in_halves(out.len(), |i| compare(s, s.child(x), s.child(&out[i])));

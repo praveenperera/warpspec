@@ -163,6 +163,11 @@ pub(crate) fn repr_of(
                 bits,
             ))
         }
+        // such a set may be one TLC cannot sort, which only the arena holds
+        (Sort::Set(_), Bounds::SetCap { elem, .. }) if !orders_all(elem, tree) => interned(),
+        (Sort::Function { .. }, Bounds::Map { universe, .. }) if !tree.orders_all(universe) => {
+            interned()
+        }
         (Sort::Set(s), Bounds::SetCap { max_len, elem }) => {
             if let Some(universe) = universe(s, elem, tree) {
                 let bits = Width::new(u32::try_from(universe.len()).map_err(|_| limit(var))?);
@@ -375,6 +380,18 @@ fn int_repr(
         },
         bits,
     ))
+}
+
+/// Whether TLC orders every two values within `bounds`, as far as their listed parts tell
+fn orders_all(bounds: &Bounds, tree: &Tree) -> bool {
+    match bounds {
+        Bounds::FiniteDomain(vs) => tree.orders_all(vs),
+        Bounds::SeqLen { elem, .. } | Bounds::SetCap { elem, .. } => orders_all(elem, tree),
+        Bounds::Tuple(parts) => parts.iter().all(|b| orders_all(b, tree)),
+        Bounds::Record(fields) => fields.values().all(|b| orders_all(b, tree)),
+        Bounds::Map { universe, range } => tree.orders_all(universe) && orders_all(range, tree),
+        Bounds::None | Bounds::IntRange { .. } | Bounds::Dynamic => true,
+    }
 }
 
 /// The members a set of this element sort and bounds can draw from, in TLC's order, when few

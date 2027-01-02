@@ -325,8 +325,6 @@ fn canonical(xs: Vec<CanonValue>, tree: &Tree) -> Result<Vec<CanonValue>, Declin
         expr: None,
         why: "values TLC cannot order against each other".into(),
     };
-    // TLC orders model values of two types through no third value, so an untyped one between
-    // them would leave the sort without a total order
     let types: std::collections::BTreeSet<char> = xs
         .iter()
         .filter_map(|v| match v.node() {
@@ -341,8 +339,9 @@ fn canonical(xs: Vec<CanonValue>, tree: &Tree) -> Result<Vec<CanonValue>, Declin
             | Node::Fun(_) => None,
         })
         .collect();
+    // a register holds no set of two types, so any order the types agree on apart will do
     if types.len() > 1 {
-        return Err(unordered());
+        return Ok(tree.listed(&xs));
     }
     let mut xs = ordered(xs, tree).map_err(|_| unordered())?;
     xs.dedup();
