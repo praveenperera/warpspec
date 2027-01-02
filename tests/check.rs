@@ -6191,6 +6191,8 @@ fn an_initial_state_the_constraint_prunes_fails_on_cuda() {
             return;
         }
     };
+    let spill = tempfile::tempdir().expect("a spill directory");
+    let spill = spill.path().to_str().expect("utf-8 path");
     for backend in [CudaCompiler::DirectPtx, CudaCompiler::Nvrtc] {
         let rendered = match cuda_fixture::initial(&dev, backend) {
             Ok(rendered) => rendered,
@@ -6206,6 +6208,28 @@ fn an_initial_state_the_constraint_prunes_fails_on_cuda() {
         };
         assert_eq!(rendered["violation"]["name"], cpu["violation"]["property"]);
         assert_eq!(rendered["trace"], cpu["trace"], "{backend:?}");
+        let compiler = match backend {
+            CudaCompiler::DirectPtx => "ptx",
+            CudaCompiler::Nvrtc => "nvrtc",
+        };
+        for extra in [
+            &[][..],
+            &["--compact", "1024"][..],
+            &["--compact", "1024", "--spill", spill][..],
+        ] {
+            let out = warpspec(&[&["check", spec, "--gpu", "--json"][..], extra].concat())
+                .env("WARPSPEC_CUDA_BACKEND", compiler)
+                .output()
+                .expect("run warpspec");
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(12), "{compiler} {extra:?}: {v}");
+            assert_eq!(v["backend"], "gpu", "{compiler} {extra:?}: {v}");
+            assert_eq!(
+                v["violation"]["property"], "Inv",
+                "{compiler} {extra:?}: {v}"
+            );
+            assert_eq!(v["trace"], cpu["trace"], "{compiler} {extra:?}: {v}");
+        }
         eprintln!("{backend:?} matched the CPU trace on {}", dev.name());
     }
 }
@@ -6214,9 +6238,8 @@ fn an_initial_state_the_constraint_prunes_fails_on_cuda() {
 #[cfg(all(target_os = "macos", feature = "metal"))]
 mod metal {
     use super::*;
-    use metal_fixture::{compact_options, growing, options, package, settle};
+    use metal_fixture::{compact_options, growing, options, package};
     use warpspec_abi::CapacityKind;
-    use warpspec_abi::wire::claim::{EngineStop, SearchExit, Stop as ClaimStop};
     use warpspec_gpu::LevelStop;
     use warpspec_lir::{Dialect, RunnableGpu};
     use warpspec_metal::compact;
@@ -6448,53 +6471,30 @@ mod metal {
         assert_eq!(counts(&v), (1_520_618, 11_238_019, 59));
     }
 
-    /// Init's only state is one the CONSTRAINT prunes, and it fails Inv: TLC reports it. The
-    /// device keeps no such state, so `--gpu` refuses the search and the walks with no answer,
-    /// and the default check gives TLC's on the CPU
     #[test]
     fn an_initial_state_the_constraint_prunes_fails_on_metal() {
+        // Init's only state is one the CONSTRAINT prunes, and it fails Inv: TLC reports it, so
+        // every Metal search must too, with no initial state to expand
         let spec = "specs/regress/SpillAllPruned.tla";
         let cpu = json(&run(&["check", spec, "--cpu", "--json"]));
         assert_eq!(cpu["violation"]["property"], "Inv", "{cpu}");
-        assert_eq!(
-            cpu["trace"],
-            serde_json::json!([{"action": "Initial predicate", "pruned": true, "state": 1,
-                "tla": {"x": "1"}, "vars": {"x": 1}}]),
-            "{cpu}"
-        );
-        let construct = "unsupported_construct";
-        for (args, kind, why) in [
-            (
-                &["check", spec][..],
-                "runner",
-                "the GPU does not retain constraint-pruned initial states",
-            ),
-            (
-                &["check", spec, "--simulate"][..],
-                "generation",
-                "GPU walks require a nonempty initial vector with no pruned state",
-            ),
-        ] {
-            gpu_refuses(args, (kind, why), construct);
-            let v = cpu_answers(args, 12, construct);
-            assert_eq!(v["violation"]["property"], "Inv", "{args:?}: {v}");
-            assert_eq!(v["trace"], cpu["trace"], "{args:?}: {v}");
-        }
         let spill = tempfile::tempdir().expect("a spill directory");
         let spill = spill.path().to_str().expect("utf-8 path");
         for extra in [
+            &[][..],
             &["--compact", "1024"][..],
             &["--compact", "1024", "--spill", spill][..],
         ] {
-            let args = [&["check", spec][..], extra].concat();
-            let why = "the GPU does not retain constraint-pruned initial states";
-            gpu_refuses(&args, ("runner", why), construct);
-            let v = cpu_answers(&args, 12, construct);
+            let args = [&["check", spec, "--gpu", "--json"][..], extra].concat();
+            let out = run(&args);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(12), "{extra:?}: {v}");
+            assert_eq!(v["backend"], "metal", "{extra:?}: {v}");
             assert_eq!(v["violation"]["property"], "Inv", "{extra:?}: {v}");
             assert_eq!(v["trace"], cpu["trace"], "{extra:?}: {v}");
         }
 
-        // the device searches still stop on the failure Init's metadata records
+        // the device searches themselves stop on it, before any trace
         let (_, art, x) = metal_fixture::all_pruned();
         assert_eq!(x, 1);
         let model = metal_fixture::model(&art);

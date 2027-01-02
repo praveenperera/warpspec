@@ -6,6 +6,7 @@ pub mod device;
 pub mod pipeline;
 
 use device::CudaCompiler;
+use warpspec_abi::wire::claim::UnkeyedInit;
 use warpspec_cuda::{
     CacheDir, CompileError, Kernels, Model, Program, StepRule,
     compile::compile_direct_for_device,
@@ -86,6 +87,11 @@ pub fn initial(dev: &Device, backend: CudaCompiler) -> Result<serde_json::Value,
     ir.meta.init.clear();
     ir.meta.init_generated = 1;
     ir.meta.init_at = vec![0];
+    let [UnkeyedInit::Pruned { at, state }] = ir.meta.unkeyed_init.as_mut_slice() else {
+        panic!("the pruned Init state has no words")
+    };
+    assert_eq!((*at, state.as_slice()), (1, &[1][..]));
+    *at = 0;
     let verified = verify(ir).unwrap();
     let decoder = Decoder::new(verified.module()).unwrap();
     let module = GpuModule::try_from(verified).unwrap();

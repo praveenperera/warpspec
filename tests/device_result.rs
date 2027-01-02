@@ -248,6 +248,7 @@ fn meta(init: Vec<u64>, deadlock: bool) -> ModelMeta {
         invariant_failed: false,
         pruned: Pruned::None,
         init_at: Vec::new(),
+        unkeyed_init: Vec::new(),
         tlc_action_ids: vec![0, 1, 2],
         cursor_words: 1,
         symmetry: false,
@@ -2017,7 +2018,58 @@ fn a_wrong_initial_distinct_cutoff_is_refused() {
 }
 
 #[test]
-fn kept_only_tracers_decline_pruned_init_for_passes_and_failures() {
+fn a_recorded_pruned_initial_state_settles_at_its_place() {
+    use warpspec_abi::wire::claim::UnkeyedInit;
+
+    let device = || Device {
+        stream: None,
+        next: counter,
+        inv: no_inv,
+    };
+    let pruned = |at: u32, state: u64| UnkeyedInit::Pruned {
+        at,
+        state: vec![state],
+    };
+    let skipped = |s: u64| Checked {
+        state: vec![s],
+        admission: Admission::Pruned,
+    };
+    for (kept, at, rows, want) in [
+        (vec![], vec![0], vec![pruned(0, 7)], vec![skipped(7)]),
+        (
+            vec![0],
+            vec![1, 2],
+            vec![pruned(0, 8), pruned(2, 7)],
+            vec![skipped(8), new(0), skipped(7)],
+        ),
+    ] {
+        let mut m = with_pruned_init(meta(kept, true), vec![1], at, want.len() as u64);
+        m.unkeyed_init = rows;
+        let SearchExit::Bfs(BfsExit::InitFailure(exit)) = answer(&m, device()) else {
+            panic!("a pruned initial state failed")
+        };
+        assert_eq!(exit.checked, want);
+        assert!(
+            matches!(
+                &exit.failure,
+                InitFault::Check(InitialCheck::Invariant {
+                    which,
+                    fate: Fate::Pruned,
+                    predicate: Predicate::Violated {},
+                }) if *which == safe()
+            ),
+            "{exit:?}"
+        );
+    }
+    // a place named twice, or a failure recorded at no pruned state, is damage
+    let mut twice = with_pruned_init(meta(vec![0], true), vec![], vec![0], 2);
+    twice.unkeyed_init = vec![pruned(0, 7)];
+    let dev = device();
+    assert!(Tracer::new(dev, &twice, 2).is_err());
+}
+
+#[test]
+fn tracers_decline_a_pruned_init_the_model_does_not_record() {
     use warpspec_gpu::trace::OrderedRecordError;
     use warpspec_lir::gpu::Kind;
 

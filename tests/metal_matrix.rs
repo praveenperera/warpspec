@@ -96,9 +96,11 @@ mod metal {
         self, OrbitCheck, compact_options, device, gpu, growing, options, package, settle,
     };
     use super::*;
+    use warpspec_abi::check_order::Fate;
     use warpspec_abi::search_counts::WorkerStop;
     use warpspec_abi::wire::claim::{
-        BfsExit, EngineStop, ExitClaim, SearchExit, Stop as ClaimStop,
+        Admission, BfsExit, Candidate, EngineStop, ExitClaim, InitFault, InitialCheck, SearchExit,
+        Stop as ClaimStop,
     };
     use warpspec_abi::{CapacityKind, InvFailure, SiteRef};
     use warpspec_gen::pipeline::CompiledPackage;
@@ -593,18 +595,27 @@ View == Weight[x]
             rendered["trace"],
             json!([{"action":"Initial predicate","pruned":true,"state":1,"tla":{"x":"1"},"vars":{"x":1}}])
         );
-        // the metadata keeps only a pruned Init state's failure, not its words, and Metal (as
-        // CUDA) streams no Init for the ordered walk, so the device stops without a claim
-        // rather than settle a failure it cannot order
-        let stop = settle(&art, &["Keep"], &growing(64)).unwrap_err();
+        let claim = settle(&art, &["Keep"], &growing(64)).unwrap().into_claim();
+        let SearchExit::Bfs(BfsExit::InitFailure(exit)) = claim.outcome() else {
+            panic!("{:?}", claim.outcome())
+        };
         assert!(
             matches!(
-                stop,
-                device::DeviceStop::Evidence(device::Evidence::OrderedRecord(
-                    warpspec_gpu::trace::OrderedRecordError::PrunedInit
-                ))
+                &exit.failure,
+                InitFault::Check(InitialCheck::Invariant {
+                    which,
+                    fate: Fate::Pruned,
+                    ..
+                }) if which.name.as_str() == "Inv"
             ),
-            "{stop:?}"
+            "{exit:?}"
+        );
+        assert_eq!(
+            exit.checked,
+            [Candidate {
+                state: vec![1],
+                admission: Admission::Pruned,
+            }]
         );
     }
 

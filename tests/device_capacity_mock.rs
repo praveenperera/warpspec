@@ -44,6 +44,7 @@ fn model() -> ModelMeta {
             truncated: warpspec_abi::PRUNED_TRUNCATED,
         }),
         init_at: vec![],
+        unkeyed_init: vec![],
         tlc_action_ids: vec![0, 1, 2],
         cursor_words: 1,
         symmetry: false,
