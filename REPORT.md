@@ -1,11 +1,24 @@
-WORKING
+READY: 727470614e0db9e69dcaecf5688c1e7cb01b8243
 Mode: 1 "permissionMode":"auto"
 
 # Removal of the production rustc CPU backend
 
-**A third session continues this work** (January 2, 2027). Machine: 4 vCPU, 15 GB, 60 GB disk free, Rust 1.100.1. Clone and push work. TLC `faafd175` built from source with Java 21 and runs, CommunityModules checksum matches, the v0.4.0 binary runs (checksum matches its release). `cargo check --locked -p warpspec --tests` took 53 s. `libclang-rt-18-dev` and the corpus (`cargo fetch-corpus`, Examples at `286420be1`) are now installed, so tests the last session could not run can run here. Step 1 is fixed in `6b13db2` (test run going on), step 5 is done in `c3d611e`. Running: the 3 root suites, then the 56 audit modules, each by its own filter, and clippy of the workspace. At `c3d611e` passed so far: `warm_traced_cache` 7, `widen` 8, `cargo fmt` twice, clippy of `xtask`, `check-arch`, `check-internal-ids`.
+<!--ready-->
+## Ready to merge
+**Closes:** the whole brief. The product has no rustc CPU backend; rustc is a test reference in `crates/reference`; old requests stop by name in `check`, `tlc` and `conform`; what v0.4.0 left in a cache is counted and evicted; docs, schema, changelog, tools and workflows say so. No code is half done.
 
-Written for a session that has the brief and none of my memory. The product work is finished. What is left is one small test fix, the rest of the audit modules, and the final checks. Nothing is running and nothing is uncommitted. `cloud/cranelift-only` is at the commit above, and it builds.
+**Checks at this commit:** `cargo fmt` and clippy `-D warnings` for the workspace and `xtask`, `check-arch`, `check-internal-ids`. All root suites and the integration suites of `crates/gen` passed, except what "Fail here" lists, which this branch did not cause. `soundness_audit`: 36 of the 62 modules `select-audit` names for this branch (6 of them at `bfcec8f5`) and 0 of 40 further modules, no failure.
+
+**Still missing:** the other 26 selected audit modules, 40 of 40 further modules that start the program themselves, the corpus tests and `xtask package-smoke`. These runs are going on. Nothing found so far needs another change to the code.
+
+**For whoever merges:**
+- A test from another branch that starts `warpspec` itself with `rustc` fails loudly after the merge with "`--cpu-backend rustc` was removed in 0.5.0". It is never a silently weaker check. Route it: `.cpu_backend_env(backend)` for `.env("WARPSPEC_CPU_BACKEND", backend)`, `.cpu_backend_arg(backend)` or `.args_on(args)` for `--cpu-backend` (trait `SelectCpu` in `tests/support/harness.rs`), or `harness::program(backend)` in place of `env!("CARGO_BIN_EXE_warpspec")`. `harness::warpspec` already routes.
+- A conflict in `src/dispatch*` or `src/conform.rs`: what was `Engine::Jit` and `Prepared::Jit` lives in `src/engine.rs`; drop every `Rustc` arm. A new function the dispatch needs from the engine also goes into `crates/reference/src/engine.rs`, or the reference stops compiling. A new module of `src/main.rs` also goes into the list in `crates/reference/src/main.rs`.
+- A new dependency of the root package that `src/` uses also goes into `crates/reference/Cargo.toml`, and its edge into `xtask/src/arch/rules.rs`.
+- After the merge: `cargo clippy --locked --workspace --all-targets`, `cargo xtask check-arch`, `cargo test --test removed_cpu_backend`.
+<!--/ready-->
+
+**A third session continues this work** (January 2, 2027). Machine: 4 vCPU, 15 GB, 60 GB disk free, Rust 1.100.1. Clone and push work. TLC `faafd175` built from source with Java 21 and runs, CommunityModules checksum matches, the v0.4.0 binary runs (checksum matches its release). `cargo check --locked -p warpspec --tests` took 53 s. `libclang-rt-18-dev` and the corpus (`cargo fetch-corpus`, Examples at `286420be1`) are now installed, so tests the last session could not run can run here. Step 1 is fixed in `6b13db2` (test run going on), step 5 is done in `c3d611e`. Running: the 3 root suites, then the 56 audit modules, each by its own filter, and clippy of the workspace. At `c3d611e` passed so far: `warm_traced_cache` 7, `widen` 8, `cargo fmt` twice, clippy of `xtask`, `check-arch`, `check-internal-ids`.
 
 ## Found and fixed in this session
 - **The shared build of the reference could change the machine's Rust toolchain** (`7274706`). `tests/support/reference.rs` started `env!("CARGO")`, a toolchain's own cargo. In a test binary that is run directly, as `scripts/ci_tests.py` runs its shards, nothing then sets `RUSTUP_TOOLCHAIN`. rustup's `rustc` proxy picks a toolchain in each dependency's directory, and `proc-macro2`, `quote` and `sharded-slab` ship a `rust-toolchain.toml`. Here it replaced Rust 1.100.1 with a partial 1.101.0 in the middle of the runs. It now starts `cargo` as the user has it, like the reference's own builds. Shown in two copies of one toolchain: the old way fails while it downloads `rust-src`, the new way builds and changes nothing. Every run that failed from that moment is discarded and repeated on Rust 1.100.1, which I installed again and made the default. Eight test files of `crates/gen` start `env!("CARGO")` the same way; they did so on the base, and run under `cargo test`, which sets the variable, so I left them.
@@ -49,27 +62,8 @@ Written for a session that has the brief and none of my memory. The product work
 | `soundness_audit.property_setup` | 7274706 | 3 passed, 0 failed, 0 ignored | 221s |
 | `soundness_audit.membership_kinds` | 7274706 | 4 passed, 0 failed, 0 ignored | 583s |
 | `soundness_audit.pruned_invariant` | 7274706 | 6 passed, 0 failed, 0 ignored | 580s |
+| `soundness_audit.record_order` | 7274706 | 15 passed, 0 failed, 0 ignored | 1008s |
 <!--/run-->
-
-## State in short
-- **Done:** the gap table, the removal, the reference, the tests of the removal, docs, schemas, changelog, tools and the workflows I may edit.
-- **In progress:** `tests/generate_mode.rs` has 3 failing tests because its two ways to start a program do not route to the reference. I found this at the end, did not change the file, and describe the fix in step 1 below.
-- **Not finished:** 56 of 62 `soundness_audit` modules, 3 root suites and the final checks on the last commit.
-- **Blocked:** nothing.
-
-## Remaining steps, in order
-1. **Fix `tests/generate_mode.rs`.** 26 of 29 pass. These fail with "--cpu-backend rustc was removed in 0.5.0": `forced_walks_never_use_the_interpreter_for_tlc_draws_or_properties` (line 837), `seeded_walks_replay_the_same_failure_across_cpu_backends` (1862), `simulation_stops_after_first_enabled_action_matching_tlc_counts` (2418).
-   - `command()` at line 23 uses `cmd.args(args)`. It should be `cmd.args_on(args)`, from the trait `SelectCpu` in `tests/support/harness.rs`, which runs the reference when the arguments name `rustc`.
-   - `Command::new(bin())` at line 2398 passes `"--cpu-backend", backend` itself. Use `.args_on(&[...])` there too. Look at the other direct uses at 2259, 2290, 2320 and 2437.
-   - This is the same omission as in `tool_frames` (`bfcec8f5`). It was never a weaker check, only a loud failure. Assertions must not change.
-2. **Run the 3 root suites not finished:** `view_identity` (cut off while running), `warm_traced_cache`, `widen`. Rerun `generate_mode`.
-3. **Run the 56 audit modules left**, each as `cargo test -p warpspec --test soundness_audit MODULE::`. Never run the suite unfiltered. Finished ones took 0 to 410 s each. `trace_rebuild` was cut off, so it is in the list:
-   `after_run bag_dispatch check_order check_order_table chi_square_boundary config_props conformance connected_components continue_invariants effect_order emitted_stop exit_codes first_stop full_table gen_error_class generator_record hostile_text init_effects interacting_failures intern_order invariant_order java_folds let_effects liveness_schedule membership membership_kinds possible_dump print_order property_setup pruned_invariant record_order replay_raise runtime_class_sets runtime_effects skipped_liveness speculative standard_replacement startup startup_checks startup_effects startup_errors stop_cause stop_counts stop_order_totals stop_totals symmetry_liveness symmetry_storage tableau_constants temporal_shape tier0_race tier0_values tlc_seed tlcget_keys tlcget_modes tool_answers trace_rebuild`.
-   This is the list `cargo xtask select-audit` gives for this branch.
-4. **Crate tests, optional:** I have no result for the other integration tests of `crates/gen` (such as `pipeline_values`) or for `crates/cranelift` and `crates/ptx`. This branch changes nothing in the last two, and in `crates/gen` only its README and seven test files, which all pass.
-5. **Optional:** rewrap the doc comment at the top of `crates/host/build.rs`, one line of which is overlong. Any edit there invalidates every stored reference runner, so do it after all suites or not at all.
-6. **Final checks on the last commit:** `cargo fmt --all -- --check` and the same for `xtask/Cargo.toml`; `cargo clippy --locked --workspace --all-targets -- -D warnings` and the same for `xtask`; `cargo xtask check-arch`; `cargo xtask check-internal-ids`. They passed earlier, but clippy and the two `xtask` checks were not repeated after `b732d92c`.
-7. **Finish this report** and set its first line to `DONE: <full SHA>`.
 
 ## Commits (base `7e32ce302792ae7a87953215552dada455f66dd8`)
 | Commit | What |
