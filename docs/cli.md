@@ -218,6 +218,19 @@ For `warpspec tlc`, `num` is per worker. A nonpositive count still runs one beha
 
 `backend` and `cpu_backend` identify the search that ran. Both are null if the check ended before search. `notes` records the requested backend and any fallback reason. A stopped check keeps startup prints exactly once, even on a runner fault, but no final totals or verdict. An encoding overflow can include the path and partial counts in `compiled_bfs`. A full table keeps prints up to the stop. If a postcondition caused the stop, `postcondition` describes that check. A false postcondition after an invariant violation does not replace the invariant or its trace.
 
+The times are in seconds, and each part has one field:
+
+| Field | What it measures |
+| --- | --- |
+| `stats.seconds` | The search alone, from its first initial state to its answer, with its check of the temporal properties. `distinct_per_s` and `generated_per_s` divide by it, as `simulation.states_per_s` divides by `simulation.seconds`. It is the same on a cold and a warm cache |
+| `timings.search_s` | The same number, or 0 when the check stopped without an answer |
+| `timings.generate_s` | Compiling the spec to a model, 0 when the cache had the model or the interpreter answered |
+| `timings.build_s` | Compiling the model to machine code or GPU kernels, with any code the search called for only once it ran. 0 when the cache had all of it or the interpreter answered |
+| `timings.run_s` | The engine that answered, from its start to the report: the search, the trace and the checks after it |
+| `timings.total_s` | The whole check |
+
+After `--recover`, `checkpoint.seconds_total` adds the time the search took before the checkpoint to `stats.seconds`. `TLCGet("duration")` counts whole seconds from the start of the run, so it includes `ASSUME`s and compilation.
+
 When `cache` is present and not null, `cache.hit` tells you whether the check reused compiled code. `cache.inputs_hit` is always false, even when the check skipped startup.
 
 A search that runs longer than 2 seconds shows its progress on stderr. Each report gives the depth, generated and distinct states, states on the queue, the rate and the engine that searches: `[interpreter]`, `[Cranelift JIT]` or `[rustc runner]`. The clock starts at the search's first count, so it leaves out compiling the model. The display updates each second on a terminal. Redirected output gets a line every 10 seconds. Set `WARPSPEC_PROGRESS_INTERVAL=SECS` to change both the first delay and the interval. `--json` and `--quiet` suppress live reports. A GPU search reports its counts only when it ends.
@@ -271,6 +284,16 @@ Under an `ALIAS`, `--dump-dot` and `warpspec tlc -dump dot` label each state wit
 
 `--dump-trace-json` and `--dump-trace-tla` write a file for a violation or a deadlock, through the cfg's `ALIAS`. They write none when the check passes or when the spec fails to evaluate. The TLA+ module takes the file's name, so name the file with letters, digits and underscores. Under `--json`, `trace_dumps` lists the files written. A file appears whole or not at all: if the check stops because a write fails, the paths keep what they held before. A trace through an action called with an operator, or a temporal property's finite violation under an `ALIAS`, stops the check instead of writing a file TLC would write otherwise. Neither option, nor `--diff-trace`, works with `--simulate` or `--generate`, on the CPU or a GPU.
 
+### Output paths
+
+`check`, `gen` and `warpspec tlc` stop with exit 1, before they write anything, when a file they would write
+
+- is the spec, the cfg or a module the spec names, including one it names after a missing module,
+- is where the spec looks for a module or a Java class it finds elsewhere, such as a new `Naturals.tla` beside the spec, which the next run would load instead,
+- or is another file the same command writes.
+
+The error names the option and the file. Files are compared, not their spelling, so a relative path, a symbolic link, a hard link or other letter case on a file system that ignores it makes no difference. The rule covers `--dump-dot`, `--dump-states`, `--dump-trace-json`, `--dump-trace-tla`, TLC's `-dump`, `-dumpTrace`, `-userFile` and `-simulate file=`, and every file `gen` writes, such as its manifest beside `OUT`. It does not cover files the spec itself reads or writes through `IOUtils`. An output of an earlier run is replaced.
+
 ### Can it run on the GPU?
 
 `warpspec check Spec.tla --gpu-report` says whether the spec can be checked on this build's GPU backend (Metal on macOS, CUDA elsewhere), without checking it:
@@ -289,6 +312,8 @@ device: none usable: no NVIDIA GPU found (the CUDA driver sees none)
 The report separates model eligibility from device availability. For example, a CI runner without a GPU can still check that a model is eligible. The report lists known blockers from settings, the configuration and the spec, with source locations and suggested changes where available.
 
 The flags that shape a check count too. Each flag that keeps the search on the CPU, such as `--continue`, `--fp128`, `--compact`, `--spill`, `--slots`, `--frontier` or a `--threads` value that gives more than one thread, is a blocker of its own. `--threads auto` is a blocker too on a machine with more than one core. Leave `--threads` out to allow the GPU. With `--simulate` the report is about random walks, and `--skip-liveness` leaves out the temporal properties. A flag combination that a check refuses stops the report with the same message. On NVIDIA the report is for the kernels a check would use, which are the direct PTX ones unless `WARPSPEC_CUDA_BACKEND` says otherwise.
+
+A spec with no behavior, such as one of `ASSUME`s alone, has nothing to search, so only the flags can block it. A check of it ends at startup and uses neither a GPU nor a CPU search.
 
 Some blockers appear only after others are fixed, because the model cannot be prepared for the GPU until then. The report stops where a check would start compiling kernels. A model that the GPU compiler refuses, or a search that outgrows the GPU's memory, is therefore reported as eligible, and a check of it goes to the CPU with that reason.
 
@@ -364,7 +389,7 @@ Startup runs as it does in a check, but the build writes no file and starts no p
 
 ## `warpspec gen`
 
-`warpspec gen Spec.tla Spec.cfg Out.rs` writes a verified Rust model and `Out.manifest.json`. For an output directory, the file stem is the module name. Repeat `--target` (alias `--emit`) or separate its values with commas.
+`warpspec gen Spec.tla Spec.cfg Out.rs` writes a verified Rust model and `Out.manifest.json`. `OUT` is a Rust file when it ends in `.rs` or is already a file, which is replaced, and otherwise a directory where the module's name gives the file's. An output never replaces the spec, the cfg or a module ([output paths](#output-paths)). Repeat `--target` (alias `--emit`) or separate its values with commas.
 
 | Target | Output |
 | --- | --- |
@@ -374,7 +399,7 @@ Startup runs as it does in a check, but the build writes no file and starts no p
 | `msl` (alias `metal`), `cuda` | Metal (`.metal`) or CUDA (`.cu`) source |
 | `wscode` (alias `jit`) | Native CPU image (`.wscode`). The code cache uses the same limits as `check`. |
 
-`--emit-lir FILE`, `--emit-msl FILE`, `--emit-cuda FILE` and `--emit-wscode FILE` add outputs at explicit paths. `--manifest FILE` sets the manifest path. With `/dev/null` as the primary output, only explicit files are written. An explicit LIR file still gets its Rust companion beside it.
+`--emit-lir FILE`, `--emit-msl FILE`, `--emit-cuda FILE` and `--emit-wscode FILE` add outputs at explicit paths. The `--emit-lir` file must end in `.lir`. `--manifest FILE` sets the manifest path. With `/dev/null` as the primary output, only explicit files are written. An explicit LIR file still gets its Rust companion beside it.
 
 | Flag | Meaning |
 | --- | --- |
@@ -469,26 +494,51 @@ System properties (`-Dname=value`, the last value of a name winning) reach `TLCG
 
 ## `warpspec doctor`
 
-`warpspec doctor [--json] [--cache-dir DIR]` checks the CPU JIT, cache limits and native images in the current cache layout. It does not create a cache, write runtime files or change image timestamps. A missing cache is normal.
+`warpspec doctor [--json] [--cache-dir DIR]` reports what this machine has: warpspec's version and path, the CPU cores and whether Cranelift compiles for them, the GPU (Metal on macOS, the NVIDIA driver and NVRTC elsewhere) or why there is none, `cargo` and `rustc` if installed, and the cache with its size. It prints a hint for each problem it finds and ends with a line that says whether the machine is ready.
 
-The command exits 0 when the JIT is available and the checks pass. No GPU or Rust installation is necessary. The report lists the embedded runtime, Cargo and rustc for the optional `--cpu-backend rustc` runner. Images for a different CPU or target appear in `cache.other_target` and do not fail the check. Damaged images appear in `cache.corrupt` and cause exit 1. Invalid settings and errors reading the cache also cause exit 1.
+It exits 0 when CPU checks can run and keep what they compile, and 1 when they cannot:
+
+- The cache directory, its `v1/` layout, or an area or lock in it is not the kind of file a check uses there, is a symlink, or cannot be written. Checks still answer, without the cache.
+- `WARPSPEC_CACHE_MAX` or `WARPSPEC_CODE_CACHE_MAX` is invalid, which stops checks.
+- `cache.corrupt` lists a damaged code image WarpSpec wrote. A check replaces it when it needs it.
+
+A missing GPU, a missing Rust toolchain or a CPU the JIT does not support never fails it, and a cache that does not exist yet is normal. Images built for another CPU appear in `cache.other_target`. The command does not create a cache. To test that an existing directory can be written, it makes and removes one file there.
+
+[`doctor-v1.json`](schema/doctor-v1.json) is the schema of the JSON report.
 
 ## `warpspec cache`
 
-`check`, `gen`, `doctor` and `cache` use `--cache-dir DIR` first, then `WARPSPEC_CACHE_DIR`. An empty environment variable is unset. A path made only of spaces is an error. The default is `$XDG_CACHE_HOME/warpspec` or `~/.cache/warpspec`.
+`check`, `gen`, `doctor` and `cache` use `--cache-dir DIR` first, then `WARPSPEC_CACHE_DIR`. An empty environment variable is unset. A path made only of spaces is an error. The default is `$XDG_CACHE_HOME/warpspec`, else `~/.cache/warpspec`, or `%LOCALAPPDATA%\warpspec` on Windows.
 
-- `cache status --json` reports `cache_dir`, `exists`, `total_bytes` and managed `entries`. Each entry has an `area`, `path`, `bytes` and `old`. Old entries are outside `v1/`. Status includes the size of the old `runner/` build directory as an old target. It has no ownership stamp, so clean and prune leave it in place.
-- `cache clean` removes current and old entries except NVRTC. Select areas with `--models`, `--code`, `--target` and `--nvrtc`. The rustc build and its runtime are one target entry. Only a completed rustc build creates a model entry, so a failed build leaves none.
-- `cache prune [--max-age DAYS | --max-bytes BYTES]` removes entries older than the age limit, or removes orphaned `.wswarm` and `.wsmeta` files first and then the least recently used entries (preferring optional `.wswarm` then `.wsmeta` before `.wscode`) until the selected total fits. The default scope excludes old entries and NVRTC. With neither limit, prune uses `WARPSPEC_CACHE_MAX` or 128 MiB.
+A check whose cache cannot be used, such as a directory it cannot write in, gives the same answer without it. `check` and `tlc` then print one `warning:` line with the reason on stderr. `--json`, `--quiet` and `--no-cache` print none, and neither does a check whose compiled model came from the cache. `warpspec doctor` fails for the same reasons and says how to fix them. A forced `--cpu-backend rustc` needs a cache it can write in or `--no-cache`.
+
+`cache status` prints the total size, the managed size against its limit, the size outside the limit, each area with its size and entries, and the oldest and newest entry. With `--json` it adds `entry_list`, which names every entry. The areas are:
+
+| Area | Holds | Counts toward the default limit |
+|---|---|---|
+| `models` | Runners `--cpu-backend rustc` compiled | yes |
+| `code` | Native code images, with their metadata and warm startups | yes |
+| `kernels` | CUDA kernels in `ptx/` and `cuda/` | yes |
+| `build` | Cargo build directories in `targets/` | no, only toward a limit you set |
+| `runtime`, `digests` | What release 0.4 kept in `v1/` and this one does not read | yes |
+| `nvrtc` | NVRTC libraries older releases installed | never |
+| `locks`, `other` | Lock files, and files WarpSpec did not write or cannot tell it did | never |
+
+`legacy_bytes`, `legacy_areas` and the other `legacy` fields describe what releases before the `v1/` layout wrote directly in the cache directory. A check that writes to the cache removes such an entry once nothing in it has changed for 7 days and no older warpspec holds a lock.
+
+- `cache clean` removes current and old entries except NVRTC. Select areas with `--models`, `--code`, `--target` and `--nvrtc`. `--code` selects CPU code and CUDA kernels.
+- `cache prune [--max-age DAYS | --max-bytes BYTES]` removes entries older than the age limit. Under a size limit it removes what no check reads, then entries that exceed the limit alone, then the least recently used until the rest fits. Optional `.wswarm` and `.wsmeta` files go before the `.wscode` image they belong to. The default scope excludes old entries and NVRTC. With neither limit, prune uses `WARPSPEC_CACHE_MAX` or 128 MiB.
 - Both commands accept `--old` (alias `--legacy`) for old entries only. **`--all` includes both old entries and NVRTC**, even for prune. Use `--dry-run --json` to see the entry and byte counts without deleting anything.
 
-Code entries include regular `.wscode` files (which also persist `TracedImage` in format 16 for warm multi-action simulations), paired `.wsmeta` metadata files, pre-startup `.wswarm` warm manifests with a 64-digit hexadecimal key, and PTX and CUDA kernel files with a recognized key and ownership header. Model, target and NVRTC directories need a matching name and ownership stamp. Other entries and symlinked areas are skipped. **Cleanup removes a stamped directory as a unit, including any files added to it.** Keep personal files outside these directories.
+The schemas are [`cache-status-v1.json`](schema/cache-status-v1.json) and [`cache-cleanup-v1.json`](schema/cache-cleanup-v1.json). A command that fails prints `{"error": "..."}` under `--json` and exits 1.
+
+**The cache never deletes or replaces a file WarpSpec did not write.** A name is not enough: a file must carry the header WarpSpec writes, and a directory its marker and only files WarpSpec puts there. Everything else is reported as `other` and kept, with the whole directory it is in. A check whose cache entry has a foreign file in its place runs without that entry. A damaged file that does carry the header is replaced. Symbolic links are never followed. The `runner/` directory of old releases has no marker, so it is kept too; delete it by hand.
 
 The JIT cache key includes the model, options including `--no-deadlock` (sharing across `--threads` when startup does not observe the worker count), compiler sources, runtime, file format and CPU target. Pure passing CPU JIT BFS and simulation checks with zero startup side effects and no `TLCGet("config")` run-parameter reads also write a `v1/warm/<source_key>.wswarm` manifest recording the loader's exact on-disk module hashes and absent-shadow paths (higher-priority `.tla` search slots, implicit `_TLCTrace` dependencies, and local Java `.class` override paths) so unchanged warm checks skip parser and interpreter startup; any file edit, added shadowing module or `.class` override, violation, or error falls through cleanly to full startup. `WARPSPEC_CODE_CACHE_MAX` limits native `.wscode` images and their paired `.wsmeta` and `.wswarm` files separately, removing orphaned `.wswarm` and `.wsmeta` entries first and preferring optional `.wswarm` then `.wsmeta` before `.wscode` in least-recently-used order (evicting paired `.wsmeta` and `.wswarm` files whenever a `.wscode` image is evicted). Set it to `0` to bypass this cache without disabling the rustc build cache. A total limit of `0` bypasses native image reads and writes even if the code limit is higher. Automatic cleanup applies the native image limit first. The default 128 MiB limit excludes shared rustc build targets. An explicit total limit includes these targets. Both exclude old entries and NVRTC. `--cache-max` overrides `WARPSPEC_CACHE_MAX` for a check. Limits accept byte counts, size suffixes such as `128M` and `2G`, or `unlimited`.
 
 ### Locking
 
-Checks take a shared lock on `v1/cache.lock` while they read or publish cached code. Cleanup and pruning require an exclusive lock. If the cache is busy, they exit 1 without deleting anything. A check that runs a cached rustc runner holds a lease on that entry instead. Cleanup and pruning skip leased entries and report their number as `leased_entries` in the JSON output. Automatic trimming skips a busy cache. `v1/publish.lock` serializes JIT image publication, paired metadata updates and traced-image upgrades. A full warm hit with valid `.wscode` and `.wsmeta` (or `.wswarm`) does not trigger a trim; a `.wscode`-only hit that backfills `.wsmeta` does.
+Checks take a shared lock on `v1/cache.lock` while they read or publish cached code. Cleanup and pruning require an exclusive lock. If the cache is busy, they exit 1 without deleting anything. A check that runs a cached rustc runner holds a lease on that entry instead. Cleanup and pruning skip leased entries and report their number as `leased_count` in the JSON output. Automatic trimming skips a busy cache. `v1/publish.lock` serializes JIT image publication, paired metadata updates and traced-image upgrades. A full warm hit with valid `.wscode` and `.wsmeta` (or `.wswarm`) does not trigger a trim; a `.wscode`-only hit that backfills `.wsmeta` does.
 
 ## `warpspec upgrade`
 

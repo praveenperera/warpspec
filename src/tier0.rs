@@ -393,6 +393,8 @@ impl Found {
             Stop::Fault(_) => None,
             // the check's own startup, which ran on the same input, reports these
             Stop::InvariantLevel { .. }
+            | Stop::NoBehavior
+            | Stop::Output(_)
             | Stop::Tautology
             | Stop::Spec(_)
             | Stop::NumberTooBig { .. }
@@ -412,8 +414,10 @@ fn outrun(why: &ProbeFailure) -> Outrun {
             Stop::Limit(_) | Stop::Memory(_) | Stop::TableFull(_) => true,
             Stop::Startup { stop, .. } => limit(stop),
             Stop::Unsupported(_)
+            | Stop::NoBehavior
             | Stop::MaybeEval(_)
             | Stop::Fault(_)
+            | Stop::Output(_)
             | Stop::InvariantLevel { .. }
             | Stop::Tautology
             | Stop::Spec(_)
@@ -992,6 +996,8 @@ fn is_maybe_eval(stop: &Stop) -> bool {
         | Stop::Config(_)
         | Stop::ConfigFile(..)
         | Stop::MissingNext
+        | Stop::NoBehavior
+        | Stop::Output(_)
         | Stop::ConstantCheck { .. } => false,
     }
 }
@@ -1001,7 +1007,7 @@ fn classify_tier0_stop(stop: &Stop) -> Tier0CompareOutcome {
         Stop::MaybeEval(_) => Tier0CompareOutcome::Dispute,
         Stop::Startup { stop, .. } => classify_tier0_stop(stop),
         Stop::Limit(_) | Stop::Memory(_) | Stop::TableFull(_) => Tier0CompareOutcome::Limit,
-        Stop::Unsupported(_) => Tier0CompareOutcome::Unsupported,
+        Stop::Unsupported(_) | Stop::NoBehavior => Tier0CompareOutcome::Unsupported,
         Stop::Fault(_) => Tier0CompareOutcome::Fault,
         Stop::InvariantLevel { .. }
         | Stop::Tautology
@@ -1011,6 +1017,7 @@ fn classify_tier0_stop(stop: &Stop) -> Tier0CompareOutcome {
         | Stop::Config(_)
         | Stop::ConfigFile(..)
         | Stop::MissingNext
+        | Stop::Output(_)
         | Stop::ConstantCheck { .. } => Tier0CompareOutcome::Stopped,
     }
 }

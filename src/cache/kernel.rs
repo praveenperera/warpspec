@@ -5,12 +5,16 @@ use crate::device::{CudaCompiler, cuda::KernelCache};
 use std::path::Path;
 use warpspec_cachefile::CacheDir;
 
-pub(super) fn kernel_dir(root: &Path, compiler: CudaCompiler) -> CacheDir {
-    let area = match compiler {
+/// The directory under the cache root that holds the kernels of `compiler`
+pub(super) const fn kernel_place(compiler: CudaCompiler) -> &'static str {
+    match compiler {
         CudaCompiler::DirectPtx => "v1/ptx",
         CudaCompiler::Nvrtc => "v1/cuda",
-    };
-    CacheDir::under(root, area)
+    }
+}
+
+pub(super) fn kernel_dir(root: &Path, compiler: CudaCompiler) -> CacheDir {
+    CacheDir::under(root, kernel_place(compiler))
 }
 
 struct CudaSession<'a> {

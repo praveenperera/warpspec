@@ -23,7 +23,7 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 - On Apple silicon, generated Metal shaders compare 64-bit and 128-bit integers in 32-bit parts. Testing wide packed fields for equality no longer crashes Apple's shader compiler (`MTLCompilerService`). A state whose fingerprint cannot be computed stops the search instead of being taken for a state already seen.
 - Unions such as `TLCEval(SUBSET S) \cup TLCEval(SUBSET S)` now compile and produce TLC's state counts.
 - The compiler stops folding constant sequences when `\o` or `Append` would produce more than 4,096 entries. This prevents repeated doubling from exhausting memory during compilation. Automatic selection falls back to the interpreter. A forced `jit` or `rustc` check stops with exit 1.
-- More models run on the JIT or GPU, including `MultiPaxos_MC_small`, `EWD998PCal`, `MCQuicksort`, `TransitiveClosure`, `SmallLive` and `MCCheckpointCoordinationFailure`.
+- More models run on the JIT or GPU, including `MultiPaxos_MC_small`, `MCQuicksort`, `TransitiveClosure`, `SmallLive` and `MCCheckpointCoordinationFailure`.
 - The compiled CPU backends run models that store functions whose domain changes between states, such as bags that gain and lose messages. A function can hold up to 64 different keys over the search. `SetToBag`, `BagToSet` and `EmptyBag` compile.
 - Functions, records, tuples and sequences with more than 256 distinct values compile key by key. A variable can start from a function set such as `[1..4 -> 0..5]` or be tested against one too large to list.
 - These also compile: definitions such as `D == 1..3`, intervals whose ends the state decides, actions under a `\A` of several bounds, `SubSeq` with bounds computed at run time, bounded action composition (`\cdot`) without effects, and the CommunityModules predicates on sequences, functions and graphs, such as `IsPrefix` and `IsInjective`.
@@ -93,7 +93,10 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 - `warpspec tlc --cpu-backend jit` and `rustc` stop with exit 1 when only the interpreter can answer. A breadth-first search used to run the interpreter instead without saying so. `WARPSPEC_CPU_BACKEND` still lets the interpreter answer such a search.
 - When an evaluation error stops `Init`, `-dump` keeps the initial states accepted before the error, as TLC does.
 - Trace and state dumps are written whole or not at all. A failed write leaves what the path held before.
-- Checks detect conflicting output paths, including aliases through symbolic links, before they write anything.
+- `check`, `gen` and `warpspec tlc` refuse an output that is the spec, the cfg, an imported module or another output, through links too, or a new file that would hide a module. `check --dump-dot Spec.tla` used to replace the spec. See [output paths](docs/cli.md#output-paths).
+- `warpspec doctor` also says when the cache layout is unusable, and lists damaged code images in `cache.corrupt`. It no longer fails for missing runtime sources, which only `--cpu-backend rustc` needs. The cuda-oxide fields are gone.
+- `warpspec cache status --json` names every entry in `entry_list`.
+- The reports of `warpspec doctor --json` and `warpspec cache --json` have [published schemas](docs/schema).
 - File writers that cannot open their file fail with TLC's message. `IOSerialize` no longer creates missing parent directories.
 
 ### Speed and memory
@@ -162,6 +165,7 @@ warpspec now ships as a single `warpspec` binary with the `tla-gpu-gen` generato
 - `--cpu-backend auto` no longer falls back to the rustc runner. Only `--cpu-backend rustc` compiles with rustc; see `docs/cli.md`.
 - When a value outgrows warpspec's state encoding past every widening, the check stops with exit 1 instead of TLC's evaluation-error exit 75 (`result` `stopped`, `error.kind` `encoding_overflow`, `1000:1` under `warpspec tlc -tool`).
 - The cache now lives under `v1/` in the cache directory, so the first check after upgrading rebuilds it. Entries that 0.2 and earlier wrote directly in the cache directory are never trimmed; `warpspec cache status` lists them as legacy, and `warpspec cache clean --legacy` removes them once no older warpspec is running.
+- `check` and `tlc` go on without a cache they cannot use and print one warning with the reason on stderr. With `--cpu-backend jit`, 0.4.0 stopped with a usage error.
 - Model libraries loaded with the runner's `gen-cpu-bfs --lib PATH` use model ABI version 15. Versions 1 to 14 still load, with the limits listed in `docs/architecture.md`.
 
 ### Backends and performance

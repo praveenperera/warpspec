@@ -35,10 +35,10 @@ pub(super) fn walk<'a>(
     started: Started<'a>,
     sim: &SimOptions,
     kind: WalkKind,
-    start: Instant,
     files: &mut Vec<crate::HeldWrite>,
     witness: Option<&Witness>,
 ) -> Result<WalkResult, Stop> {
+    let searching = Instant::now();
     let prog = m.prog;
     let Started {
         init: init_expr,
@@ -88,7 +88,7 @@ pub(super) fn walk<'a>(
     }
 
     let initial_stats = |states_generated| {
-        let seconds = start.elapsed().as_secs_f64();
+        let seconds = searching.elapsed().as_secs_f64();
         SimStats {
             temporal_checks,
             states_generated,
@@ -617,7 +617,7 @@ pub(super) fn walk<'a>(
                             &format!("Error: Evaluating Next failed: {}", f.message()),
                         )
                         .map_err(stop_without_verdict)?;
-                        let secs = start.elapsed().as_secs_f64();
+                        let secs = searching.elapsed().as_secs_f64();
                         Ok(WalkResult {
                             verdict: Verdict::NextError {
                                 action: e.action.map(|a| a.to_string()),
@@ -656,7 +656,7 @@ pub(super) fn walk<'a>(
             }
 
             if let Some((verdict, trace, walked)) = step_fail {
-                let secs = start.elapsed().as_secs_f64();
+                let secs = searching.elapsed().as_secs_f64();
                 return Ok(WalkResult {
                     verdict,
                     stats: SimStats {
@@ -685,7 +685,7 @@ pub(super) fn walk<'a>(
                     let trace =
                         render_sim_trace(m, &path, "deadlock", None, "Error: Deadlock reached.")
                             .map_err(stop_without_verdict)?;
-                    let secs = start.elapsed().as_secs_f64();
+                    let secs = searching.elapsed().as_secs_f64();
                     return Ok(WalkResult {
                         verdict: Verdict::Deadlock,
                         stats: SimStats {
@@ -736,7 +736,7 @@ pub(super) fn walk<'a>(
                 ..
             }) = check_behavior(m, &mut graph, &path).map_err(stop_without_verdict)?
             {
-                let seconds = start.elapsed().as_secs_f64();
+                let seconds = searching.elapsed().as_secs_f64();
                 return Ok(WalkResult {
                     verdict: Verdict::LivenessViolated { property, lasso },
                     stats: SimStats {
@@ -784,7 +784,7 @@ pub(super) fn walk<'a>(
         total_depth += u128::from(steps_taken);
     }
 
-    let secs = start.elapsed().as_secs_f64();
+    let secs = searching.elapsed().as_secs_f64();
     Ok(WalkResult {
         verdict: Verdict::Passed,
         stats: SimStats {

@@ -267,6 +267,7 @@ impl From<Stop> for Failure {
             // what startup printed is no part of a conformance failure
             Stop::Startup { stop, .. } => return Self::from(*stop),
             Stop::Fault(_) => StopKind::Runner,
+            Stop::Output(_) => StopKind::Usage,
             Stop::Spec(_) => StopKind::Spec,
             Stop::NumberTooBig { site, .. } => match site {
                 warpspec_interp::NumeralSite::Cfg => StopKind::Config,
@@ -280,7 +281,7 @@ impl From<Stop> for Failure {
             Stop::InvariantLevel { .. } => StopKind::InvariantLevel,
             Stop::Tautology => StopKind::Tautology,
             Stop::Limit(_) | Stop::Memory(_) | Stop::TableFull(_) => StopKind::Capacity,
-            Stop::Unsupported(_) | Stop::MaybeEval(_) => StopKind::Generation,
+            Stop::Unsupported(_) | Stop::NoBehavior | Stop::MaybeEval(_) => StopKind::Generation,
         };
         Self {
             kind,
@@ -578,7 +579,7 @@ impl Execution {
         // it before it reads or writes the cache or runs compiled code
         let pinned = crate::install::Pinned::acquire().map_err(Failure::runner)?;
         let store = Store::for_model(&args.spec, &args.cfg, &options, &cache, &pinned)
-            .map_err(Failure::usage)?;
+            .map_err(|e| Failure::usage(e.to_string()))?;
         let skip_liveness = options.skip_liveness;
         let config = RunConfig::recorded(options, Default::default());
         interp::startup(&args.spec, &args.cfg, config, |outcome| {

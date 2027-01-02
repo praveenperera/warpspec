@@ -303,7 +303,16 @@ fn a_failing_runner_is_refused_even_with_a_complete_claim_on_stdout() {
     };
     let answered = answer(runner.model(), &request);
     assert!(answered.status.success());
-    assert_eq!(answered.stdout, good.encode().unwrap());
+    // two runs of one search differ only in how long it took
+    let untimed = |bytes: &[u8]| {
+        const FIELD: &str = r#"\"nanoseconds\":"#;
+        let text = std::str::from_utf8(bytes).unwrap();
+        let (before, after) = text.split_once(FIELD).expect("the time of the search");
+        let rest = after.trim_start_matches(|c: char| c.is_ascii_digit());
+        assert!(rest.len() < after.len() && !rest.contains(FIELD));
+        format!("{before}{FIELD}{rest}")
+    };
+    assert_eq!(untimed(&answered.stdout), untimed(&good.encode().unwrap()));
     assert_eq!(good.claim().request(), runner.request());
 
     // an exit request takes no arguments: the runner refuses them and prints no claim
@@ -368,7 +377,7 @@ fn a_failing_runner_is_refused_even_with_a_complete_claim_on_stdout() {
     fs::set_permissions(runner.path(), fs::Permissions::from_mode(0o755)).unwrap();
     let damaged = answer(runner.model(), &request);
     assert_eq!(damaged.status.code(), Some(1));
-    assert_eq!(damaged.stdout, answered.stdout);
+    assert_eq!(untimed(&damaged.stdout), untimed(&answered.stdout));
     assert!(runner.run_with(dir.path(), &Default::default()).is_err());
     // the next build of the same request replaces the damaged runner
     let rebuilt = ring_runner(work.path(), dir.path());

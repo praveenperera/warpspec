@@ -50,7 +50,6 @@ pub(super) struct Search<'m, 'p, E> {
     pub(super) perms: Permutations,
     pub(super) stats: SearchTotals,
     pub(super) limits: Limits,
-    pub(super) start: Instant,
     /// The limit the search passed
     pub(super) limit: Option<String>,
     /// Whether the search stopped at the end of a level that passed the `--slots` bound
@@ -99,19 +98,18 @@ pub(crate) struct TraceRequest {
     pub input: SearchInput<Box<WireReplay>>,
 }
 
-/// The search that follows a startup that left it `started`, timed from `start`, when the
-/// check began, with the trace `finalizing` asks it to keep
+/// The search that follows a startup that left it `started`, with the trace `finalizing` asks it
+/// to keep
 pub(crate) fn run_started<'a, F: FnMut(Progress)>(
     m: &Machine<'a>,
     prog: &'a Program,
     started: Started<'a>,
     limits: Limits,
-    start: Instant,
     progress: impl FnOnce(&PrintLog, Option<&UnderSymmetry>) -> F,
     request: TraceRequest,
 ) -> Result<(Found, Option<Ending>), Stop> {
     request
-        .run(m, prog, started, limits, start, progress)?
+        .run(m, prog, started, limits, progress)?
         .ok_or_else(|| Stop::Fault("full search stopped at Init".into()))
 }
 
@@ -122,7 +120,6 @@ impl TraceRequest {
         prog: &'a Program,
         started: Started<'a>,
         limits: Limits,
-        start: Instant,
         progress: impl FnOnce(&PrintLog, Option<&UnderSymmetry>) -> F,
     ) -> Result<Option<(Found, Option<Ending>)>, Stop> {
         let finalizing = self.finalizing;
@@ -134,7 +131,7 @@ impl TraceRequest {
             ),
             SearchInput::InitialOnly => (None, true),
             SearchInput::Compiled(claim) => {
-                let dispatch = claim.claim.dispatch();
+                let (dispatch, seconds) = (claim.claim.dispatch(), claim.claim.seconds());
                 let run = Run {
                     evidence: Claimed::new(claim),
                     dfid: None,
@@ -144,12 +141,13 @@ impl TraceRequest {
                         s.verify(publish).map(Some)
                     },
                 };
-                let Some((mut found, ending)) =
-                    explored(m, prog, started, limits, start, progress, run)?
+                let Some((mut found, ending)) = explored(m, prog, started, limits, progress, run)?
                 else {
                     return Err(stop(mismatch()));
                 };
+                // replaying the witness is no part of the search that found it
                 found.1.dispatch = dispatch;
+                found.1.seconds = seconds;
                 return Ok(Some((found, ending)));
             }
         };
@@ -174,7 +172,7 @@ impl TraceRequest {
                 .map(|answer| answer.map(Explored::from))
             },
         };
-        explored(m, prog, started, limits, start, progress, run)
+        explored(m, prog, started, limits, progress, run)
     }
 }
 
@@ -206,7 +204,6 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
     prog: &'a Program,
     started: Started<'a>,
     limits: Limits,
-    start: Instant,
     progress: impl FnOnce(&PrintLog, Option<&UnderSymmetry>) -> F,
     run: Run<
         E,
@@ -227,6 +224,7 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
         under_symmetry,
         perms,
     } = started;
+    let searching = Instant::now();
     m.scope_predicate_closures(&props);
     let live = match plan {
         None => None,
@@ -268,7 +266,6 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
         perms,
         stats: SearchTotals::default(),
         limits: limits.clone(),
-        start,
         limit: None,
         full: false,
         past_slots: false,
@@ -314,7 +311,7 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
         Explored::Ended(verdict, trace) => (verdict, trace),
         Explored::Lasso(verdict, states) => {
             s.regenerate(states.recovered()).map_err(stop)?;
-            let stats = s.stats.finish(start.elapsed().as_secs_f64());
+            let stats = s.stats.finish(searching.elapsed().as_secs_f64());
             return Ok(Some((
                 (verdict, stats, None, under_symmetry, None, None),
                 s.finalizing.map(|_| Ending::Lasso(states)),
@@ -382,7 +379,7 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
     let stats = std::mem::take(&mut s.stats);
     drop(s);
     if let (Verdict::Passed, Some(plan)) = (&verdict, unreduced)
-        && let Some(found) = unreduced_liveness(m, &props, init, plan, exec, limits, start)?
+        && let Some(found) = unreduced_liveness(m, &props, init, plan, exec, limits)?
     {
         match found {
             Unreduced::Lasso(property, lasso, states) => {
@@ -396,7 +393,7 @@ fn explored<'a, E: Evidence, F: FnMut(Progress)>(
             }
         }
     }
-    let stats = stats.finish(start.elapsed().as_secs_f64());
+    let stats = stats.finish(searching.elapsed().as_secs_f64());
     Ok(Some((
         (
             verdict,
@@ -449,7 +446,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     pub(super) fn out_of_time(&self) -> bool {
         self.limits
             .max_elapsed
-            .is_some_and(|d| self.start.elapsed() > d)
+            .is_some_and(|d| self.m.began.elapsed() > d)
             || self.limits.cancel.as_ref().is_some_and(Cancel::cancelled)
     }
 

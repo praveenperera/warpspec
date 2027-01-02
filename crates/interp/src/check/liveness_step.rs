@@ -1,7 +1,6 @@
 //! TLC's liveness step on an expanded state, and the temporal check past a SYMMETRY
 
 use std::collections::BTreeMap;
-use std::time::Instant;
 
 use warpspec_abi::check_order::CycleSearch;
 use warpspec_abi::finalization::{self, CheckEnd};
@@ -58,7 +57,7 @@ pub(super) enum Unreduced {
 
 /// The temporal PROPERTIES of `plan` checked over every state of a spec whose search by
 /// orbits passed: a second search, with no SYMMETRY, that records the graph and makes no
-/// other check, under the first one's limits from `start`. It runs no effect, as it expands
+/// other check, under the first one's limits. It runs no effect, as it expands
 /// the states a second time, and the counts stay the first search's, as TLC's are
 pub(super) fn unreduced_liveness<'p>(
     m: &Machine<'p>,
@@ -67,7 +66,6 @@ pub(super) fn unreduced_liveness<'p>(
     plan: Plan<'p>,
     exec: crate::uses::ExecutionPlan,
     limits: Limits,
-    start: Instant,
 ) -> Result<Option<Unreduced>, Stop> {
     let prog = m.prog;
     let mut s = Search {
@@ -82,7 +80,6 @@ pub(super) fn unreduced_liveness<'p>(
         perms: Permutations::default(),
         stats: SearchTotals::default(),
         limits,
-        start,
         limit: None,
         full: false,
         past_slots: false,

@@ -9,6 +9,7 @@
 
 use std::fmt;
 use std::ops::DerefMut;
+use std::time::{Duration, Instant};
 
 use warpspec_abi::DecodedPrunedCode;
 use warpspec_abi::check_order::Fate;
@@ -230,9 +231,11 @@ where
             state: initial_state(request, ordinal as u64)?,
         };
         let end = WalkEnd::Init(WalkInit::Check { initial, failure });
-        return exit(request, stats, end, device.device_name());
+        return exit(request, stats, end, device.device_name(), Duration::ZERO);
     }
+    let walking = Instant::now();
     let out = device.walk(&options).map_err(DeviceStop::of_search)?;
+    let walked = walking.elapsed();
     check_totals(&options, &out)?;
     let (end, untried) = match out.failed {
         None => (WalkEnd::Completed, 0),
@@ -245,7 +248,7 @@ where
     stats.completed_walks = out.totals.completed;
     stats.max_depth_reached = out.totals.max_depth;
     stats.total_depth = out.totals.steps;
-    exit(request, stats, end, out.device)
+    exit(request, stats, end, out.device, walked)
 }
 
 fn exit(
@@ -253,12 +256,14 @@ fn exit(
     stats: WalkStats,
     end: WalkEnd,
     device: String,
+    walked: Duration,
 ) -> Result<DeviceExit, DeviceStop> {
     let claim = ExitClaim::new(
         request.claim().clone(),
         SearchExit::Simulate(SimulationExit { stats, end }),
     )
-    .map_err(DeviceStop::Claim)?;
+    .map_err(DeviceStop::Claim)?
+    .with_elapsed(walked);
     Ok(DeviceExit::of_walks(device, claim))
 }
 

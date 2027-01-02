@@ -104,7 +104,7 @@ impl WithModel for ClaimSearch<'_> {
                 (why.into_stop(Progress::Unavailable), None)
             }
         };
-        let mut claim = ExitClaim::new(request.clone(), outcome)?;
+        let mut claim = ExitClaim::new(request.clone(), outcome)?.with_elapsed(seen.elapsed);
         if let Some(dispatch) = seen.dispatch {
             claim = claim.with_dispatch(dispatch);
         }
@@ -113,7 +113,7 @@ impl WithModel for ClaimSearch<'_> {
                 .with_state(arena, None).with_walk_fault(seen.walk_fault);
         }
         // the search records the index it ended with wherever it opened a checkpoint
-        let checkpoint = seen.checkpoint.as_ref().zip(seen.index).map(|(ck, index)| ck.summary(index));
+        let checkpoint = seen.checkpoint.as_ref().zip(seen.index).map(|(ck, index)| ck.summary(index, seen.elapsed));
         if matches!(claim.outcome(), SearchExit::Bfs(BfsExit::Paused(_))) {
             return Ok(HostExit::admit(claim, Registers::Unavailable {}, SeenStates::Unavailable {})?
                 .with_state(arena, checkpoint));

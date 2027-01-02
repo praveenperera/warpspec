@@ -37,6 +37,8 @@ pub struct Stats {
     pub workers: Option<NonZeroU32>,
     /// Measured worker participation, absent when the producer has no measurements
     pub dispatch: Option<warpspec_abi::wire::claim::Dispatch>,
+    /// How long the search took, its check of the temporal PROPERTIES included, by the clock of
+    /// the search that counted these: no startup, compilation or replay of its witness
     pub seconds: f64,
 }
 

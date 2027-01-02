@@ -19,6 +19,7 @@ use super::{
     Mismatch, Module, PassEnd, Runner, WalkRequest, live_stop, settle_walks, settle_with,
 };
 use std::cell::Cell;
+use std::time::Instant;
 use warpspec_cuda::{
     self as cuda, CacheDir, Kernels, Model, ModelRefusal, Program,
     driver::Driver,
@@ -82,6 +83,7 @@ pub fn run(
     opts: &Options,
     cache: Option<impl KernelCache>,
 ) -> Result<DeviceExit, DeviceStop> {
+    let building = Instant::now();
     let kernels = build(
         request,
         model,
@@ -105,6 +107,7 @@ pub fn run(
     {
         cache.written();
     }
+    let build = building.elapsed();
     settle_with(
         request,
         search::verdict(&kernels, opts),
@@ -114,6 +117,7 @@ pub fn run(
             None => Err(DeviceStop::Request(Mismatch::Liveness)),
         },
     )
+    .map(|exit| exit.built_in(build))
 }
 
 /// The liveness kernels of `model`, which are the PTX written from its sealed module whichever
@@ -160,7 +164,9 @@ pub fn walk(
         grew.set(grew.get() || kernels.cache_written());
         Ok(kernels)
     };
+    let building = Instant::now();
     let settled = load(Program::Simulate(request.rule())).and_then(|kernels| {
+        let build = building.elapsed();
         let mut sim = Simulator::open(&kernels, DEVICE).map_err(DeviceStop::of_search)?;
         settle_walks(request, &mut sim, || {
             let kernels = load(Program::Search)?;
@@ -168,6 +174,7 @@ pub fn walk(
                 .map(Box::new)
                 .map_err(DeviceStop::of_search)
         })
+        .map(|exit| exit.built_in(build))
     });
     if let Some(cache) = cache
         && grew.get()

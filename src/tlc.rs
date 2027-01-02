@@ -5,7 +5,7 @@ use crate::{
     request::{
         self, Asked, Backend, Depth, Effects, Features, Mode, Output, Request, Seed, Storage,
         Table, Walk,
-        dumps::{Dumps, StateDump},
+        dumps::{Command, Dumps, StateDump},
     },
 };
 use clap::ValueEnum;
@@ -19,8 +19,8 @@ use std::{
     sync::Arc,
 };
 use warpspec_interp::{
-    AfterAssigned, CommandCheck, CycleSearch, DumpFormat, JvmProperties, Options, TraceDump,
-    TraceFormat, ViewTraceOption,
+    AfterAssigned, CommandCheck, CycleSearch, DumpFormat, JvmProperties, Options, OutputPath,
+    Outputs, TraceDump, TraceFormat, ViewTraceOption,
 };
 #[path = "commands/tool.rs"]
 pub(crate) mod tool;
@@ -551,9 +551,6 @@ fn parse(
             },
         });
     }
-    let dumps = dumps
-        .distinct()
-        .map_err(|why| ArgError::Tlc(format!("{why}; TLC would overwrite one with the other")))?;
     let spec = spec.ok_or(ArgError::NoSpec)?;
     // TLC takes the module's name with or without its extension
     let spec = if spec.ends_with(".tla") {
@@ -591,6 +588,18 @@ fn parse(
             .is_some_and(|n| n.to_string_lossy().contains("_TTrace"));
     let cfg = config.map_or_else(|| spec.with_extension("cfg"), |c| config_path(&c, &spec));
     let env = |key: &str| std::env::var_os(key);
+    let log = |path: &PathBuf| ("-userFile".to_owned(), OutputPath::File(path.clone()));
+    let walks = match &mode {
+        Mode::Walk(walk) => walk.file.clone(),
+        Mode::Bfs | Mode::Continue | Mode::Dfid(_) => None,
+    };
+    let walks = walks.map(|prefix| ("-simulate file=".into(), OutputPath::Numbered(prefix)));
+    let logs = user
+        .iter()
+        .flat_map(|files| files.earlier.iter().chain([&files.last]));
+    let outputs = dumps.outputs(Command::Tlc).into_iter();
+    opts.outputs = Outputs::new(outputs.chain(logs.map(log)).chain(walks))
+        .map_err(|clash| ArgError::Tlc(format!("{clash}; TLC would write one over the other")))?;
     let cpu_choice = request::CpuChoice::of_tlc(cpu);
     let cpu = request::cpu_backend(cpu, &env).map_err(ArgError::Tlc)?;
     let storage = Storage {

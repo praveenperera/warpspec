@@ -1,27 +1,31 @@
 use crate::{
+    atomic::{AtomicFile, Installed},
     cache,
     commands::generate::{Gen, Target},
     dispatch::{COMPILED_EFFECTS, Engine},
 };
-use color_eyre::eyre::{Result, ensure, eyre};
+use color_eyre::eyre::{Result, WrapErr, ensure, eyre};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     fs,
-    io::Write,
     path::{Path, PathBuf},
 };
-use tempfile::NamedTempFile;
 use warpspec_gen::pipeline::{CompileOptions, CompilePlan, CompileRequest, CompileTarget};
-use warpspec_interp::{Options, PackedModel, RunConfig, StartupOutcome, Stop, startup};
+use warpspec_interp::{
+    Options, OutputPath, Outputs, PackedModel, RunConfig, StartupOutcome, Stop, settled, startup,
+};
 use warpspec_lir::{Dialect, wire};
 
-pub(crate) fn run(mut args: Gen) -> Result<()> {
+pub(crate) fn run(args: Gen) -> Result<()> {
     // held until the generation ends, so an upgrade never replaces this warpspec while it
     // writes the code cache
     let pinned = crate::install::Pinned::acquire()?;
+    let destinations = Destinations::of(&args)?;
     let root = cache::root(args.cache_dir)?;
     let options = Options {
+        outputs: destinations.outputs.clone(),
         integers: warpspec_interp::IntegerPolicy::from_tlc_flag(args.tlc_ints),
         libs: args.libs,
         skip_liveness: args.skip_liveness,
@@ -55,69 +59,15 @@ pub(crate) fn run(mut args: Gen) -> Result<()> {
         },
     )
     .map_err(|e| eyre!("{}", e.message()))?;
-    let is_file =
-        args.out.extension().is_some_and(|e| e == "rs") || args.out == Path::new("/dev/null");
-    let base = if is_file {
-        args.out.clone()
-    } else {
-        args.out
-            .join(
-                args.spec
-                    .file_stem()
-                    .ok_or_else(|| eyre!("missing module name"))?,
-            )
-            .with_extension("rs")
-    };
-    let mut explicit: std::collections::BTreeMap<_, _> = [
-        (Target::Lir, args.emit_lir),
-        (Target::Msl, args.emit_msl),
-        (Target::Cuda, args.emit_cuda),
-        (Target::Wscode, args.emit_wscode),
-    ]
-    .into_iter()
-    .filter_map(|(t, p)| p.map(|p| (t, p)))
-    .collect();
-    args.target.extend(explicit.keys().copied());
-    let gpu_lir = args.target.contains(&Target::GpuLir);
-    ensure!(
-        !gpu_lir || !args.target.contains(&Target::Lir),
-        "choose either lir or gpu-lir"
-    );
-    let discard = args.out == Path::new("/dev/null");
-    if gpu_lir || args.target.contains(&Target::Lir) {
-        args.target.push(Target::Rust);
-        if discard
-            && let Some(path) = explicit.get(&Target::Lir)
-            && path != Path::new("/dev/null")
-        {
-            let companion = if path.extension().is_some_and(|e| e == "lir")
-                && path
-                    .with_extension("")
-                    .extension()
-                    .is_some_and(|e| e == "gpu")
-            {
-                path.with_extension("").with_extension("rs")
-            } else {
-                path.with_extension("rs")
-            };
-            explicit.insert(Target::Rust, companion);
-        }
-    }
-    args.target.sort_unstable();
-    args.target.dedup();
-    let manifest_path = args
-        .manifest
-        .or_else(|| (!discard).then(|| base.with_extension("manifest.json")))
-        .filter(|path| path != Path::new("/dev/null"));
     let mut files = Vec::new();
     for gpu in [false, true] {
-        let targets: Vec<_> = args
-            .target
+        let targets: Vec<_> = destinations
+            .targets
             .iter()
             .copied()
             .filter(|t| match t {
                 Target::GpuLir | Target::Msl | Target::Cuda => gpu,
-                Target::Rust => gpu_lir == gpu,
+                Target::Rust => destinations.targets.contains(&Target::GpuLir) == gpu,
                 Target::Lir | Target::Wscode => !gpu,
             })
             .collect();
@@ -170,7 +120,7 @@ pub(crate) fn run(mut args: Gen) -> Result<()> {
             String::new()
         };
         for t in targets {
-            let (ext, bytes, target_key) = match t {
+            let (bytes, target_key) = match t {
                 Target::Rust => {
                     ensure!(
                         !args.max_code_mb.is_some_and(
@@ -178,24 +128,22 @@ pub(crate) fn run(mut args: Gen) -> Result<()> {
                         ),
                         "generated Rust exceeds --max-code-mb"
                     );
-                    ("rs", rust.as_bytes().to_vec(), &package_key)
+                    (rust.as_bytes().to_vec(), &package_key)
                 }
                 Target::Lir | Target::GpuLir => (
-                    "gpu.lir",
                     wire::to_string(m.module(), &rust)?.into_bytes(),
                     &package_key,
                 ),
                 Target::Msl | Target::Cuda => {
-                    let (ext, dialect) = if t == Target::Msl {
-                        ("metal", Dialect::Msl)
+                    let dialect = if t == Target::Msl {
+                        Dialect::Msl
                     } else {
-                        ("cu", Dialect::Cuda)
+                        Dialect::Cuda
                     };
                     let module = package
                         .gpu_module()
                         .ok_or_else(|| eyre!("not a GPU package"))?;
                     (
-                        ext,
                         warpspec_lir::emit(&module, dialect)
                             .map_err(|e| eyre!("{e:?}"))?
                             .into_bytes(),
@@ -203,7 +151,6 @@ pub(crate) fn run(mut args: Gen) -> Result<()> {
                     )
                 }
                 Target::Wscode => (
-                    "wscode",
                     cache::image(
                         &pinned,
                         &root,
@@ -216,60 +163,158 @@ pub(crate) fn run(mut args: Gen) -> Result<()> {
                     &code_key,
                 ),
             };
-            if discard && !explicit.contains_key(&t) {
-                continue;
+            if let Some(path) = destinations.files.get(&t) {
+                files.push((path, t, bytes, target_key.to_string()));
             }
-            let path = explicit
-                .get(&t)
-                .cloned()
-                .unwrap_or_else(|| base.with_extension(ext));
-            if path == Path::new("/dev/null") {
-                continue;
-            }
-            ensure!(
-                Some(&path) != manifest_path.as_ref()
-                    && !files.iter().any(|(p, _, _, _)| p == &path),
-                "duplicate output {}",
-                path.display()
-            );
-            files.push((path, t, bytes, target_key.to_string()));
         }
     }
     // stage every output before replacing any destination, with the manifest last
     let mut pending = Vec::new();
     let mut manifest = vec![];
     for (path, target, bytes, key) in files {
-        pending.push(stage(&path, &bytes)?);
-        if let Some(ref manifest_path) = manifest_path {
+        pending.push(stage(path, &bytes)?);
+        if let Some(manifest_path) = &destinations.manifest {
             let parent = manifest_path.parent().unwrap_or(Path::new("."));
             let relative = path
                 .strip_prefix(parent)
                 .map(Path::to_path_buf)
-                .or_else(|_| std::path::absolute(&path))?;
+                .or_else(|_| std::path::absolute(path))?;
             manifest.push(json!({"target":target,"file":relative,"sha256":format!("{:x}",Sha256::digest(&bytes)),"key":key}));
         }
     }
-    if let Some(path) = manifest_path {
-        pending.push(stage(&path, &serde_json::to_vec_pretty(
+    if let Some(path) = &destinations.manifest {
+        pending.push(stage(path, &serde_json::to_vec_pretty(
             &json!({"files":manifest,"format":wire::format(),"skip_liveness":args.skip_liveness}),
         )?)?);
     }
-    for (file, path) in pending {
-        file.persist(path)?;
+    let mut installed: Vec<Installed> = Vec::new();
+    for file in pending {
+        match file.install() {
+            Ok(file) => installed.push(file),
+            Err(e) => {
+                let undone = installed.into_iter().rev().fold(e, |e, file| file.undo(e));
+                return Err(undone.into());
+            }
+        }
     }
     Ok(())
 }
 
-fn stage(path: &Path, bytes: &[u8]) -> Result<(NamedTempFile, PathBuf)> {
+/// Where each file of one generation goes, settled before the spec is read
+struct Destinations {
+    /// What to generate, in order
+    targets: Vec<Target>,
+    /// The file each target is written to, none for one that is only compiled
+    files: BTreeMap<Target, PathBuf>,
+    manifest: Option<PathBuf>,
+    outputs: Outputs,
+}
+
+impl Destinations {
+    fn of(args: &Gen) -> Result<Self> {
+        let null = Path::new("/dev/null");
+        let discard = args.out == null;
+        let held = fs::metadata(settled(&args.out)).ok();
+        // a pipe or a device has no directory of its own for files beside it
+        let device = held.as_ref().is_some_and(|m| !m.is_dir() && !m.is_file());
+        let is_file = discard
+            || args.out.extension().is_some_and(|e| e == "rs")
+            || held.is_some_and(|m| !m.is_dir());
+        let base = if is_file {
+            args.out.clone()
+        } else {
+            args.out
+                .join(
+                    args.spec
+                        .file_stem()
+                        .ok_or_else(|| eyre!("missing module name"))?,
+                )
+                .with_extension("rs")
+        };
+        let mut explicit: BTreeMap<_, _> = [
+            (Target::Lir, "--emit-lir", &args.emit_lir),
+            (Target::Msl, "--emit-msl", &args.emit_msl),
+            (Target::Cuda, "--emit-cuda", &args.emit_cuda),
+            (Target::Wscode, "--emit-wscode", &args.emit_wscode),
+        ]
+        .into_iter()
+        .filter_map(|(t, option, p)| Some((t, (option.to_owned(), p.clone()?))))
+        .collect();
+        let mut targets = args.target.clone();
+        targets.extend(explicit.keys().copied());
+        let gpu_lir = targets.contains(&Target::GpuLir);
+        ensure!(
+            !gpu_lir || !targets.contains(&Target::Lir),
+            "choose either lir or gpu-lir"
+        );
+        if gpu_lir || targets.contains(&Target::Lir) {
+            targets.push(Target::Rust);
+            if discard
+                && let Some((_, path)) = explicit.get(&Target::Lir)
+                && path != null
+            {
+                let companion = if path.extension().is_some_and(|e| e == "lir")
+                    && path
+                        .with_extension("")
+                        .extension()
+                        .is_some_and(|e| e == "gpu")
+                {
+                    path.with_extension("").with_extension("rs")
+                } else {
+                    path.with_extension("rs")
+                };
+                explicit.insert(Target::Rust, ("--emit-lir's Rust source".into(), companion));
+            }
+        }
+        targets.sort_unstable();
+        targets.dedup();
+        let (mut files, mut named) = (BTreeMap::new(), Vec::new());
+        for &target in &targets {
+            let beside = |option: &str, ext| (option.to_owned(), base.with_extension(ext));
+            let (option, path) = match (explicit.remove(&target), target) {
+                (Some(given), _) => given,
+                (None, _) if discard => continue,
+                (None, Target::Rust) => ("OUT".into(), base.clone()),
+                (None, Target::Lir | Target::GpuLir) => beside("OUT's LIR", "gpu.lir"),
+                (None, Target::Msl) => beside("OUT's Metal source", "metal"),
+                (None, Target::Cuda) => beside("OUT's CUDA source", "cu"),
+                (None, Target::Wscode) => beside("OUT's native image", "wscode"),
+            };
+            if path != null {
+                named.push((option, OutputPath::File(path.clone())));
+                files.insert(target, path);
+            }
+        }
+        let manifest = match &args.manifest {
+            Some(path) => Some(("--manifest", path.clone())),
+            None if discard || device => None,
+            None => Some(("OUT's manifest", base.with_extension("manifest.json"))),
+        };
+        let manifest = manifest.filter(|(_, path)| path != null);
+        named.extend(
+            manifest
+                .iter()
+                .map(|(option, path)| (option.to_string(), OutputPath::File(path.clone()))),
+        );
+        Ok(Self {
+            targets,
+            files,
+            manifest: manifest.map(|(_, path)| path),
+            outputs: Outputs::new(named)?,
+        })
+    }
+}
+
+/// `bytes` beside their destination `path`, whose directory is made if it is missing
+fn stage(path: &Path, bytes: &[u8]) -> Result<AtomicFile> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    fs::create_dir_all(parent)?;
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        ensure!(meta.is_file(), "not a regular file: {}", path.display());
-    }
-    let mut file = NamedTempFile::new_in(parent)?;
-    file.write_all(bytes)?;
-    Ok((file, path.to_owned()))
+    let staged = fs::create_dir_all(parent).and_then(|()| {
+        let file = AtomicFile::new(path)?;
+        fs::write(file.path(), bytes)?;
+        Ok(file)
+    });
+    staged.wrap_err_with(|| format!("cannot write {}", path.display()))
 }

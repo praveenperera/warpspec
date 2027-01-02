@@ -83,7 +83,8 @@ pub(crate) fn usage(message: &str, mode: Option<&'static str>) {
 impl Output {
     /// Reports a model compiled into the cache with no search run, which answers nothing about
     /// the spec
-    pub(crate) fn built(self) -> ExitCode {
+    pub(crate) fn built(mut self) -> ExitCode {
+        self.warn_of_cache();
         if self.json {
             println!("{}", super::draft::built(&self));
         } else {
@@ -232,6 +233,7 @@ fn shown(output: &Output, stop: &Stop, startup: &[Vec<String>], warned: &[String
             warned,
         } => return shown(output, stop, prints, warned),
         Stop::Fault(_) => (StopTag::Reason(StopDisposition::Fault), StopCause::Other),
+        Stop::Output(_) => (StopTag::Kind(StopKind::Usage), StopCause::Other),
         Stop::InvariantLevel { name, .. } => {
             hint = Some("Check temporal formulas with PROPERTY.");
             (
@@ -243,7 +245,7 @@ fn shown(output: &Output, stop: &Stop, startup: &[Vec<String>], warned: &[String
             StopTag::Kind(StopKind::Tautology),
             StopCause::Tautology { warned },
         ),
-        Stop::Unsupported(_) => {
+        Stop::Unsupported(_) | Stop::NoBehavior => {
             let (tag, why) = unsupported(output);
             hint = why;
             (tag, StopCause::Other)

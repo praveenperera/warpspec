@@ -155,10 +155,9 @@ pub fn load_first(
                 continue;
             }
         };
-        // an NVRTC that cannot list its targets leaves the check to the compile
-        let archs = nvrtc.supported_archs();
-        match capability {
-            Some(c) if archs.as_ref().is_ok_and(|a| !a.contains(&c)) => {
+        let archs = nvrtc.supported_archs().ok();
+        match unsupported(capability, archs.as_deref()) {
+            Some(c) => {
                 tried.push(format!(
                     "{} ({}): NVRTC {}.{} does not compile for sm_{c}",
                     path.display(),
@@ -168,13 +167,19 @@ pub fn load_first(
                 ));
                 unfit.get_or_insert(nvrtc);
             }
-            _ => return Ok(Loaded { nvrtc, fits: true }),
+            None => return Ok(Loaded { nvrtc, fits: true }),
         }
     }
     match unfit {
         Some(nvrtc) => Ok(Loaded { nvrtc, fits: false }),
         None => Err(NvrtcError::Missing { tried, searched }),
     }
+}
+
+/// The capability asked for, if an NVRTC that compiles for `archs` lacks it. One that cannot list
+/// its targets leaves the check to the compile
+fn unsupported(capability: Option<u32>, archs: Option<&[u32]>) -> Option<u32> {
+    capability.filter(|c| archs.is_some_and(|archs| !archs.contains(c)))
 }
 
 /// A loaded NVRTC
@@ -681,6 +686,15 @@ mod tests {
                 source: Source::Override
             }]
         );
+    }
+
+    #[test]
+    fn a_library_without_the_gpus_target_does_not_fit() {
+        let archs = Some(&[75, 80, 90][..]);
+        assert_eq!(unsupported(Some(120), archs), Some(120));
+        assert_eq!(unsupported(Some(90), archs), None);
+        assert_eq!(unsupported(Some(120), None), None);
+        assert_eq!(unsupported(None, archs), None);
     }
 
     /// Every source in its place: the toolkit CUDA_HOME names, the default install, the

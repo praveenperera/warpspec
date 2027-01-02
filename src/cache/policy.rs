@@ -1,7 +1,7 @@
 //! How much the cache keeps, and the trim that holds it to that
 
 use super::{
-    eviction::{self, Area, Removal},
+    eviction::{self, Area, Removal, Scan},
     lease::{ExclusiveLayout, Released},
 };
 use crate::request::{Cache, CacheLimit, CachePolicy};
@@ -32,8 +32,9 @@ enum TrimScope {
 impl TrimScope {
     fn counts(self, area: Area) -> bool {
         match area {
-            Area::Models | Area::Code => true,
-            Area::Target => match self {
+            // the last two hold only what older releases left
+            Area::Models | Area::Code | Area::Kernels | Area::Runtime | Area::Digests => true,
+            Area::Build => match self {
                 Self::Entries => false,
                 Self::EntriesAndBuilds => true,
             },
@@ -55,7 +56,7 @@ pub(super) fn configured(cache: &Cache) -> Option<(Option<PathBuf>, Limits)> {
 }
 
 impl Limits {
-    pub(super) fn new(limit: Option<CacheLimit>, code: Option<CacheLimit>) -> Self {
+    pub(crate) fn new(limit: Option<CacheLimit>, code: Option<CacheLimit>) -> Self {
         let (total, counted) = match limit {
             None => (DEFAULT_LIMIT, TrimScope::Entries),
             Some(limit) => (limit, TrimScope::EntriesAndBuilds),
@@ -74,6 +75,11 @@ impl Limits {
             get("WARPSPEC_CACHE_MAX")?,
             get("WARPSPEC_CODE_CACHE_MAX")?,
         ))
+    }
+
+    /// Whether the total limit counts `area`, and an automatic trim keeps it within that
+    pub(crate) fn counts(self, area: Area) -> bool {
+        self.counted.counts(area)
     }
 
     /// Whether anything is kept at all: a limit of 0 keeps nothing under the cache directory
@@ -99,14 +105,18 @@ impl Limits {
         fits(self.code) && fits(self.total)
     }
 
-    /// Removes the least recently used entries past each limit, skipping the trim when any
-    /// check holds the layout. The next one to write trims instead
+    /// Removes the least recently used entries past each limit, and what releases before the
+    /// layout left long ago. Skips the trim when any check holds the layout, as the next one to
+    /// write trims instead
     pub(super) fn trim(self, written: Released) {
-        let Ok(layout) = ExclusiveLayout::try_hold(written.root()) else {
+        let Ok(Some(layout)) = ExclusiveLayout::try_hold(written.root()) else {
             return;
         };
         trim_to(&layout, self.code, eviction::Entry::is_jit);
-        trim_to(&layout, self.total, |e| self.counted.counts(e.area));
+        trim_to(&layout, self.total, |e| {
+            e.is_leftover() || self.counts(e.area)
+        });
+        eviction::sweep_old(&layout);
     }
 }
 
@@ -114,9 +124,9 @@ fn trim_to(layout: &ExclusiveLayout, limit: CacheLimit, counts: impl Fn(&evictio
     let CacheLimit::Bytes(bytes) = limit else {
         return;
     };
-    if let Ok(mut entries) = eviction::scan(layout.root()) {
-        entries.retain(|e| !e.old && counts(e));
-        let _ = eviction::trim(
+    if let Ok(mut entries) = eviction::scan_for(layout.root(), Scan::Trimmed) {
+        entries.retain(counts);
+        eviction::trim(
             entries,
             eviction::Limit::Bytes(bytes),
             Removal::Under(layout),
