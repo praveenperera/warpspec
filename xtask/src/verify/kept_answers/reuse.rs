@@ -50,7 +50,6 @@ pub(super) fn saved(dir: &Path, commit: &CommitSha) -> Result<PathBuf> {
         dir.display(),
         built.commit
     );
-    // each run starts it in a directory of its own
     let bin = util::absolute(&dir.join(BINARY))?;
     ensure!(
         digest(&bin)? == built.binary_sha256,

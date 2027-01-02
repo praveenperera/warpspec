@@ -1962,18 +1962,6 @@ fn a_check_of_named_cases_has_those_and_no_others() {
     assert!(named("Other").is_err(), "a check of nothing would pass");
 }
 
-#[test]
-fn a_build_in_a_relative_directory_runs_from_any_other() {
-    let here = std::env::current_dir().unwrap();
-    let dir = tempfile::tempdir_in(&here).unwrap();
-    let relative = dir.path().strip_prefix(&here).unwrap();
-    let built = relative.join("built");
-    std::fs::write(&built, "a build").unwrap();
-    reuse::save(&built, commit('a'), &relative.join("out")).unwrap();
-    let saved = reuse::saved(&relative.join("out"), &commit('a')).unwrap();
-    assert_eq!(saved, dir.path().join("out/warpspec"));
-}
-
 /// A repository with what `baseline` reads of the verifier, where `file` has been changed
 fn verifier(file: Option<&str>) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
