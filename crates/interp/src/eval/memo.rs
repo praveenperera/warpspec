@@ -498,6 +498,7 @@ impl<'p> Machine<'p> {
 mod tests {
     use super::*;
     use crate::eval::env::{LetFrom, let_frame};
+    use warpspec_sema::evaluation::FunctionTarget;
     use warpspec_sema::hir::{Expr, ExprKind, LetDef, LetGroup, Literal};
 
     fn dummy_let_group() -> LetGroup {
@@ -536,7 +537,7 @@ mod tests {
                     body: &body,
                     env: Some(outer.clone()),
                     state: EntryState::Use,
-                    object: FunctionObject::made(),
+                    object: FunctionObject::made(FunctionTarget::Reduce),
                 },
                 Some(inner),
                 &cyclic,
@@ -551,7 +552,7 @@ mod tests {
                 body: &body,
                 env: Some(inner.clone()),
                 state: EntryState::Use,
-                object: FunctionObject::made(),
+                object: FunctionObject::made(FunctionTarget::Reduce),
             };
 
             memo.put_callable(&Ctx::CONSTANT, &lambda, Some(outer), &cyclic);

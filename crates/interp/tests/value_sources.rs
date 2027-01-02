@@ -222,6 +222,9 @@ enum Settled {
     Passes(u64, u64),
     /// `2/0`: an initial state raises an error, after these generated and distinct states
     Stops(u64, u64),
+    /// As `Stops`, marked `*`: the interpreter raises the error but cannot tell whether TLC
+    /// counts the later initial states, and gives no totals
+    Uncounted,
     /// As `Stops`, marked `?`: the interpreter cannot tell which of two values TLC asks, whose
     /// errors differ, and refuses
     Undecided,
@@ -242,6 +245,9 @@ impl Settled {
         if cell.ends_with('?') {
             return Self::Undecided;
         }
+        if cell.ends_with('*') {
+            return Self::Uncounted;
+        }
         match cell.strip_prefix("ok ") {
             Some(cell) => {
                 let (generated, distinct) = counts(cell);
@@ -257,10 +263,18 @@ impl Settled {
     fn of(answer: &Result<Report, Stop>) -> Result<Self, String> {
         let report = match answer {
             Ok(report) => report,
-            Err(Stop::Unsupported(why)) if why.contains("TLC raises one of two") => {
-                return Ok(Self::Undecided);
+            Err(stop) => {
+                let reason = match stop {
+                    Stop::Startup { stop, .. } => stop,
+                    stop => stop,
+                };
+                return match reason {
+                    Stop::Unsupported(why) if why.contains("TLC raises one of two") => {
+                        Ok(Self::Undecided)
+                    }
+                    stop => Err(format!("{stop:?}")),
+                };
             }
-            Err(stop) => return Err(format!("{stop:?}")),
         };
         let (generated, distinct) = (report.stats.generated, report.stats.distinct);
         match &report.verdict {
@@ -273,9 +287,8 @@ impl Settled {
                 InitStep::State(InitTotals::Replayed(replayed)) => {
                     Ok(Self::Stops(*replayed, distinct))
                 }
-                InitStep::State(InitTotals::Unknown)
-                | InitStep::Unrepeated
-                | InitStep::Incomplete => Err(format!("{at:?}")),
+                InitStep::State(InitTotals::Unknown) => Ok(Self::Uncounted),
+                InitStep::Unrepeated | InitStep::Incomplete => Err(format!("{at:?}")),
             },
             other => Err(format!("{other:?}")),
         }

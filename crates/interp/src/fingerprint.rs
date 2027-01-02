@@ -284,6 +284,11 @@ pub(crate) fn listed_members(v: &Value, budget: Budget<'_>) -> R<Items<Value>> {
         .clone())
 }
 
+/// The error TLC raises fingerprinting `v`, none where it fingerprints it
+pub(crate) fn settling_fault(v: &Value, budget: Budget<'_>) -> Option<Fault> {
+    order::settle_listed(v.clone(), budget).err()
+}
+
 /// State `state` as one tuple, as TLC holds it once it fingerprinted it, so trace recovery
 /// compares a recovered successor by the equality `Tool.getState` uses
 pub(crate) fn kept_tuple(state: &List<Value>, budget: Budget<'_>) -> R<Value> {

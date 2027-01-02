@@ -153,6 +153,15 @@ impl Constructor {
     pub fn builds(self, target: FunctionTarget) -> bool {
         self == Self::Reducible && target == FunctionTarget::Reduce
     }
+
+    /// The control an unbuilt function evaluated under `target` keeps for its entries, which it
+    /// reads them under but where an application brings its own
+    pub fn entries(self, target: FunctionTarget) -> FunctionTarget {
+        match self {
+            Self::Recursive => FunctionTarget::KeepLazy,
+            Self::Reducible | Self::Unreduced => target,
+        }
+    }
 }
 
 /// A resolved operator actual, retaining the lexical scope needed for capture

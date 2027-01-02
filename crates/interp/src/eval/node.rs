@@ -400,7 +400,7 @@ impl<'p> Machine<'p> {
                 // eval_lazy_mode handles KeepLazy before it reaches this strict path
                 // LazyArena::depth also tracks LET frame lifetimes, independently of KeepLazy
                 if lists_in_order(&sets)
-                    && self.builds_at_once(binds, &sets, body, env, FunctionTarget::Reduce)
+                    && (self.constructor(binds, &sets, body, env)).builds(FunctionTarget::Reduce)
                 {
                     return self.build_func_cons_eager(
                         binds,

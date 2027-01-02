@@ -474,7 +474,7 @@ impl Reachable<'_> {
                     sets, env, object, ..
                 } => {
                     self.values(sets)?;
-                    if let FunctionObject::Made(value) = object {
+                    if let FunctionObject::Made { value, .. } = object {
                         self.values(value.get())?;
                     }
                     if let CachedEnv::Env(e) = env {
@@ -1066,6 +1066,7 @@ mod tests {
                 ctx: SnapCtx::from_ctx(&Ctx::CONSTANT),
                 excepts: Vec::new(),
                 maker: Maker::Search,
+                entries: warpspec_sema::evaluation::FunctionTarget::Reduce,
             }))?;
             m.alloc_lazy_filter(LazyFilterEntry {
                 bind: &bind,
@@ -1075,6 +1076,7 @@ mod tests {
                 ctx: SnapCtx::from_ctx(&Ctx::CONSTANT),
                 listed: std::cell::Cell::new(false),
                 maker: Maker::Search,
+                target: warpspec_sema::evaluation::FunctionTarget::Reduce,
             })?;
             assert_eq!(weak.strong_count(), 2);
             assert_eq!(live_slots(&m.lazy.funs.borrow()), 1);

@@ -126,6 +126,9 @@ pub(crate) struct LazyFunEntry<'p> {
     pub excepts: Vec<LazyExcept>,
     /// The tool that made the function, and with it the sets of its bounds
     pub maker: Maker,
+    /// The control its entries are evaluated under (`FcnLambdaValue.control`), but where an
+    /// application brings its own
+    pub entries: FunctionTarget,
 }
 
 impl<'p> LazyFunEntry<'p> {
@@ -140,20 +143,19 @@ impl<'p> LazyFunEntry<'p> {
 }
 
 impl<'p> Machine<'p> {
-    /// Whether TLC builds the function constructor `[binds |-> body]`, its bounds evaluated to
-    /// `sets`, as it evaluates it under `target`
-    pub(super) fn builds_at_once(
+    /// What the function constructor `[binds |-> body]` is to TLC, its bounds evaluated to
+    /// `sets`, which decides whether it builds the function as it evaluates it
+    pub(super) fn constructor(
         &self,
         binds: &[Bind],
         sets: &[Value],
         body: &'p Expr,
         env: &Env<'p>,
-        target: FunctionTarget,
-    ) -> bool {
+    ) -> evaluation::Constructor {
         let recursive = self
             .function_helper(body, env, binds.len())
             .is_some_and(|helper| helper.recursive);
-        evaluation::Constructor::of(recursive, sets.iter().map(value::is_reducible)).builds(target)
+        evaluation::Constructor::of(recursive, sets.iter().map(value::is_reducible))
     }
 
     /// The value of a function constructor `[binds |-> body]` from already-evaluated bound sets
@@ -166,8 +168,10 @@ impl<'p> Machine<'p> {
         env: &Env<'p>,
         cx: &Ctx,
     ) -> R<Value> {
-        if !self.builds_at_once(binds, sets, body, env, FunctionTarget::Reduce) {
-            return self.hold_lambda(binds, sets.to_vec(), body, env.clone(), cx);
+        let constructor = self.constructor(binds, sets, body, env);
+        if !constructor.builds(FunctionTarget::Reduce) {
+            let entries = constructor.entries(self.target());
+            return self.hold_lambda(binds, sets.to_vec(), body, env.clone(), cx, entries);
         }
         self.build_func_cons_eager(
             binds,
@@ -188,6 +192,7 @@ impl<'p> Machine<'p> {
         body: &'p Expr,
         env: Env<'p>,
         cx: &Ctx,
+        entries: FunctionTarget,
     ) -> R<Value> {
         self.alloc_lazy_fun(value::PendingFunction::new(LazyFunEntry {
             binds,
@@ -197,6 +202,7 @@ impl<'p> Machine<'p> {
             ctx: SnapCtx::from_ctx(cx),
             excepts: Vec::new(),
             maker: self.maker(),
+            entries,
         }))
     }
 
@@ -269,7 +275,8 @@ impl<'p> Machine<'p> {
             },
         );
         if !walked? {
-            return self.hold_lambda(binds, sets.to_vec(), body, env.clone(), cx);
+            let entries = (self.constructor(binds, sets, body, env)).entries(self.target());
+            return self.hold_lambda(binds, sets.to_vec(), body, env.clone(), cx, entries);
         }
         // a graph built before TLC needs it must still guard ambiguous misses
         // and action calls. Only a forced conversion establishes listed keys
@@ -690,15 +697,19 @@ impl<'p> Machine<'p> {
         }
         // FcnLambdaValue.apply replaces only the control, never the captured states
         let mut cx = entry.ctx.as_ctx();
-        if let LazyAccess::Apply { control, .. } = access {
-            cx.control = control;
-        }
+        let target = match access {
+            LazyAccess::Apply { control, .. } => {
+                cx.control = control;
+                self.target()
+            }
+            LazyAccess::Select => entry.entries,
+        };
         let key = Key {
             value: k.clone(),
             built: of_key.cloned(),
         };
         let (body, inner) = self.bound_entry(entry.body, &inner, &key, &entry.sets)?;
-        self.eval(body, &inner, &cx).map(Selected::Value)
+        (self.under(target, || self.eval(body, &inner, &cx))).map(Selected::Value)
     }
 
     fn lazy_fun_lookup(&self, id: value::LazyFunId, k: &Value, access: LazyAccess) -> R<Selected> {

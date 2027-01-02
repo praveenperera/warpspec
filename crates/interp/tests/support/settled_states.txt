@@ -233,7 +233,7 @@ T | <<x, {y[2] : y \in f}>> | VIEW Whole | 1/0
 Q | <<x, {y[2] : y \in f}>> | VIEW Whole | 1/0
 <<1, 2>> | <<x, UNION f>> | VIEW Whole | 1/0
 T | <<x, UNION f>> | VIEW Whole | 1/0
-{<<1>>} | <<x, UNION f>> | VIEW Whole | 1/0
+{<<1>>} | <<x, UNION f>> | VIEW Whole | 1/0*
 [N EXCEPT ![1] = <<1>>] | <<x, UNION f>> | VIEW Whole | 1/0
 [g |-> <<1>>] | <<x, UNION f>> | VIEW Whole | 1/0
 Q | <<x, UNION f>> | VIEW Whole | 1/0

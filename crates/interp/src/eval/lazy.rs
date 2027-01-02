@@ -45,14 +45,20 @@ pub(super) enum Callable<'p> {
 pub(super) enum FunctionObject {
     /// The value startup keeps of a recursive definition
     Definition(OpId),
-    /// One evaluation of its constructor made it. It holds the value the first holder to need
-    /// one gave it
-    Made(Rc<OnceCell<Value>>),
+    /// One evaluation of its constructor made it, to evaluate its entries under `entries`.
+    /// `value` is the one the first holder to need one gave it
+    Made {
+        value: Rc<OnceCell<Value>>,
+        entries: FunctionTarget,
+    },
 }
 
 impl FunctionObject {
-    pub(super) fn made() -> Self {
-        Self::Made(Rc::default())
+    pub(super) fn made(entries: FunctionTarget) -> Self {
+        Self::Made {
+            value: Rc::default(),
+            entries,
+        }
     }
 }
 
@@ -156,10 +162,27 @@ impl<'p> Machine<'p> {
             .insert(entry, value::LazyFilterId, &self.limits.memory)
     }
 
-    pub(super) fn eval_target(&self, f: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Callable<'p>> {
-        let prev = self.lazy.keep.replace(true);
-        let target = self.eval_lazy_mode(f, env, cx, FunctionTarget::KeepLazy);
+    /// The control the evaluation in progress passes to a function
+    pub(super) fn target(&self) -> FunctionTarget {
+        match self.lazy.keep.get() {
+            true => FunctionTarget::KeepLazy,
+            false => FunctionTarget::Reduce,
+        }
+    }
+
+    /// Runs `run` passing `target` to every function it evaluates
+    pub(super) fn under<T>(&self, target: FunctionTarget, run: impl FnOnce() -> T) -> T {
+        let keep = target == FunctionTarget::KeepLazy;
+        let prev = self.lazy.keep.replace(keep);
+        let result = run();
         self.lazy.keep.set(prev);
+        result
+    }
+
+    pub(super) fn eval_target(&self, f: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Callable<'p>> {
+        let target = self.under(FunctionTarget::KeepLazy, || {
+            self.eval_lazy_mode(f, env, cx, FunctionTarget::KeepLazy)
+        });
         match target? {
             // a VIEW builds a tuple or record with no source whatever its parts hold, and a miss
             // is the tuple's own, found without asking any part
@@ -178,12 +201,7 @@ impl<'p> Machine<'p> {
     /// TLC passes the caller's evaluation control to the operand of `DOMAIN`
     pub(crate) fn eval_domain(&self, e: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Value> {
         let _lazy = self.enter_lazy();
-        let mode = if self.lazy.keep.get() {
-            FunctionTarget::KeepLazy
-        } else {
-            FunctionTarget::Reduce
-        };
-        match self.eval_lazy_mode(e, env, cx, mode)? {
+        match self.eval_lazy_mode(e, env, cx, self.target())? {
             Callable::Lambda { sets, .. } => {
                 if sets.len() == 1 {
                     Ok(sets.into_iter().next().expect("one bound"))
@@ -228,7 +246,8 @@ impl<'p> Machine<'p> {
         match &e.kind {
             ExprKind::FuncCons(binds, body) => {
                 let sets = self.function_domains(binds, env, cx)?;
-                if self.builds_at_once(binds, &sets, body, env, mode) {
+                let constructor = self.constructor(binds, &sets, body, env);
+                if constructor.builds(mode) {
                     return self
                         .build_func_cons_eager(
                             binds,
@@ -246,7 +265,7 @@ impl<'p> Machine<'p> {
                     body,
                     env: env.clone(),
                     state: EntryState::Use,
-                    object: FunctionObject::made(),
+                    object: FunctionObject::made(constructor.entries(mode)),
                 })
             }
             ExprKind::App(f, args) => {
@@ -408,7 +427,7 @@ impl<'p> Machine<'p> {
             Callable::Lambda { object, .. } => match object {
                 FunctionObject::Definition(id) => (self.prog.cache(*id).memo.borrow().value())
                     .map(|v| (v.clone(), ValueSource::Unsourced)),
-                FunctionObject::Made(value) => {
+                FunctionObject::Made { value, .. } => {
                     value.get().map(|v| (v.clone(), ValueSource::Unknown))
                 }
             },
@@ -429,8 +448,9 @@ impl<'p> Machine<'p> {
                 object,
             } => match object {
                 FunctionObject::Definition(id) => self.share_recursive(id, sets),
-                FunctionObject::Made(value) => {
-                    let held = self.hold_lambda(binds, sets, body, env, &state.context(cx))?;
+                FunctionObject::Made { value, entries } => {
+                    let cx = state.context(cx);
+                    let held = self.hold_lambda(binds, sets, body, env, &cx, entries)?;
                     Ok(value.get_or_init(|| held).clone())
                 }
             },
@@ -803,7 +823,7 @@ impl<'p> Machine<'p> {
                 }
             }
             let cx = entry.ctx.as_ctx();
-            let mut built = self.as_made(entry.maker, || {
+            let build = || {
                 self.build_func_cons_eager(
                     entry.binds,
                     &entry.sets,
@@ -812,7 +832,8 @@ impl<'p> Machine<'p> {
                     &cx,
                     FunctionBuild::Force,
                 )
-            })?;
+            };
+            let mut built = self.as_made(entry.maker, || self.under(entry.entries, build))?;
             for ex in entry.excepts {
                 built = self.take_except_val(&built, &ex.path, ex.value)?;
             }

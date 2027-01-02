@@ -2,6 +2,7 @@
 
 use std::cell::Cell;
 
+use warpspec_sema::evaluation::FunctionTarget;
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprKind, LocalSlot};
 use warpspec_tlc_value::val::ValueSources;
 use warpspec_value::error::TlcException;
@@ -34,6 +35,8 @@ pub(crate) struct LazyFilterEntry<'p> {
     pub listed: Cell<bool>,
     /// The tool that made the filter, and with it the set it filters
     pub maker: Maker,
+    /// The control its predicate is evaluated under (`SetPredValue.control`)
+    pub target: FunctionTarget,
 }
 
 impl<'p> LazyFilterEntry<'p> {
@@ -43,7 +46,8 @@ impl<'p> LazyFilterEntry<'p> {
         let slots = m.placed_at(m.converted_slots(self.bind, x)?, self.bind, built);
         let env = push(&self.env, slots);
         let _deferred = (self.listed.get()).then(|| m.defer(Deferral::FilterPredicate));
-        m.as_made(self.maker, || m.bool(self.body, &env, &self.ctx.as_ctx()))
+        let holds = || m.bool(self.body, &env, &self.ctx.as_ctx());
+        m.as_made(self.maker, || m.under(self.target, holds))
     }
 
     /// Whether the filter's set is one `SetPredValue$Enumerator` opens, which raises otherwise
@@ -122,6 +126,7 @@ impl<'p> FilterSite<'_, 'p> {
             ctx: SnapCtx::from_ctx(self.cx),
             listed: Cell::new(false),
             maker: m.maker(),
+            target: m.target(),
         })
     }
 

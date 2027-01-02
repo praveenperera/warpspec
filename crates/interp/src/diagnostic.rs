@@ -68,8 +68,8 @@ impl ValueSource {
     /// have sorted it
     pub(crate) fn kept(self) -> Self {
         match self {
-            Self::Viewed(v) if v.order == Order::Written => Self::Viewed(Viewed {
-                order: Order::Either,
+            Self::Viewed(v) if v.order == Arrangement::AsBuilt => Self::Viewed(Viewed {
+                order: Arrangement::Either,
                 ..v
             }),
             _ => self,
@@ -80,7 +80,7 @@ impl ValueSource {
     pub(crate) fn sorted(self) -> Self {
         match self {
             Self::Viewed(v) => Self::Viewed(Viewed {
-                order: Order::Sorted,
+                order: Arrangement::Sorted,
                 ..v
             }),
             _ => self,
@@ -280,17 +280,17 @@ pub(crate) struct Viewed {
     /// raises leaves through it
     pub(crate) holds: bool,
     /// Where it is a set, how TLC holds its members
-    pub(crate) order: Order,
+    pub(crate) order: Arrangement,
 }
 
 /// How TLC holds the members of a set enumeration, which decides what a comparison asks:
 /// each member of an unsorted one, in turn, but the value sought of a sorted one
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Order {
+pub(crate) enum Arrangement {
     /// As the expression that built it lists them
-    Written,
+    AsBuilt,
     Sorted,
-    /// As written unless an earlier use sorted them
+    /// As built unless an earlier use sorted them
     Either,
 }
 
@@ -873,7 +873,7 @@ impl Machine<'_> {
 
     /// [`Self::built_at`], where a VIEW built it of parts that may hold a source as `holds` says,
     /// in `order` where it is a set
-    pub(crate) fn built_of(&self, e: &Expr, holds: bool, order: Order) -> ValueSource {
+    pub(crate) fn built_of(&self, e: &Expr, holds: bool, order: Arrangement) -> ValueSource {
         match self.value_sources() {
             ValueSources::Inherited => ValueSource::Viewed(Viewed { holds, order }),
             ValueSources::Tracked | ValueSources::None => self.built_at(e),

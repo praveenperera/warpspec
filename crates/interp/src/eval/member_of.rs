@@ -6,7 +6,7 @@ use std::rc::Rc;
 use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, LetDef};
 use warpspec_tlc_value::val::ValueSources;
 
-use crate::diagnostic::{Order, ValueSource};
+use crate::diagnostic::{Arrangement, ValueSource};
 use crate::error::{Fault, R};
 use crate::eval::Machine;
 use crate::eval::context::{Ctx, St};
@@ -161,7 +161,7 @@ impl<'p> Machine<'p> {
             .inspect_err(|f| {
                 if self.in_diagnostic() {
                     let [of_x, of_set] = sides();
-                    let searched = (x, &members[..], Order::Written);
+                    let searched = (x, &members[..], Arrangement::AsBuilt);
                     let source =
                         self.search_source(of_set.source, searched, [of_x.clone(), of_set]);
                     self.raised_on(source, &[Shown::new(x, of_x)], f);

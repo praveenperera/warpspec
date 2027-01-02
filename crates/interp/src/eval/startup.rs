@@ -2,7 +2,7 @@
 
 use std::cell::Cell;
 
-use warpspec_sema::evaluation::DefinitionSlot;
+use warpspec_sema::evaluation::{DefinitionSlot, FunctionTarget};
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprKind, JavaNative, OpId};
 use warpspec_sema::plan::Destination;
 
@@ -57,7 +57,14 @@ impl<'p> Machine<'p> {
         let ExprKind::FuncCons(binds, body) = &op.body.kind else {
             return Err(Fault::unsupported("recursive definition without a domain"));
         };
-        let function = self.hold_lambda(binds, sets, body, None, &Ctx::CONSTANT)?;
+        let function = self.hold_lambda(
+            binds,
+            sets,
+            body,
+            None,
+            &Ctx::CONSTANT,
+            FunctionTarget::KeepLazy,
+        )?;
         *self.prog.cache(id).memo.borrow_mut() = Fold::Folded(function.clone());
         Ok(function)
     }
@@ -227,11 +234,9 @@ impl<'p> Machine<'p> {
             } else {
                 Folding::Constant
             }));
-        let keep_lazy = self.lazy.keep.replace(false);
         let read_stateless = self.search.read_stateless.get();
-        let result = self.off_stack(compute);
+        let result = self.under(FunctionTarget::Reduce, || self.off_stack(compute));
         self.search.read_stateless.set(read_stateless);
-        self.lazy.keep.set(keep_lazy);
         self.startup.folding.set(folding);
         result
     }

@@ -107,7 +107,9 @@ impl<'p> Machine<'p> {
                 let RecursiveFunction { sets, state } = self.recursive_function(id, binds, cx)?;
                 let object = match state {
                     EntryState::Startup => FunctionObject::Definition(id),
-                    EntryState::Use | EntryState::Captured(_) => FunctionObject::made(),
+                    EntryState::Use | EntryState::Captured(_) => {
+                        FunctionObject::made(FunctionTarget::KeepLazy)
+                    }
                 };
                 return Ok(Callable::Lambda {
                     binds,
@@ -590,7 +592,10 @@ impl<'p> Machine<'p> {
                         body: entry.body,
                         env: entry.env.clone(),
                         state: EntryState::Use,
-                        object: FunctionObject::Made(Rc::new(Value::LazyFun(id).into())),
+                        object: FunctionObject::Made {
+                            value: Rc::new(Value::LazyFun(id).into()),
+                            entries: entry.entries,
+                        },
                     }
                 }
             }

@@ -5,9 +5,9 @@ use std::rc::Rc;
 
 use warpspec_sema::evaluation::{Defer, FunctionTarget};
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprKind, JavaNative, LocalSlot, OpId, PathEl};
-use warpspec_tlc_value::{order, tlc_enumerable, val::ValueSources};
+use warpspec_tlc_value::{tlc_enumerable, val::ValueSources};
 
-use crate::diagnostic::{BuildSite, Order, ValueSource, Viewed, is_scalar};
+use crate::diagnostic::{Arrangement, BuildSite, ValueSource, Viewed, is_scalar};
 use crate::error::{Fault, R};
 use crate::eval::Machine;
 use crate::eval::closures::Handle;
@@ -18,6 +18,7 @@ use crate::eval::lazy::Callable;
 use crate::eval::members::Members;
 use crate::eval::memo::{Memo, SetUse};
 use crate::eval::node::Branch;
+use crate::fingerprint;
 use crate::java::Reach;
 use crate::value::{self, Dom, Items, Lazy, RecordForm, Value};
 
@@ -159,7 +160,7 @@ impl Provenance {
 
     /// How TLC holds the members of this set enumeration. It sorted every one the state or a
     /// constant holds
-    fn order(&self) -> Order {
+    fn order(&self) -> Arrangement {
         match self.source {
             ValueSource::Viewed(v) => v.order,
             ValueSource::Built(_)
@@ -167,7 +168,7 @@ impl Provenance {
             | ValueSource::Decoded
             | ValueSource::Closure(_)
             | ValueSource::Unknown
-            | ValueSource::Undecided => Order::Sorted,
+            | ValueSource::Undecided => Arrangement::Sorted,
         }
     }
 
@@ -295,8 +296,8 @@ impl Provenance {
         let taken = taken.unwrap_or(Self::UNKNOWN);
         match self.order() {
             // nothing has used the value since the expression built it, nor any part of it
-            Order::Written => taken,
-            Order::Sorted | Order::Either => taken.kept(),
+            Arrangement::AsBuilt => taken,
+            Arrangement::Sorted | Arrangement::Either => taken.kept(),
         }
     }
 
@@ -661,7 +662,7 @@ impl<'p> Machine<'p> {
         let source = match self.value_sources() {
             ValueSources::Inherited => ValueSource::Viewed(Viewed {
                 holds: !base.parts.sourceless(),
-                order: Order::Sorted,
+                order: Arrangement::Sorted,
             }),
             ValueSources::Tracked | ValueSources::None => ValueSource::Unknown,
         };
@@ -672,7 +673,7 @@ impl<'p> Machine<'p> {
     }
 
     /// What `e` gives where it builds its value of `parts`, listing them in `order`
-    fn built_with(&self, e: &Expr, parts: Parts, order: Order) -> Provenance {
+    fn built_with(&self, e: &Expr, parts: Parts, order: Arrangement) -> Provenance {
         Provenance {
             source: self.built_of(e, !parts.sourceless(), order),
             parts,
@@ -694,8 +695,8 @@ impl<'p> Machine<'p> {
         // `SetEnumValue.cup` gives the right operand itself where the left is empty
         let united = |s: &'p Expr, t: &'p Expr| match self.repeats(s, env, cx) {
             Some(left) if value::is_empty_reducible(&left) => of(t).order(),
-            Some(_) => Order::Written,
-            None => Order::Either,
+            Some(_) => Arrangement::AsBuilt,
+            None => Arrangement::Either,
         };
         Some(match (b, args) {
             (BuiltinId::Print, [_, shown]) => of(shown),
@@ -771,8 +772,8 @@ impl<'p> Machine<'p> {
             // a function TLC built gives a sorted set, one it has not the set it was written on
             (BuiltinId::Domain, [f]) => {
                 let order = match self.repeats(f, env, cx) {
-                    Some(Value::LazyFun(_)) | None => Order::Either,
-                    Some(_) => Order::Sorted,
+                    Some(Value::LazyFun(_)) | None => Arrangement::Either,
+                    Some(_) => Arrangement::Sorted,
                 };
                 set(of(f).keys(), order)
             }
@@ -794,7 +795,7 @@ impl<'p> Machine<'p> {
                 };
                 let sets = self.members_of(sets, env, cx)?;
                 let members = sets.into_iter().map(listed).collect::<Option<Vec<_>>>()?;
-                set(Parts::Listed(members.concat().into()), Order::Written)
+                set(Parts::Listed(members.concat().into()), Arrangement::AsBuilt)
             }
             // TLC keeps the value of a constant, converts a function it holds otherwise to one
             // it built, and returns a set enumeration itself
@@ -919,7 +920,7 @@ impl<'p> Machine<'p> {
                 let [walked, other] = [&args[0], &args[1]].map(item);
                 // `\cap` walks the right one where TLC holds only that one listed
                 let order = match op {
-                    BuiltinId::Intersect if walked.order() != other.order() => Order::Either,
+                    BuiltinId::Intersect if walked.order() != other.order() => Arrangement::Either,
                     _ => walked.order(),
                 };
                 return Some(self.built_with(e, walked.parts, order));
@@ -933,8 +934,8 @@ impl<'p> Machine<'p> {
             _ => return None,
         };
         let order = match &e.kind {
-            ExprKind::Tuple(_) | ExprKind::Record(_) => Order::Written,
-            _ => Order::Either,
+            ExprKind::Tuple(_) | ExprKind::Record(_) => Arrangement::AsBuilt,
+            _ => Arrangement::Either,
         };
         Some(self.built_with(e, parts, order))
     }
@@ -956,7 +957,7 @@ impl<'p> Machine<'p> {
             ExprKind::Local(slot) => name(*slot),
             ExprKind::SetMap(body, binds) => {
                 let member = self.entry_alike(binds, body, cx, &item, name);
-                Some(self.built_with(e, Parts::Alike(Rc::new(member)), Order::Written))
+                Some(self.built_with(e, Parts::Alike(Rc::new(member)), Arrangement::AsBuilt))
             }
             ExprKind::FuncCons(binds, body) => Some(Provenance::function(
                 one_domain(binds, &item),
@@ -1033,7 +1034,7 @@ impl<'p> Machine<'p> {
             false => each(),
         };
         let parts = parts.unwrap_or_else(|| Parts::Alike(Rc::new(alike)));
-        self.built_with(e, parts, Order::Written)
+        self.built_with(e, parts, Arrangement::AsBuilt)
     }
 
     /// What `[binds |-> body]`, the expression `e`, gives. TLC converts the function it gave a
@@ -1092,7 +1093,7 @@ impl<'p> Machine<'p> {
                 }
             }
         };
-        self.built_with(e, parts, Order::Written)
+        self.built_with(e, parts, Arrangement::AsBuilt)
     }
 
     /// The branch the conditional `e` takes, none where its guards cannot run again
@@ -1763,7 +1764,7 @@ impl<'p> Machine<'p> {
     pub(super) fn search_source(
         &self,
         own: ValueSource,
-        (x, members, order): (&Value, &[Value], Order),
+        (x, members, order): (&Value, &[Value], Arrangement),
         [of_x, of_set]: [Provenance; 2],
     ) -> ValueSource {
         self.unobserved(|| {
@@ -1805,10 +1806,10 @@ impl<'p> Machine<'p> {
                 first.map_or(ValueSource::Unknown, asked)
             };
             let inner = match order {
-                Order::Sorted => halved(),
-                Order::Written => in_turn(),
+                Arrangement::Sorted => halved(),
+                Arrangement::AsBuilt => in_turn(),
                 // the two raise different errors, as in `1 \in S` for `S == {<<1>>, <<5>>}`
-                Order::Either => match halved() {
+                Arrangement::Either => match halved() {
                     source if source == in_turn() && source != ValueSource::Unknown => source,
                     _ => ValueSource::Undecided,
                 },
@@ -1845,9 +1846,9 @@ impl<'p> Machine<'p> {
         match members {
             Some(members) => {
                 let order = match (value::unsorted_enum(set), own) {
-                    (Some(_), _) => Order::Written,
+                    (Some(_), _) => Arrangement::AsBuilt,
                     (None, ValueSource::Viewed(v)) => v.order,
-                    (None, _) => Order::Sorted,
+                    (None, _) => Arrangement::Sorted,
                 };
                 self.search_source(own, (x, members, order), [of_x, of_set])
             }
@@ -1973,7 +1974,7 @@ impl<'p> Machine<'p> {
             return self.raised_on(leaves_part(Some(inner), own), &[], fault);
         }
         let listed = match a {
-            Value::Set(xs) => xs.first().is_some(),
+            Value::Set(xs) => !xs.is_empty(),
             Value::Lazy(l) => {
                 matches!(**l, Lazy::Interval(..)) || warpspec_tlc_value::set_enum_items(a).is_some()
             }
@@ -2296,7 +2297,7 @@ impl<'p> Machine<'p> {
                 }
                 (_, ValueSource::Closure(id)) => return self.left_closure(id).then(|| of(own)),
                 _ => {
-                    order::settle_listed(v.clone(), budget).err()?;
+                    fingerprint::settling_fault(v, budget)?;
                     let refused = operands(l).into_iter().find_map(|(at, operand)| {
                         self.refusing_part(operand, &from.operand_at(&at), by)
                     });
@@ -2474,12 +2475,12 @@ fn unites_no_set(set: &Lazy) -> bool {
     }
 }
 
+/// A set two others were built alike from, and the parts each was built from in its place
+type MadeAlike<'a> = (&'a Lazy, Vec<(Operand, &'a Value, &'a Value)>);
+
 /// The operands of `x` and `y`, each with its like, where TLC compares those in place of what
 /// the two sets list
-pub(super) fn made_alike<'a>(
-    x: &'a Value,
-    y: &'a Value,
-) -> Option<(&'a Lazy, Vec<(Operand, &'a Value, &'a Value)>)> {
+pub(super) fn made_alike<'a>(x: &'a Value, y: &'a Value) -> Option<MadeAlike<'a>> {
     let (Value::Lazy(a), Value::Lazy(b)) = (x, y) else {
         return None;
     };
