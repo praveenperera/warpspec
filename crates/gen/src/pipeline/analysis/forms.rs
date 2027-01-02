@@ -520,7 +520,7 @@ pub(crate) fn unwrap_set<'a, F: ShapeFrames<'a>>(
     for _ in 0..DEPTH {
         match &cur.kind {
             ExprKind::Label(x) => cur = x,
-            ExprKind::Fresh(f) if !matches!(vars.slots, Slots::Primed(..)) => cur = &f.sub,
+            ExprKind::Fresh(f) if !vars.reads_apart(f) => cur = &f.sub,
             ExprKind::Let(g, body) => {
                 env = env.let_group(g);
                 cur = body;
@@ -621,9 +621,7 @@ impl<'a, 'v> Forms<'a, 'v> {
     fn follow<F: ShapeFrames<'a>>(&self, e: &'a Expr, frames: &F) -> Option<(&'a Expr, F)> {
         match &e.kind {
             ExprKind::Label(x) => Some((x, frames.clone())),
-            ExprKind::Fresh(f) if !matches!(self.vars.slots, Slots::Primed(..)) => {
-                Some((&f.sub, frames.clone()))
-            }
+            ExprKind::Fresh(f) if !self.vars.reads_apart(f) => Some((&f.sub, frames.clone())),
             ExprKind::Let(g, body) => Some((body, frames.let_group(g))),
             ExprKind::Local(slot) => frames.alias(*slot),
             ExprKind::Var(v) => self
@@ -727,7 +725,7 @@ impl<'a, 'v> Forms<'a, 'v> {
         };
         match &e.kind {
             ExprKind::Label(x) => self.inspect(x, effects, frames, fresh, next),
-            ExprKind::Fresh(f) if !matches!(self.vars.slots, Slots::Primed(..)) => {
+            ExprKind::Fresh(f) if !self.vars.reads_apart(f) => {
                 self.inspect(&f.sub, effects, frames, fresh, next)
             }
             ExprKind::Let(g, body) => {

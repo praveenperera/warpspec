@@ -38,12 +38,7 @@ impl<'a> Entered<'a> {
             | ExprKind::CallLocal(..)
             | ExprKind::App(..)
             | ExprKind::Builtin(..) => Self::Application,
-            ExprKind::Fresh(f)
-                if !(matches!(st.mode, Mode::Primed | Mode::WitnessPrime)
-                    && (f.slot as usize) < st.primed.len()) =>
-            {
-                Self::Body(&f.sub)
-            }
+            ExprKind::Fresh(f) if !st.holds_apart(f) => Self::Body(&f.sub),
             ExprKind::Fresh(_)
             | ExprKind::SetEnum(_)
             | ExprKind::SetFilter(..)

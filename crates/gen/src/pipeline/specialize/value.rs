@@ -166,7 +166,7 @@ impl<'a> Spec<'a> {
             | ExprKind::App(..)
             | ExprKind::Builtin(..) => unreachable!("a form Entered names"),
             // an ENABLED's witness holds the variables it primes apart after the state's own
-            ExprKind::Fresh(f) => self.assigned(VarId::from_index(f.slot as usize), st, e),
+            ExprKind::Fresh(f) => self.read_var(VarId::from_index(f.slot as usize), st, e),
             // sets whose entries their form tells of
             ExprKind::SetEnum(xs) => return self.set_literal(xs, env, st, d, id),
             ExprKind::SetFilter(b, p) => {

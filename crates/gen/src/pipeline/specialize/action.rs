@@ -762,7 +762,8 @@ impl<'a> Spec<'a> {
     /// starts from in which the variables the path has assigned hold their values there. B goes
     /// from each state A reaches towards the successor of `st`
     fn compose(&mut self, [a, b]: [&'a Expr; 2], env: &Env<'a>, k: Rc<Cont<'a>>, st: St<'a>) -> A {
-        let primed = (0..self.vars())
+        // an ENABLED's witness holds the variables of its instances past the state's own
+        let primed = (0..st.primed.len())
             .map(|i| match &st.primed[i] {
                 Some(_) => self.carried(VarId::from_index(i), &st),
                 None => None,
@@ -871,6 +872,9 @@ impl<'a> Spec<'a> {
     fn carried(&mut self, v: VarId, st: &St<'a>) -> Option<super::Assignment<'a>> {
         if let Before::Walked { state, .. } = &st.before {
             return state[v.index()].clone();
+        }
+        if v.index() >= self.vars() {
+            return None;
         }
         let now = match self.fixed.get(&v) {
             Some(x) => CoreVal::Static(x.clone()),

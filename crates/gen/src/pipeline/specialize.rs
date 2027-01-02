@@ -65,7 +65,7 @@ use varying::ModelTypes;
 use warpspec_abi::FaultStage;
 use warpspec_lir::budget::NodeBudget;
 use warpspec_sema::evaluation::{Entry, FunctionTarget};
-use warpspec_sema::hir::{Expr, ExprId, VarId};
+use warpspec_sema::hir::{Expr, ExprId, FreshVar, VarId};
 use warpspec_sema::startup::{CompilerInput, StartupRegister};
 use warpspec_value::canon::{AdmissionError, CanonValue, Node, Read, Reader, Tree};
 
@@ -300,6 +300,17 @@ impl<'a> St<'a> {
             entered: self.entered,
             primed: self.primed.iter().map(detached).collect(),
         }
+    }
+
+    /// Whether an instance's variable read here names the slot of its own that an ENABLED's
+    /// witness gives it, rather than its substitution
+    fn holds_apart(&self, var: &FreshVar) -> bool {
+        let slots = match (self.mode, &self.before) {
+            (Mode::Primed | Mode::WitnessPrime, _) => self.primed.len(),
+            (_, Before::Walked { state, .. }) => state.len(),
+            (_, Before::Stored) => 0,
+        };
+        (var.slot as usize) < slots
     }
 
     /// Where `e'` is evaluated from here

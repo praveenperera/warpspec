@@ -5,7 +5,9 @@ use std::rc::Rc;
 
 use warpspec_sema::alias::Local;
 use warpspec_sema::evaluation::FunctionTarget;
-use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind, LetDef, LetGroup, LocalSlot, VarId};
+use warpspec_sema::hir::{
+    Bind, Expr, ExprId, ExprKind, FreshVar, LetDef, LetGroup, LocalSlot, VarId,
+};
 use warpspec_sema::startup::CompilerInput;
 
 use super::super::recursion::RecursionPlans;
@@ -82,6 +84,13 @@ impl<'v> FormScope<'v> {
             slots: Slots::Primed(witness),
             ..self
         }
+    }
+
+    /// Whether an instance's variable names the slot of its own that an ENABLED gives it
+    pub(super) fn reads_apart(self, var: &FreshVar) -> bool {
+        let slot = VarId::from_index(var.slot as usize);
+        matches!(self.slots, Slots::Primed(_))
+            || (self.walked).is_some_and(|walked| walked.assigned_form(slot).is_some())
     }
 
     pub(super) fn holds(self, v: VarId, primed: bool, asked: Asked) -> bool {
