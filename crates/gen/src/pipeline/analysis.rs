@@ -845,6 +845,7 @@ fn startup_constructor(input: &CompilerInput<'_>, e: &Expr) -> bool {
 }
 
 /// A startup slot needs either a canonical value or a pure constructor the search can compile.
+/// The specializer admits the registers, each where the search reads it.
 fn admission(
     input: &CompilerInput<'_>,
     graph: &CallGraph,
@@ -852,12 +853,10 @@ fn admission(
 ) -> Result<(), DeclineReason> {
     let startup = &input.startup;
     let mut consts = std::collections::BTreeSet::new();
-    let mut reads_registers = false;
     each_reached(input, graph, &mut |_, e| match &e.kind {
         ExprKind::Const(c) => {
             consts.insert(*c);
         }
-        ExprKind::Builtin(BuiltinId::TlcGet, _) => reads_registers = true,
         _ => {}
     });
     for c in consts {
@@ -894,14 +893,6 @@ fn admission(
                 err: err.clone(),
             });
         }
-    }
-    if reads_registers
-        && let Some((key, Err(err))) = startup.registers.iter().find(|(_, v)| v.is_err())
-    {
-        return Err(DeclineReason::StartupAdmission {
-            slot: format!("register {key:?}"),
-            err: err.clone(),
-        });
     }
     Ok(())
 }

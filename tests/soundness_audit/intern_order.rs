@@ -1287,6 +1287,31 @@ fn a_result_record_beside_a_sorted_one_answers_what_the_sort_left() {
     }
 }
 
+/// A register holding a record TLC has yet to sort stops no search that reads another one:
+/// here one that is unset, where TLC's `TLCGet` raises. TLC 2026.11.28 (`-workers 1`)
+#[test]
+fn an_unsorted_record_in_another_register_stops_no_search() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let name = "OtherRegister";
+    let tla = format!(
+        "---- MODULE {name} ----
+EXTENDS Integers, TLC, Json
+Seed == [zed |-> 0, abc |-> 0]
+ASSUME \\A i \\in {{1}} : TLCSet(1, [abc |-> i, zed |-> 2])
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == TLCGet(3) = 5
+====
+"
+    );
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    check_every_mode(dir.path(), name, &tla, cfg, |at, code, v| {
+        assert_eq!(code, Some(75), "{at}: {v}");
+        assert_eq!(counts(v), (1, 1, 1), "{at}: {v}");
+    });
+}
+
 /// `Print` and `PrintT` print `deepCopy()` of the value after `deepNormalize()`.
 /// `SetEnumValue.deepCopy` gives the set itself, so the print sorts the records it holds for
 /// good, while a tuple's record is copied first. TLC 2026.11.28 (`-workers 1`)
