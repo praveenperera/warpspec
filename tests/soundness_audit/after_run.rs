@@ -11,7 +11,6 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::evaluation_order::{Decline, assert_declined};
 use crate::gen_error_class::{Answer, EVERY_BACKEND, forced};
 use crate::harness::{AUTO_COLD, json, run};
 use crate::startup_checks::assert_unsupported;
@@ -314,17 +313,11 @@ Inv == x = {value}
 }
 
 /// TLC picks its fingerprint polynomial at random unless -fp gives one, so `warpspec check`,
-/// which takes no -fp, refuses to read it. A compiled search asked for by name declines it as
-/// it does TLC's registers
+/// which takes no -fp, refuses to read it on every backend
 #[test]
 fn a_random_fingerprint_is_refused() {
     for b in EVERY_BACKEND {
         let (code, v) = read_config("fingerprint", "\"0\"", b);
-        if forced(b) {
-            let declined = "unsupported effect: the named TLC register \"config\"";
-            assert_unsupported(code, &v, declined, &[]);
-            continue;
-        }
         assert_eq!(code, Some(1), "{b}: {v}");
         assert!(
             v.to_string()
@@ -339,16 +332,7 @@ fn a_random_fingerprint_is_refused() {
 fn every_search_reads_the_mode() {
     for b in EVERY_BACKEND {
         let (code, v) = read_config("mode", "\"bfs\"", b);
-        if forced(b) {
-            assert_declined(
-                b,
-                code,
-                &v,
-                Decline::Generation(r#"unsupported effect: the named TLC register "config""#),
-            );
-        } else {
-            Answer::new(0, (1, 2, 1)).assert(b, code, &v);
-        }
+        Answer::new(0, (1, 2, 1)).assert(b, code, &v);
     }
 }
 
@@ -457,10 +441,6 @@ fn a_simulation_reports_its_traces_times_the_workers() {
             "--json",
         ]);
         let v = json(&out);
-        if forced(b) {
-            assert_unsupported(out.status.code(), &v, WALK_LEFT_TO_INTERPRETER, &[]);
-            continue;
-        }
         assert_eq!(out.status.code(), Some(12), "{b}: {v}");
         assert_eq!(v["violation"]["property"], "Inv", "{b}: {v}");
         assert_eq!(v["trace"][0]["vars"]["x"], 2, "{b}: {v}");

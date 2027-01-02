@@ -340,8 +340,9 @@ fn a_non_integer_override_argument_exits_as_tlc_classifies_it() {
 /// warpspec gives no answer; `PrunedEmptyKey` reads `TLCGet("-D")`, whose empty
 /// property name throws Java's IllegalArgumentException (75); and `PrunedGetBool` reads
 /// `TLCGet(TRUE)`, whose argument TLC refuses with its core EvalException (75), not a module's
-/// (255). A compiled search has no plan for those two `TLCGet` keys and declines them in every
-/// storage mode. DFID exits 76 on each, where a compiled search declines as it does breadth first
+/// (255). A compiled search folds `TLCGet("-D")` to its evaluation error (matching TLC on every
+/// storage mode) and declines `TLCGet(TRUE)` as unplanned. DFID exits 76 on each, where a
+/// compiled search declines `PrunedLazy` and `PrunedGetBool` as it does breadth first
 #[test]
 fn pruned_invariant_errors_are_classified_as_tlc_raises_them() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -391,7 +392,7 @@ fn pruned_invariant_errors_are_classified_as_tlc_raises_them() {
         ]);
         for backend in BACKENDS {
             let compiled = matches!(backend, "jit" | "rustc");
-            let unplanned = matches!(name, "PrunedEmptyKey" | "PrunedGetBool");
+            let unplanned = name == "PrunedGetBool";
             for (i, mode) in runs.iter().enumerate() {
                 let (code, v) = check(&tla, &cfg, backend, mode);
                 let what = format!("{name} {mode:?} {backend}: {v}");
