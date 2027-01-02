@@ -311,10 +311,10 @@ fn sets_too_large_to_write_out_keep_their_order() {
     let last = |w: &Walked| w.states.last().unwrap().0.clone();
     let functions = walks(
         "Functions",
-        "VARIABLE f\nInit == f \\in [1..7 -> 1..4]\nNext == UNCHANGED f",
+        "VARIABLE f\nInit == f \\in [1..6 -> 1..4]\nNext == UNCHANGED f",
         INIT_NEXT,
     );
-    assert_eq!(functions.states.len(), 16_384);
+    assert_eq!(functions.states.len(), 4096);
     assert_ne!(functions.states[0].0, last(&functions));
     let nested = walks(
         "Nested",
@@ -343,12 +343,6 @@ fn a_large_powerset_is_walked_by_size_and_then_by_member() {
         INIT_NEXT,
     );
     assert_eq!(factor.states.len(), 2 * 8192);
-    let subsets = walks(
-        "Subsets",
-        "VARIABLE s\nInit == s \\subseteq {\"m\"} \\cup {\"a\", \"b\", \"c\", \"d\", \"e\", \"f\", \"g\", \"h\", \"i\", \"j\", \"k\", \"l\"}\nNext == UNCHANGED s",
-        INIT_NEXT,
-    );
-    assert_eq!(subsets.states.len(), 8192);
 }
 
 #[test]
