@@ -85,7 +85,7 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 - `warpspec tlc --cpu-backend jit` and `rustc` stop with exit 1 when only the interpreter can answer. A breadth-first search used to run the interpreter instead without saying so. `WARPSPEC_CPU_BACKEND` still lets the interpreter answer such a search.
 - When an evaluation error stops `Init`, `-dump` keeps the initial states accepted before the error, as TLC does.
 - Trace and state dumps are written whole or not at all. A failed write leaves what the path held before.
-- Checks detect conflicting output paths, including aliases through symbolic links, before they write anything.
+- `check`, `gen` and `warpspec tlc` refuse an output that is the spec, the cfg, an imported module or another output, through links too, or a new file that would hide a module. `check --dump-dot Spec.tla` used to replace the spec. See [output paths](docs/cli.md#output-paths).
 - File writers that cannot open their file fail with TLC's message. `IOSerialize` no longer creates missing parent directories.
 
 ### Speed and memory

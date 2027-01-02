@@ -140,7 +140,7 @@ warpspec pcal [-options] Spec.tla          # translate PlusCal byte-for-byte lik
 warpspec conform Spec.tla Spec.cfg log.jsonl # check a JSON Lines trace against the spec
 warpspec gen Spec.tla Spec.cfg OUT         # emit model code and a manifest
              [--target rust|lir|gpu-lir|msl|cuda|wscode]...
-             [--emit-lir FILE] [--emit-msl FILE] [--emit-cuda FILE] [--emit-wscode FILE]
+             [--emit-lir FILE.lir] [--emit-msl FILE] [--emit-cuda FILE] [--emit-wscode FILE]
              [--manifest FILE] [--lib DIR]... [--int-bits N | --tlc-ints]
              [--seq-words N] [--seq-cap-room] [--set-cap N] [--skip-liveness]
              [--cache-dir DIR] [--max-code-mb MB] [--max-temps N]

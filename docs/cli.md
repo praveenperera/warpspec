@@ -257,6 +257,16 @@ When a check finds a failure, the dump, the coverage and the totals stop at the 
 
 `--dump-trace-json` and `--dump-trace-tla` write a file for a violation or a deadlock, through the cfg's `ALIAS`. They write none when the check passes or when the spec fails to evaluate. The TLA+ module takes the file's name, so name the file with letters, digits and underscores. Under `--json`, `trace_dumps` lists the files written. A file appears whole or not at all: if the check stops because a write fails, the paths keep what they held before. A trace through an action called with an operator, or a temporal property's finite violation under an `ALIAS`, stops the check instead of writing a file TLC would write otherwise. Neither option, nor `--diff-trace`, works with `--simulate` or `--generate`, on the CPU or a GPU.
 
+### Output paths
+
+`check`, `gen` and `warpspec tlc` stop with exit 1, before they write anything, when a file they would write
+
+- is the spec, the cfg or a module the spec names, including one it names after a missing module,
+- is where the spec looks for a module or a Java class it finds elsewhere, such as a new `Naturals.tla` beside the spec, which the next run would load instead,
+- or is another file the same command writes.
+
+The error names the option and the file. Files are compared, not their spelling, so a relative path, a symbolic link, a hard link or other letter case on a file system that ignores it makes no difference. The rule covers `--dump-dot`, `--dump-states`, `--dump-trace-json`, `--dump-trace-tla`, TLC's `-dump`, `-dumpTrace`, `-userFile` and `-simulate file=`, and every file `gen` writes, such as its manifest beside `OUT`. It does not cover files the spec itself reads or writes through `IOUtils`. An output of an earlier run is replaced.
+
 ### Can it run on the GPU?
 
 `warpspec check Spec.tla --gpu-report` says whether the spec can be checked on this build's GPU backend (Metal on macOS, CUDA elsewhere), without checking it:
@@ -350,7 +360,7 @@ Startup runs as it does in a check, but the build writes no file and starts no p
 
 ## `warpspec gen`
 
-`warpspec gen Spec.tla Spec.cfg Out.rs` writes a verified Rust model and `Out.manifest.json`. For an output directory, the file stem is the module name. Repeat `--target` (alias `--emit`) or separate its values with commas.
+`warpspec gen Spec.tla Spec.cfg Out.rs` writes a verified Rust model and `Out.manifest.json`. `OUT` is a Rust file when it ends in `.rs` or is already a file, which is replaced, and otherwise a directory where the module's name gives the file's. An output never replaces the spec, the cfg or a module ([output paths](#output-paths)). Repeat `--target` (alias `--emit`) or separate its values with commas.
 
 | Target | Output |
 | --- | --- |
@@ -360,7 +370,7 @@ Startup runs as it does in a check, but the build writes no file and starts no p
 | `msl` (alias `metal`), `cuda` | Metal (`.metal`) or CUDA (`.cu`) source |
 | `wscode` (alias `jit`) | Native CPU image (`.wscode`). The code cache uses the same limits as `check`. |
 
-`--emit-lir FILE`, `--emit-msl FILE`, `--emit-cuda FILE` and `--emit-wscode FILE` add outputs at explicit paths. `--manifest FILE` sets the manifest path. With `/dev/null` as the primary output, only explicit files are written. An explicit LIR file still gets its Rust companion beside it.
+`--emit-lir FILE`, `--emit-msl FILE`, `--emit-cuda FILE` and `--emit-wscode FILE` add outputs at explicit paths. The `--emit-lir` file must end in `.lir`. `--manifest FILE` sets the manifest path. With `/dev/null` as the primary output, only explicit files are written. An explicit LIR file still gets its Rust companion beside it.
 
 | Flag | Meaning |
 | --- | --- |

@@ -78,6 +78,14 @@ Each of these rules crosses several crates but has one owner. Other code takes t
 - **Affects:** `src/runner/storage.rs`, `crates/host/src/search.rs`, `crates/store/src/spill.rs` and every command that reads or trims the cache.
 - **Tests:** `tests/live_spill.rs`, `crates/host/tests/spill.rs`, `tests/cache_eviction.rs` and `tests/code_cache.rs`.
 
+### Output files and inputs
+
+- **Must hold:** no file a command writes is one it reads, hides a module the spec loads, or is another of its outputs.
+- **Owner:** `Outputs` in `crates/interp/src/load/outputs.rs`. A command names its files there, and the loader refuses them against what it read.
+- **On failure:** the command stops with exit 1 before it writes anything.
+- **Affects:** `src/gen.rs`, `src/request/dumps.rs` and `src/tlc.rs`.
+- **Tests:** `tests/output_safety.rs`.
+
 ### Speculative runs and stopped reports
 
 - **Must hold:** one run owns a check's external effects, a probe's answer is used only if it skipped none, and a stopped report carries no part of an answer.
