@@ -4248,6 +4248,7 @@ fn assert_walk_declined(out: &Output, args: &[&str]) {
     let text = stdout(out);
     let reason =
         "this walk requires the interpreter for TLC runtime operations, properties or seeded draws";
+    let hint = format!("hint: {}", warpspec_abi::GENERATION_STOP_HINT);
     assert_eq!(out.status.code(), Some(1), "{text}");
     if args.contains(&"-tool") {
         let f = frames(&text);
@@ -4256,14 +4257,17 @@ fn assert_walk_declined(out: &Output, args: &[&str]) {
             [2262, 2188, 2220, 2219, 2185, 1000, 2186],
             "{text}"
         );
-        let hint = warpspec_abi::GENERATION_STOP_HINT;
-        let reason = format!("{reason}\nhint: {hint}");
+        let reason = format!("{reason}\n{hint}");
         assert_eq!((f[5].1, f[5].2.as_str()), (1, &*reason), "{text}");
     } else {
         assert!(
             text.lines()
                 .filter_map(|l| l.strip_prefix("Error: "))
                 .eq([reason]),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("Error: {reason}\n{hint}\n")),
             "{text}"
         );
         assert!(
@@ -7943,23 +7947,20 @@ fn tool_trace_includes_action_call_and_honors_max_set_size() {
     // -maxSetSize 2: TLC's ValueVec starts at capacity 10 so 8-element comprehensions and
     // 4-element unions pass. Init itself lists the 11-element comprehension, so the original
     // Init walk settles it with TLC's error under the JIT as well
-    for (spec_path, want_code, decline, want_stats) in [
+    for (spec_path, want_code, want_stats) in [
         (
             "crates/interp/tests/specs/WideSetsMap8",
             0,
-            None,
             "16 states generated, 8 distinct states found, 0 states left on queue.",
         ),
         (
             "crates/interp/tests/specs/WideSetsCup4",
             0,
-            None,
             "2 states generated, 1 distinct states found, 0 states left on queue.",
         ),
         (
             "crates/interp/tests/specs/WideSetsMap11",
             75,
-            None,
             "0 states generated, 0 distinct states found, 0 states left on queue.",
         ),
     ] {
@@ -7969,12 +7970,6 @@ fn tool_trace_includes_action_call_and_honors_max_set_size() {
                 &repo(),
                 &["-tool", "-workers", "1", "-maxSetSize", "2", spec_path],
             );
-            if BACKENDS.all.contains(&backend)
-                && let Some(reason) = decline
-            {
-                assert_generation_decline(&out, reason);
-                continue;
-            }
             let text = stdout(&out);
             assert_eq!(
                 out.status.code(),
