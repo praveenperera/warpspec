@@ -112,40 +112,50 @@ Small == Cardinality(s) < 3";
 #[test]
 fn pruned_trace_holds_all_members_independently_of_the_kept_limit() {
     for backend in BACKENDS {
-        let v = check(
-            GROW,
-            "CONSTRAINT Keep INVARIANT Small",
-            backend,
-            &["--set-cap", "2"],
-            12,
-        );
-        assert_eq!(counts(&v), (2, 3, 2), "{v}");
-        assert_eq!(v["violation"]["property"], "Small");
-        let trace = v["trace"].as_array().unwrap();
-        assert_eq!(trace.len(), 3);
-        assert_eq!(trace[0]["vars"]["s"], json!([1000000]));
-        assert_eq!(trace[1]["vars"]["s"], json!([1, 1000000]));
-        assert_eq!(trace[2]["vars"]["s"], json!([1, 2, 1000000]));
-        assert_eq!(trace[2]["pruned"], true);
+        for flags in [
+            &["--set-cap", "2"][..],
+            &["--set-cap", "1", "--no-auto-widen"],
+        ] {
+            let v = check(GROW, "CONSTRAINT Keep INVARIANT Small", backend, flags, 12);
+            assert_eq!(counts(&v), (2, 3, 2), "{v}");
+            assert_eq!(v["violation"]["property"], "Small");
+            let trace = v["trace"].as_array().unwrap();
+            assert_eq!(trace.len(), 3);
+            assert_eq!(trace[0]["vars"]["s"], json!([1000000]));
+            assert_eq!(trace[1]["vars"]["s"], json!([1, 1000000]));
+            assert_eq!(trace[2]["vars"]["s"], json!([1, 2, 1000000]));
+            assert_eq!(trace[2]["pruned"], true);
+        }
     }
 }
 
+/// `Keep` no longer proves a capacity, so `--set-cap` gives the room. TLC: Small is violated
+/// after 5 distinct states of 6 generated, at depth 5
 #[test]
-fn explicit_capacity_stops_at_the_kept_variable_without_publishing_an_answer() {
-    for backend in ["jit", "rustc", "auto"] {
-        let v = check(
-            GROW,
-            "CONSTRAINT Keep INVARIANT Small",
-            backend,
-            &["--set-cap", "1", "--no-auto-widen"],
-            1,
-        );
-        assert_eq!(v["result"], "stopped", "{v}");
-        assert_eq!(v["error"]["kind"], "encoding_overflow");
-        assert_eq!(v["error"]["cause"]["kind"], "set_cap");
-        assert_eq!(v["error"]["cause"]["at"], "s");
-        for field in ["stats", "trace", "violation"] {
-            assert!(v[field].is_null(), "{v}");
+fn a_kept_set_past_the_selected_capacity_stops_without_publishing_an_answer() {
+    let open = GROW
+        .replace("Keep == Cardinality(s) < 3", r"Keep == 5 \notin s")
+        .replace("Small == Cardinality(s) < 3", r"Small == 5 \notin s");
+    let cfg = "CONSTRAINT Keep INVARIANT Small";
+    for lock in [&[][..], &["--no-auto-widen"]] {
+        let flags = |cap| [&["--set-cap", cap][..], lock].concat();
+        for backend in ["jit", "rustc"] {
+            let v = check(&open, cfg, backend, &flags("1"), 1);
+            assert_eq!(v["result"], "stopped", "{v}");
+            assert_eq!(v["error"]["kind"], "encoding_overflow", "{v}");
+            for field in ["stats", "trace", "violation"] {
+                assert!(v[field].is_null(), "{v}");
+            }
+        }
+        for (backend, cap) in [("auto", "1"), ("interp", "1"), ("jit", "6")] {
+            let v = check(&open, cfg, backend, &flags(cap), 12);
+            assert_eq!(counts(&v), (5, 6, 5), "{backend}: {v}");
+            assert_eq!(v["violation"]["property"], "Small", "{backend}: {v}");
+            assert_eq!(
+                v["trace"].as_array().map(Vec::len),
+                Some(6),
+                "{backend}: {v}"
+            );
         }
     }
 }

@@ -587,33 +587,20 @@ fn every_kind_of_report_matches_the_schema() {
     let widened = check(&v, &["tests/specs/WidenCount.tla", "--cpu"], 0, "ok");
     assert_eq!(harness::counts(&widened), (101, 101, 101));
     assert!(pass["auto_widen"].is_null());
-    let overflow = check(
-        &v,
-        &[
-            "tests/specs/WidenCount.tla",
+    for spec in ["OpenIntLimit", "OpenSeqLimit"] {
+        let spec = format!("tests/specs/{spec}.tla");
+        let args = [
+            &spec,
             "--cpu",
-            "--int-bits",
-            "6",
-            "--no-auto-widen",
-        ],
-        1,
-        "stopped",
-    );
-    assert_eq!(overflow["error"]["kind"], "encoding_overflow");
-    assert_eq!(overflow["error"]["cause"]["kind"], "int");
-    let sequence = check(
-        &v,
-        &[
-            "tests/specs/PrunedTruncatedWide.tla",
-            "--cpu",
+            "--cpu-backend",
+            "jit",
             "--seq-words",
             "1",
             "--no-auto-widen",
-        ],
-        1,
-        "stopped",
-    );
-    assert_eq!(sequence["error"]["cause"]["kind"], "seq_len");
+        ];
+        let overflow = check(&v, &args, 1, "stopped");
+        assert_eq!(overflow["error"]["kind"], "encoding_overflow");
+    }
     let fallback = check(&v, &["tests/specs/SeqLimit.tla", "--cpu"], 12, "violation");
     assert_eq!(fallback["violation"]["property"], "Safe");
     assert_eq!(fallback["trace"][1]["vars"]["s"][100], 1023);

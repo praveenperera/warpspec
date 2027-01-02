@@ -1084,3 +1084,129 @@ fn cfg_replacements_that_read_files_are_refused_where_used() {
         });
     }
 }
+
+/// TLC's Java builds the rows of one `CSVRead`, and the result of every IOUtils process, on one
+/// shared array of field names. Its `normalize()` sorts that array in place under every other
+/// record, whose values then sit under the wrong names, while a print, `EXCEPT`, `DOMAIN` and a
+/// field read take a copy or leave it alone. A record whose names TLC would sort stops the check
+/// where it is compared, listed in a set or kept in a state, and answers everywhere else. The
+/// prints are TLC's (2026.12.07)
+#[test]
+fn records_sharing_their_names_stop_only_where_tlc_sorts_them() {
+    let read = "LET r == CSVRead(<<\"b\", \"a\">>, \"#\", \"o.csv\") IN";
+    let exec = "LET r == IOExec(<<\"sh\", \"-c\", \"printf z; exit 4\">>) IN";
+    let stop = "the array of names it shares with other records";
+    // `Seed` ranks `a` before `b`, and `stderr` before `stdout` before `exitValue`
+    let cases: [(String, Result<&[&str], &str>); 17] = [
+        (
+            format!("{read} PrintT(r) /\\ PrintT(r[2].a \\o r[3].b)"),
+            Ok(&[
+                r#"<<[a |-> "2", b |-> "1"], [a |-> "4", b |-> "3"], [a |-> "6", b |-> "5"]>>"#,
+                r#""45""#,
+            ]),
+        ),
+        (
+            format!("{read} PrintT(ToString(r[2])) /\\ PrintT(DOMAIN r[2])"),
+            Ok(&[r#""[b |-> \"3\", a |-> \"4\"]""#, r#"{"a", "b"}"#]),
+        ),
+        (
+            format!(
+                "{read} [r[2] EXCEPT !.a = \"9\"] = [b |-> \"3\", a |-> \"9\"] /\\ PrintT(r[1].a)"
+            ),
+            Ok(&[r#""2""#]),
+        ),
+        (
+            format!(
+                "{read} PrintT({{r[i].b : i \\in 1..3}}) /\\ PrintT(SelectSeq(r, LAMBDA q : q.a = \"4\"))"
+            ),
+            Ok(&[r#"{"1", "3", "5"}"#, r#"<<[a |-> "4", b |-> "3"]>>"#]),
+        ),
+        (
+            "CSVRead(<<\"a\", \"b\">>, \"#\", \"o.csv\")[2] = [b |-> \"4\", a |-> \"3\"]".into(),
+            Ok(&[]),
+        ),
+        (
+            "CSVRead(<<\"b\", \"a\">>, \"#\", \"one.csv\")[1] = [b |-> \"1\", a |-> \"2\"]".into(),
+            Ok(&[]),
+        ),
+        (
+            format!("{read} r[2] = [b |-> \"3\", a |-> \"4\"]"),
+            Err(stop),
+        ),
+        (format!("{read} r[2] = r[2]"), Err(stop)),
+        (format!("{read} PrintT({{r[1], r[2], r[3]}})"), Err(stop)),
+        (format!("{read} PrintT({{r[2]}})"), Err(stop)),
+        (format!("{read} PrintT(r[2] @@ [c |-> 1])"), Err(stop)),
+        (
+            format!("{read} CSVWrite(\"%1$s\", <<r[2]>>, \"p.csv\")"),
+            Err(stop),
+        ),
+        (
+            format!("{read} \\E i \\in 1..3 : r[i] \\in [a : {{\"4\"}}, b : {{\"3\"}}]"),
+            Err(stop),
+        ),
+        (
+            format!("{exec} PrintT(r) /\\ PrintT(ToString(r))"),
+            Ok(&[
+                r#"[stderr |-> "", stdout |-> "z", exitValue |-> 4]"#,
+                r#""[exitValue |-> 4, stdout |-> \"z\", stderr |-> \"\"]""#,
+            ]),
+        ),
+        (
+            format!("{exec} PrintT([r EXCEPT !.stdout = \"k\"]) /\\ PrintT(r.stdout)"),
+            Ok(&[
+                r#"[stderr |-> "", stdout |-> "k", exitValue |-> 4]"#,
+                r#""z""#,
+            ]),
+        ),
+        (format!("{exec} r = r"), Err(stop)),
+        (format!("{exec} PrintT({{r}})"), Err(stop)),
+    ];
+    let modules = "EXTENDS Naturals, Sequences, TLC, CSV, IOUtils\nVARIABLE x\nSeed == <<[a |-> 0, b |-> 0], [stderr |-> 0, stdout |-> 0, exitValue |-> 0]>>\n";
+    let run = |tla: &str, backend: &str| {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        write_spec(dir.path(), "Shared", tla, "INIT Init\nNEXT Next\n");
+        std::fs::write(dir.path().join("o.csv"), "1#2\n3#4\n5#6\n").expect("write o.csv");
+        std::fs::write(dir.path().join("one.csv"), "1#2\n").expect("write one.csv");
+        let out = warpspec(&["check", "Shared.tla", "--cpu", "--json"])
+            .args(["--cpu-backend", backend])
+            .current_dir(dir.path())
+            .output()
+            .expect("run warpspec");
+        (out.status.code(), json(&out))
+    };
+    for backend in ["interp", "auto"] {
+        for (assumed, want) in &cases {
+            let tla = format!(
+                "---- MODULE Shared ----\n{modules}ASSUME {assumed}\nInit == x = 0\nNext == UNCHANGED x\n====\n"
+            );
+            let (code, v) = run(&tla, backend);
+            let at = format!("{backend}: {assumed}: {v}");
+            match want {
+                Ok(prints) => {
+                    assert_eq!(code, Some(0), "{at}");
+                    assert_eq!(counts(&v), (1, 2, 1), "{at}");
+                    assert_eq!(v["prints"], serde_json::json!(prints), "{at}");
+                }
+                Err(why) => {
+                    assert_eq!(code, Some(1), "{at}");
+                    assert_eq!(v["error"]["reason"], "unsupported", "{at}");
+                    let message = v["error"]["message"].as_str().unwrap_or("");
+                    assert!(message.contains(why), "{at}");
+                }
+            }
+        }
+        // a state holds its value sorted, and so does a definition computed at startup
+        for body in [
+            "Init == x = CSVRead(<<\"b\", \"a\">>, \"#\", \"o.csv\")",
+            "Rows == CSVRead(<<\"b\", \"a\">>, \"#\", \"o.csv\")\nASSUME PrintT(Rows[2].a)\nInit == x = 0",
+        ] {
+            let tla =
+                format!("---- MODULE Shared ----\n{modules}{body}\nNext == UNCHANGED x\n====\n");
+            let (code, v) = run(&tla, backend);
+            assert_eq!(code, Some(1), "{backend}: {body}: {v}");
+            let message = v["error"]["message"].as_str().unwrap_or("");
+            assert!(message.contains(stop), "{backend}: {body}: {v}");
+        }
+    }
+}

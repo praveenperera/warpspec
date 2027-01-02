@@ -291,9 +291,19 @@ fn each_value_that_outgrows_its_room_is_named() {
             "SeqBig",
             "VARIABLES q, n\n\
              Init == q = <<>> /\\ n = 1\n\
-             Next == n' = (n * 7) % 1000003 /\\ q' = Append(q, n)",
+             Next == n' = n * 7 /\\ q' = Append(q, n % 5)",
             "int",
             "n",
+        ),
+        // n has the room its remainder proves, so the sequence is the first to outgrow its own.
+        // v0.4.0 proved no bound here and stopped on n
+        (
+            "SeqOfBounded",
+            "VARIABLES q, n\n\
+             Init == q = <<>> /\\ n = 1\n\
+             Next == n' = (n * 7) % 1000003 /\\ q' = Append(q, n)",
+            "seq_len",
+            "Append",
         ),
     ] {
         let (tla, cfg) = write_case(

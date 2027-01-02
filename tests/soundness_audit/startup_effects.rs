@@ -752,7 +752,7 @@ Post == TLCGet("distinct") > 0 /\ CSVWrite("%1$s", <<2>>, "alias.csv")
 
 /// The compiled search overflows after startup has appended a row. The interpreter
 /// inherits that write and owns the postcondition, whose print and write the fallback's
-/// report and output keep: TLC 2026.11.28 (`-workers 1`) prints `"done"` after its search and
+/// report and output keep. A guard after the step leaves `x` no proven bound: TLC 2026.11.28 (`-workers 1`) prints `"done"` after its search and
 /// before its verdict, exits 0 with 41 distinct states, and leaves `events.csv` with both rows
 #[test]
 fn a_fallback_after_overflow_withholds_the_committed_write() {
@@ -763,7 +763,7 @@ ASSUME PrintT("begin") /\ Print("ready", TRUE)
 ASSUME CSVWrite("%1$s", <<1>>, "events.csv")
 ASSUME JsonSerialize("out.json", <<1, 2>>)
 Init == x = 0
-Next == x < 40 /\ x' = x + 1
+Next == x' = x + 1 /\ x < 40
 Post == TLCGet("distinct") = 41 /\ PrintT("done") /\ CSVWrite("%1$s", <<2>>, "events.csv")
 ====
 "#;

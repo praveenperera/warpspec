@@ -76,25 +76,14 @@ fn an_overflow_no_layout_holds_beside_a_violation_stops_the_check() {
             args.extend_from_slice(mode);
             let out = run(&args);
             let v = json(&out);
-            if mode.contains(&"--no-auto-widen") {
-                assert_eq!(out.status.code(), Some(1), "{at}: {v}");
-                assert_eq!(v["result"], "stopped", "{at}: {v}");
-                assert_eq!(v["error"]["kind"], "encoding_overflow", "{at}: {v}");
-                assert_eq!(v["error"]["cause"]["kind"], "seq_len", "{at}: {v}");
-                assert_eq!(v["error"]["cause"]["at"], "s", "{at}: {v}");
-                for part in ["stats", "violation", "trace", "lasso_trace", "simulation"] {
-                    assert!(v[part].is_null(), "{at}: {part}: {v}");
-                }
-            } else {
-                assert_declined(
-                    &at,
-                    out.status.code(),
-                    &v,
-                    Decline::Generation(
-                        "unsupported feature: a function over more than 64 values of one kind",
-                    ),
-                );
-            }
+            assert_declined(
+                &at,
+                out.status.code(),
+                &v,
+                Decline::Generation(
+                    "unsupported feature: a function over more than 64 values of one kind",
+                ),
+            );
         }
     }
 }

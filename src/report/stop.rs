@@ -11,7 +11,6 @@ use warpspec_abi::{
     stop::StopKind,
     wire::{StopDisposition, StopTag},
 };
-use warpspec_gen::pipeline::types::EncodingLimit;
 use warpspec_interp::{Postconditions, PrintLog, SpecError, Stop};
 use warpspec_syntax::cfg::ErrorKind;
 
@@ -42,11 +41,6 @@ pub(crate) enum StopCause<'a> {
         fault: ConfigFault,
         /// The constant-level INVARIANTs TLC warned of before it stopped
         warned: &'a [String],
-    },
-    /// The value `name` left the compiled encoding
-    Encoding {
-        name: &'a str,
-        limit: EncodingLimit,
     },
     /// A compiled runner stopped on an encoding limit or encoding-class trap
     RunnerEncoding(&'a EncodingCause),
@@ -167,18 +161,6 @@ pub(super) fn declined(output: &Output, stop: Declined, startup: &[Vec<String>])
     };
     let tag = StopTag::Declined;
     publish(output, tag, &message, output.hint, startup, cause)
-}
-
-pub(super) fn encoding(
-    output: &Output,
-    startup: &[Vec<String>],
-    name: &str,
-    limit: EncodingLimit,
-) -> ExitCode {
-    let tag = StopTag::Kind(StopKind::EncodingOverflow);
-    let message = format!("Encoding overflow: {} in {name} ({limit})", limit.kind());
-    let cause = StopCause::Encoding { name, limit };
-    publish(output, tag, &message, None, startup, cause)
 }
 
 pub(super) fn runner_encoding(
@@ -451,14 +433,6 @@ mod tests {
             let runs = [
                 Err(Stop::Fault("broken claim".into())),
                 Ok(Completion::RunnerFault("failed runner".into())),
-                Ok(Completion::Encoding {
-                    name: "x".into(),
-                    limit: EncodingLimit::Integer {
-                        source: warpspec_gen::pipeline::types::LimitSource::Requested,
-                        bits: 9,
-                        available: 8,
-                    },
-                }),
                 Ok(Completion::RunnerEncoding {
                     message: "a value left the JIT runner's encoding (capacity)".into(),
                     cause: EncodingCause::Trap(warpspec_abi::TrapReason::Capacity),
@@ -524,28 +498,28 @@ mod tests {
             .filter_map(|line| serde_json::from_str::<Value>(&line[line.find('{')?..]).ok())
             .map(|v| v["error"].clone())
             .collect();
-        assert_eq!(errors.len(), 7, "{json}");
-        assert_eq!(errors[3]["cause"]["kind"], "limit");
-        assert_eq!(errors[3]["cause"]["at"], "capacity");
+        assert_eq!(errors.len(), 6, "{json}");
+        assert_eq!(errors[2]["cause"]["kind"], "limit");
+        assert_eq!(errors[2]["cause"]["at"], "capacity");
         assert_eq!(
-            errors[3]["cause"]["detail"],
+            errors[2]["cause"]["detail"],
             warpspec_abi::TrapReason::Capacity.description()
         );
-        assert!(errors[4]["cause"].is_null());
+        assert!(errors[3]["cause"].is_null());
         assert_eq!(
-            errors[5]["cause"],
+            errors[4]["cause"],
             json!({"kind":"seq_len","at":"q","detail":"at most 92 elements"})
         );
-        assert_eq!(errors[6]["invariant"], "Inv");
-        assert_eq!(errors[6]["cause"]["kind"], "limit");
-        assert_eq!(errors[6]["cause"]["at"], "capacity");
+        assert_eq!(errors[5]["invariant"], "Inv");
+        assert_eq!(errors[5]["cause"]["kind"], "limit");
+        assert_eq!(errors[5]["cause"]["at"], "capacity");
         assert_eq!(
-            errors[6]["cause"]["detail"],
+            errors[5]["cause"]["detail"],
             warpspec_abi::TrapReason::Capacity.description()
         );
         let stderr = String::from_utf8(run("tlc").stderr).unwrap();
         let lines: Vec<_> = stderr.lines().collect();
-        assert_eq!(lines.len(), 7, "{stderr}");
+        assert_eq!(lines.len(), 6, "{stderr}");
         for (i, (error, line)) in errors.iter().zip(lines).enumerate() {
             let tag = if i < 2 {
                 assert_eq!(error["kind"], "runner");

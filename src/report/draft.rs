@@ -141,7 +141,6 @@ pub(super) fn close_stop(output: &Output, transcript: &StopTranscript<'_>) -> Va
         StopCause::Other
         | StopCause::GeneratedModule
         | StopCause::Config { .. }
-        | StopCause::Encoding { .. }
         | StopCause::RunnerEncoding(_)
         | StopCause::Checks(_)
         | StopCause::Overflow(_)
@@ -161,10 +160,6 @@ pub(super) fn close_stop(output: &Output, transcript: &StopTranscript<'_>) -> Va
         | StopCause::FullTable(_) => {}
         StopCause::InvariantLevel(name) => out["error"]["invariant"] = json!(name),
         StopCause::Tautology { .. } => out["error"]["invariant"] = Value::Null,
-        StopCause::Encoding { name, limit } => {
-            out["error"]["invariant"] = Value::Null;
-            out["error"]["cause"] = misfit_cause(limit.kind(), name, &limit.to_string());
-        }
         StopCause::RunnerEncoding(cause) => {
             out["error"]["invariant"] = Value::Null;
             out["error"]["cause"] = match cause {

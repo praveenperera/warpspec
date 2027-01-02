@@ -30,7 +30,7 @@ warpspec conform DynamicSpec.tla DynamicSpec.cfg trace.json --cpu-backend interp
 | `--seq-words N` | one or two words, depending on element width | Reserve 64-bit words per unbounded sequence (1 to 16) |
 | `--seq-cap-room` | off | Reserve one extra element in sequences capped by a constraint |
 | `--set-cap N` | `16` | Set member capacity for unbounded sparse sets (1 to 64) |
-| `--no-auto-widen` | off | Refuse a compiled layout that needs more integer, sequence or sparse-set room than the layout budgets allow |
+| `--no-auto-widen` | off | Give an open sequence of handles fixed slots instead of one handle of any length. Proven bounds keep their own room |
 | `--max-temps N` | `4000000` | Stop with exit 1 if compiling the model needs more than `N` temporaries. Without this flag, `auto` uses the interpreter above the default. `0` removes the limit. Ignored by `interp` |
 | `--max-code-mb MB` | none | Stop with exit 1 if the generated Rust exceeds `MB` MiB. `0` removes the limit. Ignored by `interp` |
 | `--cpu-backend <auto\|jit\|rustc\|interp>` | `WARPSPEC_CPU_BACKEND` or `auto` | Select the CPU engine. An explicit flag overrides the environment |

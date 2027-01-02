@@ -296,7 +296,6 @@ fn choose(
         whole_sequences = true;
     }
     let (repr, _) = repr::repr_of(&sort, &bounds, opts, input, tree, Some(var))?;
-    repr::admit(name, &bounds, &repr, opts, input.config.integers)?;
     Ok(Unplaced {
         var,
         name: name.to_string(),

@@ -363,7 +363,6 @@ pub(super) fn preflight(r: &Request) -> Result<Plan, Refusal> {
         && r.dumps.traces().next().is_none()
         && plan.interpreter().is_ok()
         && !matches!(r.compile.max_temps, Some(GenerationLimit::Requested(_)))
-        && !r.compile.locks_capacity()
         && r.compile.max_code_bytes.is_none();
     Ok(plan)
 }

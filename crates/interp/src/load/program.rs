@@ -280,6 +280,8 @@ pub struct FrozenProgram {
     pub(crate) prop_call_names: HashMap<ExprId, String>,
     /// Whether `--skip-liveness` is active (only `[]P` invariants from PROPERTYs are checked)
     pub(crate) skip_liveness: bool,
+    /// Whether a finished breadth-first search looks for cycles ([`super::Options::cycle_search`])
+    pub(crate) cycle_search: warpspec_abi::check_order::CycleSearch,
     /// The constraints as lowered, which only the set startup keeps may read
     pub(crate) written_constraints: WrittenConstraints,
     /// Whether the cfg names `_POSSIBLE` predicates, whose `_Track` the constraints end with

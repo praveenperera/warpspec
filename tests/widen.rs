@@ -1,4 +1,4 @@
-//! Layout selection is complete before search. No overflow starts another run
+//! Layout selection is complete before search. No overflow starts another compiled run
 
 #[path = "support/harness.rs"]
 mod harness;
@@ -59,36 +59,123 @@ fn a_proved_width_is_selected_before_search() {
     }
 }
 
+/// A capacity limits open bounds alone: a proven one keeps its room, and TLC's answer stands,
+/// whichever limits are selected and whether the engine or the storage was asked for
 #[test]
-fn locked_layout_names_the_first_field_before_search() {
+fn a_proven_bound_keeps_its_room_under_every_selected_limit() {
+    let limits: [&[&str]; 5] = [
+        &[],
+        &["--int-bits", "5"],
+        &["--int-bits", "1", "--seq-words", "1", "--set-cap", "1"],
+        &["--compact", "262144"],
+        &["--compact", "262144", "--int-bits", "5"],
+    ];
+    for limit in limits {
+        let flags = [limit, &["--no-auto-widen"]].concat();
+        let compiled = limit.contains(&"--compact");
+        for backend in ["auto", AUTO_COLD, "jit"] {
+            for (name, exit, totals) in [
+                ("ProvenRoom", 0, (101, 102, 101)),
+                ("WidenCount", 0, (101, 101, 101)),
+                ("EncodingOverflow", 0, (41, 41, 41)),
+                ("PrunedTruncatedWide", 0, (1, 2, 1)),
+                ("DropAppendFull", 11, (3, 4, 2)),
+            ] {
+                let v = check(name, backend, &flags, exit);
+                let at = format!("{name} {backend} {flags:?}: {v}");
+                assert_eq!(counts(&v), totals, "{at}");
+                assert!(v["violation"].is_null() && v["error"].is_null(), "{at}");
+                if compiled {
+                    assert_eq!(v["cpu_backend"], "jit", "{at}");
+                }
+            }
+        }
+    }
+    // the same room with the interpreter's probe off, so the compiled search must answer
+    let out = harness::warpspec(&[
+        "check",
+        "tests/specs/ProvenRoom.tla",
+        "--cpu",
+        "--json",
+        "--no-auto-widen",
+        "--int-bits",
+        "5",
+    ])
+    .env("WARPSPEC_TIER0", "off")
+    .output()
+    .unwrap();
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(0), "{v}");
+    assert_eq!(v["cpu_backend"], "jit", "{v}");
+    assert_eq!(counts(&v), (101, 102, 101), "{v}");
+}
+
+/// Each kind of open bound has the room of its own flag and of no other. A value past it stops
+/// a compiled search without an answer, and the default check still gives TLC's
+#[test]
+fn an_open_bound_has_the_room_of_its_own_flag() {
     let schema: Value = serde_json::from_str(include_str!("../docs/schema/check-v1.json")).unwrap();
     let validator = jsonschema::draft202012::new(&schema).unwrap();
-    for (name, flags, kind, at) in [
-        ("WidenCount", &["--int-bits", "6"][..], "int", "x"),
-        ("DropAppendFull", &["--seq-words", "1"], "seq_len", "s"),
+    for (name, exit, totals, short, others, enough) in [
+        (
+            "OpenIntLimit",
+            12,
+            (51, 51, 51),
+            ["--int-bits", "5"],
+            ["--seq-words", "2", "--set-cap", "20"],
+            ["--int-bits", "6"],
+        ),
+        (
+            "OpenSeqLimit",
+            12,
+            (41, 41, 41),
+            ["--seq-words", "1"],
+            ["--int-bits", "32", "--set-cap", "20"],
+            ["--seq-words", "2"],
+        ),
+        (
+            "SparseOverflow",
+            0,
+            (131_072, 131_072, 18),
+            ["--set-cap", "16"],
+            ["--int-bits", "32", "--seq-words", "2"],
+            ["--set-cap", "17"],
+        ),
     ] {
-        let flags = [flags, &["--no-auto-widen"]].concat();
-        for backend in [AUTO_COLD, "auto", "jit", "rustc"] {
-            let v = check(name, backend, &flags, 1);
-            validator.validate(&v).unwrap();
-            assert_eq!(v["result"], "stopped");
-            assert_eq!(v["error"]["kind"], "encoding_overflow");
-            assert_eq!(v["error"]["cause"]["kind"], kind);
-            assert_eq!(v["error"]["cause"]["at"], at);
-            for field in [
-                "stats",
-                "stopped_bfs",
-                "compiled_bfs",
-                "violation",
-                "violations",
-                "trace",
-                "lasso_trace",
-                "simulation",
-                "tier0",
-            ] {
-                assert!(v[field].is_null(), "{field}: {v}");
+        for lock in [&[][..], &["--no-auto-widen"]] {
+            for flags in [&short[..], &[&short[..], &others].concat()] {
+                let flags = [flags, lock].concat();
+                let v = check(name, "jit", &flags, 1);
+                let at = format!("{name} {flags:?}: {v}");
+                validator.validate(&v).unwrap();
+                assert_eq!(v["result"], "stopped", "{at}");
+                assert_eq!(v["error"]["kind"], "encoding_overflow", "{at}");
+                assert_eq!(v["prints"], serde_json::json!([]), "{at}");
+                for field in [
+                    "stats",
+                    "stopped_bfs",
+                    "compiled_bfs",
+                    "violation",
+                    "violations",
+                    "trace",
+                    "lasso_trace",
+                    "simulation",
+                    "tier0",
+                ] {
+                    assert!(v[field].is_null(), "{field}: {at}");
+                }
             }
-            assert_eq!(v["prints"], serde_json::json!([]));
+            for (backend, flag) in [("jit", enough), (AUTO_COLD, short), ("auto", short)] {
+                let flags = [&flag[..], lock].concat();
+                let v = check(name, backend, &flags, exit);
+                let at = format!("{name} {backend} {flags:?}: {v}");
+                assert_eq!(counts(&v), totals, "{at}");
+                if exit == 12 {
+                    assert_eq!(v["violation"]["property"], "Inv", "{at}");
+                    let trace = v["trace"].as_array().unwrap();
+                    assert_eq!(trace.len(), totals.2 as usize, "{at}");
+                }
+            }
         }
     }
 }
@@ -236,8 +323,10 @@ fn full_carriers_do_not_prune_a_violation() {
     }
 }
 
+/// Cap prunes the seventh element and Other keeps it. Either way TLC finds Safe false, with no
+/// room asked for past the proven six elements
 #[test]
-fn only_the_constrained_length_gets_an_extra_slot() {
+fn a_constrained_length_keeps_its_successor_with_or_without_cap_room() {
     let dir = tempfile::tempdir().unwrap();
     let spec = dir.path().join("Room.tla");
     std::fs::write(
@@ -253,7 +342,12 @@ Safe == Len(s) = 6
 ====",
     )
     .unwrap();
-    for (cap, room, exit) in [("Cap", true, 12), ("Cap", false, 1), ("Other", true, 1)] {
+    for (cap, room) in [
+        ("Cap", true),
+        ("Cap", false),
+        ("Other", true),
+        ("Other", false),
+    ] {
         std::fs::write(
             dir.path().join("Room.cfg"),
             format!("INIT Init\nNEXT Next\nINVARIANT Safe\nCONSTRAINT {cap}\n"),
@@ -275,16 +369,11 @@ Safe == Len(s) = 6
         }
         let out = run(&args);
         let v = json(&out);
-        assert_eq!(out.status.code(), Some(exit), "{v}");
-        if exit == 12 {
-            assert_eq!(counts(&v), (1, 2, 1));
-            assert_eq!(v["violation"]["property"], "Safe");
-            assert_eq!(lengths(&v, "s"), [6, 7]);
-            assert_eq!(v["trace"][1]["pruned"], true);
-        } else {
-            assert_eq!(v["error"]["kind"], "encoding_overflow");
-            assert_eq!(v["error"]["cause"]["at"], "s");
-            assert!(v["stats"].is_null() && v["trace"].is_null());
-        }
+        assert_eq!(out.status.code(), Some(12), "{cap} {room}: {v}");
+        let kept = u64::from(cap == "Other");
+        assert_eq!(counts(&v), (1 + kept, 2, 1 + kept), "{cap} {room}: {v}");
+        assert_eq!(v["violation"]["property"], "Safe");
+        assert_eq!(lengths(&v, "s"), [6, 7]);
+        assert_eq!(v["trace"][1]["pruned"] == true, cap == "Cap", "{v}");
     }
 }

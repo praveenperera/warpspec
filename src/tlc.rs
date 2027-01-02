@@ -17,14 +17,14 @@ use std::{
     sync::Arc,
 };
 use warpspec_interp::{
-    AfterAssigned, CommandCheck, DumpFormat, JvmProperties, Options, TraceDump, TraceFormat,
-    ViewTraceOption,
+    AfterAssigned, CommandCheck, CycleSearch, DumpFormat, JvmProperties, Options, TraceDump,
+    TraceFormat, ViewTraceOption,
 };
 #[path = "commands/tool.rs"]
 pub(crate) mod tool;
 const HELP: &str = "Usage: warpspec tlc [-option] SPEC[.tla]
   -config FILE  -workers N|auto  -deadlock  -fp N  -seed N  -maxSetSize N
-  -tool  -userFile FILE  -nowarning  -lncheck final|seqfinal  -noGenerateSpecTE
+  -tool  -userFile FILE  -nowarning  -lncheck final|seqfinal|off  -noGenerateSpecTE
   -noGenerateSpecTEBin  -noTE  -noTEBin
   -continue  (continue after invariant violations on the CPU)
   -dfid N  (depth-first safety check on one worker)
@@ -37,9 +37,7 @@ const HELP: &str = "Usage: warpspec tlc [-option] SPEC[.tla]
   -dumpTrace json|tla FILE  -difftrace
   -view  (print the states of a counterexample as the cfg's VIEW)
   -checkpoint MIN  (minutes between saves of a CPU safety search, 0 for none)
-  -metadir DIR  (where -checkpoint saves; default states)  -recover DIR
-Recognized but not available:
-  -lncheck off";
+  -metadir DIR  (where -checkpoint saves; default states)  -recover DIR";
 /// What an option TLC reads takes after it, which TLC parses as it reads the command line
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Takes {
@@ -92,7 +90,7 @@ const IGNORED: &[(&str, Takes, &str)] = &[
 enum LivenessCheck {
     /// `final` or `seqfinal`: once, on the complete state graph, as warpspec always does
     Final,
-    /// `off`: never searched for cycles, so a liveness violation warpspec finds TLC misses
+    /// `off`: a breadth-first search checks each state and step but looks for no cycles
     Off,
     /// Any other strategy, TLC's `default`: also while the graph grows, which can only stop TLC
     /// on the same violation sooner
@@ -310,14 +308,10 @@ fn parse(
                     })?);
             }
             "-lncheck" => match LivenessCheck::parse(&value("-lncheck")?) {
-                LivenessCheck::Final => (),
-                LivenessCheck::Off => {
-                    return Err(ArgError::Unsupported {
-                        flag: "-lncheck off".into(),
-                        why: "skipping liveness would also skip initial and action properties",
-                    });
-                }
+                LivenessCheck::Final => opts.cycle_search = CycleSearch::Run,
+                LivenessCheck::Off => opts.cycle_search = CycleSearch::Skip,
                 LivenessCheck::Periodic => {
+                    opts.cycle_search = CycleSearch::Run;
                     warnings.push((
                         "-lncheck".into(),
                         "warpspec checks liveness once the state graph is complete",
@@ -585,8 +579,6 @@ fn parse(
     }
     if features.checkpoint_interval.is_some() {
         features.checkpoint = Some(metadir.unwrap_or_else(|| "states".into()));
-    } else if metadir.is_some() {
-        return Err(unsupported("-metadir"));
     }
     let spec = path.find(&spec);
     opts.tool_messages = tool;

@@ -9,7 +9,7 @@ use super::stop::{StopCause, StopNotice};
 use crate::progress::Deepening;
 use std::fmt::{self, Display, Formatter};
 use std::ops::Range;
-use warpspec_abi::check_order::{ContinueExitPolicy, KeepCallStack};
+use warpspec_abi::check_order::{ContinueExitPolicy, CycleSearch, KeepCallStack};
 use warpspec_abi::finalization::OutputEvent;
 use warpspec_abi::trace_recovery::{
     InvariantSite, RecoveryFailureKind, TraceFailure, TraceRecoveryOutcome,
@@ -214,7 +214,9 @@ pub(crate) enum Message<'a> {
     ComputingInit,
     /// A simulation computed this many initial states
     SimulationInit(u64),
-    /// The temporal properties are checked over the finished graph
+    /// The search of a spec with temporal properties is done
+    SearchedLiveness(&'a Stats),
+    /// The finished graph is searched for cycles that violate the temporal properties
     CheckingLiveness(&'a Stats),
     LivenessChecked,
     Failed(Failure<'a>),
@@ -506,7 +508,6 @@ impl<'a> StopTranscript<'a> {
             | StopCause::InvariantLevel(_)
             | StopCause::Tautology { .. }
             | StopCause::Config { .. }
-            | StopCause::Encoding { .. }
             | StopCause::RunnerEncoding(_)
             | StopCause::Checks(_)
             | StopCause::Overflow(_) => (self.startup, &[][..]),
@@ -749,14 +750,21 @@ impl<'a> Builder<'a> {
                 }
                 self.print_unscheduled(cursor..self.log.len(), search_phases, &scheduled)?;
                 if self.simulation.is_none() && messages.temporal.is_some() {
-                    match phrasing.final_liveness {
-                        FinalLiveness::NotReached => {}
-                        FinalLiveness::Violated => {
-                            self.message(Message::CheckingLiveness(&report.stats));
-                        }
-                        FinalLiveness::Passed => {
-                            self.message(Message::CheckingLiveness(&report.stats));
-                            self.message(Message::LivenessChecked);
+                    let passed = match phrasing.final_liveness {
+                        FinalLiveness::NotReached => None,
+                        FinalLiveness::Violated => Some(false),
+                        FinalLiveness::Passed => Some(true),
+                    };
+                    if let Some(passed) = passed {
+                        self.message(Message::SearchedLiveness(&report.stats));
+                        match messages.cycle_search {
+                            CycleSearch::Run => {
+                                self.message(Message::CheckingLiveness(&report.stats));
+                                if passed {
+                                    self.message(Message::LivenessChecked);
+                                }
+                            }
+                            CycleSearch::Skip => {}
                         }
                     }
                 }
