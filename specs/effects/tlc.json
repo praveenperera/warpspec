@@ -138,6 +138,21 @@
       "<<\"init\", 2>>"
     ]
   },
+  "PrintBeforeUnassigned": {
+    "exit": 75, "counts": [3, 5, 2],
+    "trace": [
+      "x = 0, y = 0",
+      "x = 1, y = 1",
+      "x = 3, y = null"
+    ],
+    "prints": [
+      "<<\"inv\", 0>>",
+      "<<\"inv\", 1>>",
+      "<<\"inv\", 2>>",
+      "<<\"no y from\", 1>>",
+      "<<\"no y from\", 1>>"
+    ]
+  },
   "PrintBeforeViolation": {
     "exit": 12, "counts": [4, 4, 4],
     "trace": [
@@ -868,6 +883,15 @@
       "<<\"stay\", 2>>",
       "<<\"up\", 3>>",
       "<<\"stay\", 3>>"
+    ]
+  },
+  "RegisterAcrossWalks": {
+    "exit": 0, "counts": [4, 4, 4],
+    "trace": [],
+    "prints": [
+      "<<\"steps\", 1>>",
+      "<<\"steps\", 2>>",
+      "<<\"steps\", 3>>"
     ]
   },
   "RegisterCountsEveryCheck": {
