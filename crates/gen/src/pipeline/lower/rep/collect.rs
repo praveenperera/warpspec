@@ -277,8 +277,13 @@ impl Universes {
             Seen::State(..) => {}
         });
         // DOMAIN lists every key a function of its sort may have in the form of that sort
+        let mut met = HashSet::new();
+        fun_keys.retain(|key| met.insert(key.clone()));
+        let mut met = HashSet::new();
         for sort in &program.temps {
-            if let Sort::Function { dom, .. } = sort {
+            if let Sort::Function { dom, .. } = sort
+                && met.insert(dom)
+            {
                 for key in &fun_keys {
                     if sorts::join(dom, &sorts::of_value(key)) == **dom {
                         rooms.constant_as(dom, key, Transfer::Both);

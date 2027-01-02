@@ -8,6 +8,7 @@
 
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 
 use warpspec_abi::FaultKind;
@@ -62,14 +63,6 @@ struct Param {
     domain: Option<Sort>,
 }
 
-/// Statements with one key do the same with what they are given
-#[derive(PartialEq, Eq, Hash)]
-struct Key {
-    stmt: Stmt,
-    params: Vec<Param>,
-    tested: bool,
-}
-
 impl Regions {
     /// The statements `p` repeats, each long enough that calling it is shorter
     pub fn of(
@@ -118,9 +111,15 @@ impl Regions {
         let mut places = HashMap::new();
         let mut shared = Vec::new();
         for i in order {
-            if let Some((region, 2..)) = found.get_mut(i).and_then(Option::take) {
+            if let Some((place, 2..)) = found.get_mut(i).and_then(Option::take) {
                 places.insert(i, shared.len());
-                shared.push(region);
+                shared.push(Region {
+                    stmt: place.stmt.clone(),
+                    params: place.params,
+                    result: place.result,
+                    states: place.states,
+                    faults: OnceCell::new(),
+                });
             }
         }
         let calls = (calls.into_iter())
@@ -276,8 +275,9 @@ struct Finder<'p> {
     parts: &'p Parts,
     tested: &'p std::collections::HashSet<TempId>,
     kinds: Vec<FaultSiteId>,
-    index: HashMap<Key, usize>,
-    found: Vec<Option<(Region, u32)>>,
+    /// The places found, by the hash of what they do
+    index: HashMap<u64, Vec<usize>>,
+    found: Vec<Option<(Place<'p>, u32)>>,
     /// The regions, each after those inside it
     order: Vec<usize>,
     calls: HashMap<TempId, (usize, Vec<TempId>)>,
@@ -285,8 +285,37 @@ struct Finder<'p> {
     domains: HashMap<TempId, Sort>,
 }
 
-impl Visit<'_> for Finder<'_> {
-    fn stmts(&mut self, stmts: &[Stmt]) {
+/// A statement that may have a function of its own. It is borrowed, as is all it holds, which
+/// is a candidate too: a copy of each would hold every statement once for each around it
+struct Place<'p> {
+    stmt: &'p Stmt,
+    params: Vec<(TempId, Param)>,
+    result: Rep,
+    states: Sides,
+    /// Whether only membership tests read its value
+    tested: bool,
+}
+
+impl Place<'_> {
+    /// The hash of what it does with what it is given, where `renamed` is its statement
+    fn hash(&self, renamed: &Stmt) -> u64 {
+        let mut h = DefaultHasher::new();
+        renamed.hash(&mut h);
+        self.params.iter().for_each(|(_, p)| p.hash(&mut h));
+        self.tested.hash(&mut h);
+        h.finish()
+    }
+
+    /// Whether both do the same with what they are given
+    fn does_as(&self, other: &Self, kinds: &[FaultSiteId]) -> bool {
+        self.tested == other.tested
+            && (self.params.iter().map(|(_, p)| p)).eq(other.params.iter().map(|(_, p)| p))
+            && Names::of(self.stmt, kinds).0 == Names::of(other.stmt, kinds).0
+    }
+}
+
+impl<'p> Visit<'p> for Finder<'p> {
+    fn stmts(&mut self, stmts: &'p [Stmt]) {
         for s in stmts {
             if let Stmt::Let {
                 dst,
@@ -299,17 +328,21 @@ impl Visit<'_> for Finder<'_> {
                 self.domains.insert(*dst, sort.clone());
                 continue;
             }
-            let Some((dst, key, region)) = self.region(s) else {
+            let Some((dst, hash, place)) = self.place(s) else {
                 self.inside(s);
                 continue;
             };
-            let given = region.params.iter().map(|(t, _)| *t).collect();
-            let i = match self.index.get(&key) {
-                Some(i) => *i,
+            let given = place.params.iter().map(|(t, _)| *t).collect();
+            let same = self.index.get(&hash).into_iter().flatten().copied();
+            let same = same
+                .filter_map(|i| Some((i, self.found.get(i)?.as_ref()?)))
+                .find(|(_, (found, _))| found.does_as(&place, &self.kinds));
+            let i = match same {
+                Some((i, _)) => i,
                 None => {
                     let i = self.found.len();
-                    self.index.insert(key, i);
-                    self.found.push(Some((region, 0)));
+                    self.index.entry(hash).or_default().push(i);
+                    self.found.push(Some((place, 0)));
                     // Outlining emits one copy of the nested body.
                     let copies = std::mem::replace(&mut self.copies, 1);
                     self.inside(s);
@@ -326,9 +359,9 @@ impl Visit<'_> for Finder<'_> {
     }
 }
 
-impl Finder<'_> {
+impl<'p> Finder<'p> {
     /// `s` as a function of its own, where it may have one and is long enough to
-    fn region(&self, s: &Stmt) -> Option<(TempId, Key, Region)> {
+    fn place(&self, s: &'p Stmt) -> Option<(TempId, u64, Place<'p>)> {
         let (dst, sort) = binds(s)?;
         let known = matches!(
             s,
@@ -345,13 +378,7 @@ impl Finder<'_> {
         if size < CALL {
             return None;
         }
-        let mut names = Names {
-            kinds: &self.kinds,
-            ids: HashMap::new(),
-            free: Vec::new(),
-        };
-        let mut stmt = s.clone();
-        names.stmt(&mut stmt);
+        let (renamed, names) = Names::of(s, &self.kinds);
         // Both local reads and captured temporaries can be used directly in packed form.
         let read = |t| self.parts.def(t).and_then(Part::read);
         let states = names
@@ -386,20 +413,14 @@ impl Finder<'_> {
         if size < CALL + 4 * params.len() {
             return None;
         }
-        let key = Key {
-            stmt,
-            params: params.iter().map(|(_, p)| p.clone()).collect(),
+        let place = Place {
+            stmt: s,
+            params,
+            result: Rep::of(&sort, self.u).ok()?,
+            states,
             tested: self.tested.contains(&dst),
         };
-        let result = Rep::of(&sort, self.u).ok()?;
-        let region = Region {
-            stmt: s.clone(),
-            params,
-            result,
-            states,
-            faults: OnceCell::new(),
-        };
-        Some((dst, key, region))
+        Some((dst, place.hash(&renamed), place))
     }
 }
 
@@ -412,7 +433,19 @@ struct Names<'p> {
     free: Vec<(TempId, Sort)>,
 }
 
-impl Names<'_> {
+impl<'p> Names<'p> {
+    /// The statement `s` renamed, which equal statements have alike, and the names it had
+    fn of(s: &Stmt, kinds: &'p [FaultSiteId]) -> (Stmt, Self) {
+        let mut names = Self {
+            kinds,
+            ids: HashMap::new(),
+            free: Vec::new(),
+        };
+        let mut stmt = s.clone();
+        names.stmt(&mut stmt);
+        (stmt, names)
+    }
+
     fn bind(&mut self, t: &mut TempId) {
         let next = TempId(u32::try_from(self.ids.len()).unwrap_or(u32::MAX));
         *t = *self.ids.entry(*t).or_insert(next);
