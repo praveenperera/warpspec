@@ -1073,6 +1073,114 @@ fn asking_whether_a_set_is_finite_sorts_nothing() {
     );
 }
 
+/// `IsFiniteSet` asks the set that TLC has: the one an `IF` or a `CASE` chose, each operand of an
+/// operation it keeps lazily, each set of a `UNION` once it has sorted them, and the elements of
+/// `Seq`, which is finite only over no elements at all
+#[test]
+fn asking_whether_a_set_is_finite_asks_the_sets_it_is_made_of() {
+    check_formulas(
+        &[
+            ("OtherBranch", r"IsFiniteSet(IF x = 9 THEN V ELSE {1})"),
+            (
+                "OtherGuard",
+                r"IsFiniteSet(CASE x = 9 -> V [] OTHER -> {1})",
+            ),
+            (
+                "ChosenOperand",
+                r"IsFiniteSet({2} \cup (IF x = 9 THEN V ELSE {1}))",
+            ),
+            (
+                "ComputedAtOnce",
+                r"IsFiniteSet({2} \cap (IF x = 9 THEN V ELSE {1}))",
+            ),
+            ("SequencesOfOne", r"~IsFiniteSet(Seq({1}))"),
+            ("SequencesOfNone", r"IsFiniteSet(Seq({}))"),
+            ("SequencesOfAll", r"~IsFiniteSet(Seq(Nat))"),
+            ("InfiniteFactor", r"~IsFiniteSet(Nat \X (UNION {{1}}))"),
+            ("UnionOfInfinite", r"~IsFiniteSet(UNION {Nat})"),
+        ],
+        &[
+            ("SequencesOfNoSet", r"IsFiniteSet(Seq(V))"),
+            (
+                "SequencesOfChoice",
+                r"IsFiniteSet(Seq(IF x < 9 THEN V ELSE {1}))",
+            ),
+            ("ThisBranch", r"IsFiniteSet(IF x < 9 THEN V ELSE {1})"),
+            (
+                "FunctionsOverNoSet",
+                r"IsFiniteSet(IF x = 9 THEN UNION {{a, b}, W} ELSE [V -> BOOLEAN])",
+            ),
+            (
+                "LeftChoice",
+                r"IsFiniteSet((IF x < 9 THEN V ELSE {1}) \cup {2})",
+            ),
+            (
+                "RightChoice",
+                r"IsFiniteSet({2} \cup (CASE x = 9 -> {1} [] x < 9 -> V))",
+            ),
+            (
+                "FilteredChoice",
+                r"IsFiniteSet({e \in (IF x < 9 THEN V ELSE {1}) : e = 1})",
+            ),
+            (
+                "FilteredOperation",
+                r"IsFiniteSet({e \in ({a, b} \cup V) : e = a})",
+            ),
+            (
+                "TestedAtOnce",
+                r"IsFiniteSet({2} \cap (IF x < 9 THEN V ELSE {1}))",
+            ),
+            ("UnionOfNoSet", r"IsFiniteSet(UNION {V})"),
+            (
+                "UnionOfOperations",
+                r"IsFiniteSet(UNION {({a, b} \cup W), (V \ V)})",
+            ),
+            ("UnionSortsNat", r"IsFiniteSet(UNION {Nat, {1}})"),
+        ],
+    );
+}
+
+/// A product over a chosen factor that is no set, and a set tested against a filter an `IF` chose
+#[test]
+fn a_chosen_operand_that_is_no_set_fails_where_tlc_lists_it() {
+    check_formulas(
+        &[
+            (
+                "OtherFactor",
+                r"((IF x = 9 THEN V ELSE (1..3)) \X {1, 2}) # {e \in ((1..3) \cap (1..3)) : e \in S}",
+            ),
+            (
+                "OtherFilter",
+                r"~({1, 2} \subseteq (IF x = 9 THEN {e \in V : TRUE} ELSE {1}))",
+            ),
+        ],
+        &[
+            (
+                "ChosenFilter",
+                r"(UNION {(1..3), W}) \subseteq (IF x = 9 THEN ({a, 1} \cup {}) ELSE {e \in V : e \in S})",
+            ),
+            (
+                "ThisFilter",
+                r"{1, 2} \subseteq (IF x < 9 THEN {e \in V : TRUE} ELSE {1})",
+            ),
+        ],
+    );
+    let first = steps(1);
+    for (name, inv) in [
+        (
+            "ListedFactor",
+            r"((IF x = 0 THEN V ELSE (1..3)) \X {1, 2}) = {e \in ((1..3) \cap (1..3)) : e \in S}",
+        ),
+        (
+            "WalkedFactor",
+            r"((IF x = 0 THEN V ELSE W) \X (IF x = 0 THEN {a, 1} ELSE S)) \subseteq [((1..3) \ {1, 2}) -> BOOLEAN]",
+        ),
+    ] {
+        let want = Answer::invariant_error(75, "Inv", (1, 1, 1), &first);
+        check_model_value(name, inv, "TRUE", want);
+    }
+}
+
 /// TLC keeps a function over no set as it was written and converts it only to compare it, apply
 /// it past its domain test or hand it to a sequence operator, which is when it lists the domain
 #[test]
