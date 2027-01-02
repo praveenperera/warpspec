@@ -2,7 +2,7 @@ WORKING
 
 # Result
 
-All four lost behaviors are back, and so is `MCDistributedReplicatedLog`. `ViewPass`, `ViewMixedAtoms` and `ViewMixedAtomsRecurring` still stop. v0.4.0's and TLC's answers to them are not proven, and for two of the three configurations they are shown wrong below.
+All four lost behaviors are back, and so is `MCDistributedReplicatedLog`. `ViewPass`, `ViewMixedAtoms` and `ViewMixedAtomsRecurring` still stop. TLC and v0.4.0 pass all three without grounds: `ViewPass` has a violation, and in the other two the property has no value in a state the view hides.
 
 | Commit | What it does |
 | --- | --- |
@@ -104,8 +104,13 @@ All 32 rows for small `--slots` (`LaterSpan`, `FullInitPruned`, `FullSpan`, `Lat
 
 # Open problems
 
-- **Forced `--cpu-backend jit` still stops on a growing cycle of views.** The compiled replay has no such proof. `auto` answers through the interpreter. v0.4.0's forced JIT timed out on `MCDistributedReplicatedLog`.
-- **A hidden counter that grows** (`CountedLogs`) stops, where v0.4.0 gave an answer. Here that answer was right. The rule covers logs only, as the task asked for the narrowest rule. It could be extended to integers with a fixed step.
+Two losses against v0.4.0 remain, which the owner has to approve or ask to restore:
+
+- **Forced `--cpu-backend jit` stops on a growing cycle of views.** The compiled replay has no such proof. `auto` answers through the interpreter. v0.4.0's forced JIT answered `GrowingLogs` as TLC does, and also gave the wrong answer on `CappedLogs`. On `MCDistributedReplicatedLog` it timed out.
+- **A hidden counter that grows** (`CountedLogs`) stops on every backend. v0.4.0 answered it, here rightly. The rule covers logs only, as the task asked for the narrowest one. It could be extended to an integer that each trip raises by the same amount and that nothing compares with a fixed number.
+
+The rest:
+
 - `VIEW` with `SYMMETRY` under `-lncheck off`, as above.
 - `IOExec(..) = [..]` still stops when `stderr` was named before `exitValue` in the module. It did so at the start of this branch. TLC and v0.4.0 answer it.
 - TLC's warning 2279 (liveness under SYMMETRY) is not printed. This is older than this task.
