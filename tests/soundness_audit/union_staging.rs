@@ -281,10 +281,7 @@ fn a_spec_defined_standard_name_is_not_lazy() {
             spec("x' = 1 - x", "Inv == 1 \\in (Nat \\cup {\"a\"})"),
         ),
     ] {
-        let decline = (what == "let_seq_shadow").then_some(evaluation_order::Decline::Identity(
-            "membership in a set whose lazy TLC form the syntax does not tell",
-        ));
-        assert_union_case(what, &tla, &want, decline);
+        assert_union_case(what, &tla, &want, None);
     }
 }
 
@@ -345,14 +342,14 @@ fn a_conditional_operand_is_tested_in_the_arm_taken() {
             "diff_eager_err",
             flip(r"Inv == TRUE \in (((IF x = 0 THEN SUBSET {2} ELSE {FALSE}) \ {3}) \cup {TRUE})"),
             after_step,
-            lazy,
+            None,
         ),
         // a lazy `SUBSET {2} \ {"a"}` asks `{"a"}` about `{2}` only once `SUBSET {2}` holds it
         (
             "diff_lazy_err",
             flip(r#"Inv == {2} \in (((IF x = 0 THEN SUBSET {2} ELSE {{5}}) \ {"a"}) \cup {})"#),
             at_init,
-            lazy,
+            None,
         ),
         (
             "subseteq_runtime",

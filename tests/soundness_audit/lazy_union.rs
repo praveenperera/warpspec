@@ -228,7 +228,9 @@ fn shared_unions_observe_when_their_members_are_listed() {
                 Refusals {
                     interp: Decline::Runner(why),
                     cold: Decline::Generation(why),
-                    compiled: SHARED,
+                    compiled: Decline::Identity(
+                        "an assignment from a UNION whose order the syntax does not tell",
+                    ),
                 }
             }
             "CupCounted" | "CupSharedNested" => Refusals {
@@ -318,11 +320,13 @@ fn unshared_unions_preserve_operand_order_and_multiplicity() {
         let pair = [json!({"x":"<<0, 0>>","s":"{<<5, 5>>}"})];
         let (why, answer) = match name {
             "CupVarBesideBuilt" => (Some(Decline::SetOrder), Answer::passed((3, 4, 2))),
-            "FcnUnion" | "RecurUnion" => (Some(Decline::SetOrder), Answer::passed((2, 3, 2))),
-            "FunctionWitness" | "RecursiveWitness" => (
+            "FcnUnion" => (Some(Decline::SetOrder), Answer::passed((2, 3, 2))),
+            "RecurUnion" => (None, Answer::passed((2, 3, 2))),
+            "FunctionWitness" => (
                 Some(UNBUILT),
                 Answer::invariant_error(75, "Inv", (1, 1, 1), &single),
             ),
+            "RecursiveWitness" => (None, Answer::invariant_error(75, "Inv", (1, 1, 1), &single)),
             "NestedWitness" => (None, Answer::invariant_error(75, "Inv", (1, 1, 1), &pair)),
             "EnCupLazyUnknown" => (None, Answer::passed((1, 2, 1))),
             _ => unreachable!(),
@@ -1090,36 +1094,68 @@ fn a_lazy_set_reads_a_register_as_each_member_is_tested() {
 }
 
 /// TLC evaluates a lazy set or function stored in a variable once the state is complete, after
-/// Init's last write: it stores both members and entries of 1, where an evaluation in place
-/// stores one member and entries of 0. No engine can follow that, so each stops
+/// Init's last write, so the state holds both members and entries of 1, where an evaluation in
+/// place gives one member and entries of 0. TLC 2026.11.28 passes each invariant. An engine that
+/// cannot wait for the write stops
 #[test]
 fn a_stored_lazy_set_never_reads_a_register_before_a_later_write() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let pairs = "({1,2} \\X {0})";
     let late = format!("{{t \\in {pairs} : t = <<1,0>> \\/ TLCGet(1) = 1}}");
-    for (name, value) in [
-        ("StoredFilter", late.clone()),
-        ("StoredInTuple", format!("<<{late}>>")),
-        ("StoredCup", format!("({late} \\cup {{<<5,5>>}})")),
-        ("StoredCap", format!("({pairs} \\cap {late})")),
-        ("StoredFunction", format!("[t \\in {pairs} |-> TLCGet(1)]")),
+    let register = Decline::Generation(
+        "a register Init writes, read in a set or function TLC evaluates later",
+    );
+    let filter = Decline::Runner("which holds a lazy filter");
+    let entries = Decline::Runner("in the entries of a function built in full");
+    for (name, value, inv, interp) in [
+        ("StoredFilter", late.clone(), "Cardinality(x) = 2", None),
+        (
+            "StoredInTuple",
+            format!("<<{late}>>"),
+            "Cardinality(x[1]) = 2",
+            None,
+        ),
+        (
+            "StoredCap",
+            format!("({pairs} \\cap {late})"),
+            "Cardinality(x) = 2",
+            None,
+        ),
+        (
+            "StoredCup",
+            format!("({late} \\cup {{<<5,5>>}})"),
+            "Cardinality(x) = 3",
+            Some(filter),
+        ),
+        (
+            "StoredFunction",
+            format!("[t \\in {pairs} |-> TLCGet(1)]"),
+            "x[<<1,0>>] = 1",
+            Some(entries),
+        ),
     ] {
         let defs = format!(
-            "ASSUME TLCSet(1, 0)\nInit == x = {value} /\\ TLCSet(1, 1)\nNext == UNCHANGED x"
+            "ASSUME TLCSet(1, 0)\nInit == x = {value} /\\ TLCSet(1, 1)\nNext == UNCHANGED x\nInv == {inv}"
         );
         let (tla, cfg) = write_spec(
             dir.path(),
             name,
-            &spec_tlc(name, "x", &defs),
-            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+            &format!(
+                "---- MODULE {name} ----\nEXTENDS Naturals, TLC, FiniteSets\nVARIABLES x\n{defs}\n====\n"
+            ),
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
         );
         for backend in crate::gen_error_class::EVERY_BACKEND {
             let (code, v) = check(&tla, &cfg, backend, &[]);
-            let at = format!("{name} {backend}: {v}");
-            assert_eq!(code, Some(1), "{at}");
-            assert_eq!(v["result"], "stopped", "{at}");
-            assert_eq!(v["error"]["reason"], "unsupported", "{at}");
-            assert!(v["stats"].is_null() && v["trace"].is_null(), "{at}");
+            let at = format!("{name} {backend}");
+            match interp {
+                _ if forces_compiled(backend) => assert_declined(&at, code, &v, register),
+                None => assert_answer(&at, code, &v, &Answer::passed((1, 2, 1))),
+                Some(Decline::Runner(why)) if backend == AUTO_COLD => {
+                    assert_declined(&at, code, &v, Decline::Generation(why));
+                }
+                Some(why) => assert_declined(&at, code, &v, why),
+            }
         }
     }
 }
@@ -1152,23 +1188,14 @@ Next == x = <<1,1>> /\ x' \in {t \in (1..2) \X (1..1) : Test(t)} /\ PrintT(<<"re
             );
             continue;
         }
-        assert_answer(backend, code, &v, &Answer::passed((3, 2, 2)));
-        let lines = v["prints"]
-            .as_array()
-            .expect("prints")
-            .iter()
-            .map(|line| line.as_str().expect("a line"))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            lines,
-            [
-                r#"<<"test", <<1, 1>>>>"#,
-                r#"<<"rest", <<1, 1>>>>"#,
-                r#"<<"test", <<2, 1>>>>"#,
-                r#"<<"rest", <<2, 1>>>>"#,
-            ],
-            "{backend}"
-        );
+        let lines = [
+            r#"<<"test", <<1, 1>>>>"#,
+            r#"<<"rest", <<1, 1>>>>"#,
+            r#"<<"test", <<2, 1>>>>"#,
+            r#"<<"rest", <<2, 1>>>>"#,
+        ];
+        let want = Answer::passed((2, 3, 2)).printing(&lines);
+        assert_answer(backend, code, &v, &want);
     }
 }
 
@@ -1261,12 +1288,7 @@ fn repeated_operator_calls_do_not_blow_up_set_form_analysis() {
             &spec(&name, "x", &defs.join("\n")),
             "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
         );
-        verify(
-            &tla,
-            &cfg,
-            Some(Decline::SetOrder),
-            Answer::passed((2, 2, 2)),
-        );
+        verify(&tla, &cfg, None, Answer::passed((2, 2, 2)));
     }
 
     // `y = 0` is not syntactically constant, so shape analysis walks both arms of all 28 IFs
@@ -1288,7 +1310,7 @@ fn repeated_operator_calls_do_not_blow_up_set_form_analysis() {
         &spec(name, "x, y", &defs.join("\n")),
         "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
     );
-    verify(&tla, &cfg, Some(UNBUILT), Answer::passed((1, 2, 1)));
+    verify(&tla, &cfg, None, Answer::passed((1, 2, 1)));
 }
 
 /// `UNION` follows `UnionValue.union`: a `SetEnumValue` of `SetEnumValue`s (or empty `{}`)
@@ -1640,7 +1662,12 @@ fn built_set_cap_and_diff_preserve_tlc_order_and_multiplicity() {
         ),
         "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
     );
-    verify(&tla, &cfg, None, Answer::passed((1, 2, 1)));
+    verify(
+        &tla,
+        &cfg,
+        Some(Decline::Walk(UNTOLD_WALK)),
+        Answer::passed((1, 2, 1)),
+    );
 }
 
 /// TLC constructs `SetCapValue` (when neither operand is `Reducible`) and `SetDiffValue` (when
@@ -1969,7 +1996,7 @@ fn empty_union_preserves_shared_built_and_lazy_alias_identity() {
                 "ForkFingerprintTouch" => Answer::passed((4, 4, 2)).printing(&listed),
                 _ => Answer::passed((3, 3, 2)).printing(&listed),
             };
-            verify(&tla, &cfg, Some(Decline::Identity(UNTOLD_WALK)), want);
+            verify(&tla, &cfg, Some(Decline::Walk(UNTOLD_WALK)), want);
         }
     }
 
@@ -2052,7 +2079,7 @@ fn a_combination_tests_a_built_set_as_it_was_written() {
     let written = [two, one, two];
     let once = [two, one];
     let sorted = [one, two];
-    let untold = Some(Decline::Identity(UNTOLD_WALK));
+    let untold = Some(Decline::Walk(UNTOLD_WALK));
     let direct = [
         ("Cap", format!("{TWICE} \\cap {TEST}"), &written[..], None),
         ("Diff", format!("{TWICE} \\ {NONE}"), &written[..], None),
@@ -2307,8 +2334,8 @@ Next == x = <<0,0>> /\ x' \in S(1)",
 /// 2026.11.28 (generated 33, distinct 4, depth 2). A constant definition is computed once and
 /// shared, so a use such as `Cardinality` that builds it in place leaves TLC walking each
 /// member once (17 generated). Whether TLC has built the shared value by the time a walk
-/// reaches it depends on its cache, so every backend refuses (exit 1) a walk of a shared
-/// repeating union it cannot prove built, even where TLC happens to keep the repeats
+/// reaches it depends on its cache, so a backend refuses (exit 1) a walk of a shared repeating
+/// union unless it can tell which of the two TLC does
 #[test]
 fn a_lazy_narrowing_of_a_repeating_union_keeps_tlcs_repeats() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -2354,8 +2381,8 @@ fn a_lazy_narrowing_of_a_repeating_union_keeps_tlcs_repeats() {
             }
         }
     }
-    // TLC: 33 generated, 4 distinct, as nothing builds U before Next walks it; telling that apart
-    // from a use that builds U needs TLC's cache state, so every backend stops with a typed reason
+    // TLC: 33 generated, 4 distinct, as nothing builds U before Next walks it; the
+    // interpreter does not tell that apart from a use that builds U, so it stops
     let name = "SharedWalked";
     let (tla, cfg) = write_spec(
         dir.path(),
@@ -2366,15 +2393,20 @@ fn a_lazy_narrowing_of_a_repeating_union_keeps_tlcs_repeats() {
         ),
         "INIT Init\nNEXT Next\n",
     );
-    for backend in BACKENDS.into_iter().chain(["interp"]) {
-        let (code, v) = check(&tla, &cfg, backend, &[]);
-        let at = format!("{name} {backend}: {v}");
-        assert_eq!(code, Some(1), "{at}");
-        assert_eq!(v["result"], "stopped", "{at}");
-        assert_eq!(v["error"]["kind"], crate::harness::refusal_kind(&v), "{at}");
-        assert_eq!(v["error"]["reason"], "unsupported", "{at}");
-        assert!(v["stats"].is_null(), "{at}");
-        assert!(v["trace"].is_null(), "{at}");
+    for backend in crate::gen_error_class::EVERY_BACKEND {
+        for mode in modes(dir.path(), name) {
+            let (code, v) = check(&tla, &cfg, backend, &mode);
+            let at = format!("{name} {backend} {mode:?}: {v}");
+            if backend == "interp" {
+                assert_eq!(code, Some(1), "{at}");
+                assert_eq!(v["result"], "stopped", "{at}");
+                assert_eq!(v["error"]["reason"], "unsupported", "{at}");
+                assert!(v["stats"].is_null() && v["trace"].is_null(), "{at}");
+            } else {
+                assert_eq!(code, Some(0), "{at}");
+                assert_eq!(counts(&v), (4, 33, 2), "{at}");
+            }
+        }
     }
     // TLC: 17 generated, as Cardinality, `=` or an ASSUME builds U before Next walks it. The compiled
     // search refuses each; the interpreter tracks whether a shared definition was built, so it

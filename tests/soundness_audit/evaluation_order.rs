@@ -25,6 +25,8 @@ pub enum Decline {
     RuntimeSort,
     /// The runner cannot establish Java set enumeration order
     SetOrder,
+    /// [`Decline::SetOrder`] with the walk that needs the order, by the start of its description
+    Walk(&'static str),
     /// This operation on two values whose comparison depends on which one is asked
     Receiver(&'static str),
     /// [`Decline::Receiver`] met by values the run built
@@ -52,6 +54,9 @@ impl Decline {
             }
             Decline::RuntimeSort => one("TLC's order cannot compare every pair of its members"),
             Decline::SetOrder => one("result depends on TLC's Java set enumeration order"),
+            Decline::Walk(why) => one(&format!(
+                "result depends on TLC's Java set enumeration order: {why}"
+            )),
             Decline::Receiver(op) => [
                 format!("identity-sensitive: cannot {op} "),
                 " as TLC does whichever is the receiver".into(),
@@ -258,9 +263,10 @@ pub(crate) fn assert_declined_after(
     assert_eq!(v["result"], "stopped", "{at}: {v}");
     let (kind, reason) = match why {
         Decline::Runner(_) => ("runner", "unsupported"),
-        Decline::RuntimeSort | Decline::RuntimeReceiver(_) | Decline::SetOrder => {
-            ("runner", "unsettled")
-        }
+        Decline::RuntimeSort
+        | Decline::RuntimeReceiver(_)
+        | Decline::SetOrder
+        | Decline::Walk(_) => ("runner", "unsettled"),
         _ => ("generation", "unsupported"),
     };
     assert_eq!(v["error"]["kind"], kind, "{at}: {v}");

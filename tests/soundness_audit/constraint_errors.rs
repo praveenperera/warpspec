@@ -323,3 +323,35 @@ fn a_later_constraint_error_refuses_modes_that_compute_all_of_init() {
         }
     }
 }
+
+/// A CONSTRAINT compares an integer with a model value, which TLC answers FALSE without an
+/// error, and the initial state it prunes still meets the invariant. TLC 2026.11.28 gives each
+/// end
+#[test]
+fn a_constraint_on_a_model_value_prunes_an_initial_state_after_its_invariant() {
+    for (name, con, inv, violated) in [
+        ("PrunedPasses", "x = 1", "x = 1 \\/ x = m1", None),
+        ("PrunedViolates", "x = 1", "x = 1", Some("m1")),
+        ("KeptViolates", "x = m1", "x = m1", Some("1")),
+    ] {
+        let dir = tempdir().unwrap();
+        let (p, c) = write_spec(
+            dir.path(),
+            name,
+            &format!(
+                "---- MODULE {name} ----\nCONSTANT m1\nVARIABLE x\nInit == x \\in {{1, m1}}\nNext == x' = x\nCon == {con}\nInv == {inv}\n====\n"
+            ),
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTRAINT Con\nCONSTANT m1 = m1\nCHECK_DEADLOCK FALSE\n",
+        );
+        for b in EVERY_BACKEND {
+            let (code, v) = crate::support::check(&p, &c, b, &[]);
+            let at = format!("{name} {b}");
+            let state = violated.map(|x| [serde_json::json!({ "x": x })]);
+            let want = match &state {
+                None => crate::evaluation_order::Answer::passed((1, 3, 1)),
+                Some(trace) => crate::evaluation_order::Answer::violated_initially("Inv", trace),
+            };
+            crate::evaluation_order::assert_answer(&at, code, &v, &want);
+        }
+    }
+}

@@ -655,6 +655,33 @@ fn a_union_through_a_conditional_let_or_name_stays_lazy() {
     }
 }
 
+/// TLC keeps `{0} \cup 5` unbuilt and looks at the operand that is no set only if a test reaches
+/// it, so each passes (TLC 2026.11.28: 2 distinct, 3 generated)
+#[test]
+fn a_union_looks_at_an_operand_that_is_no_set_only_when_a_test_reaches_it() {
+    for (what, inv) in [
+        ("no_set", r"0 \in ({0} \cup 5)"),
+        (
+            "no_set_in_an_arm",
+            r"0 \in ({0} \cup (IF x = 0 THEN {1} ELSE 5))",
+        ),
+        (
+            "lazy_or_no_set",
+            r"0 \in ({0} \cup (IF x = 0 THEN SUBSET {1} ELSE 5))",
+        ),
+        (
+            "guarded_no_set",
+            r"IF x = 0 THEN TRUE ELSE 0 \in ({0} \cup 5)",
+        ),
+        (
+            "no_set_subset",
+            r"{0} \subseteq ({0} \cup (IF x = 0 THEN {1} ELSE 5))",
+        ),
+    ] {
+        assert_verdict(what, &r20_model("", inv), R20_CFG, &[], Verdict::Ok(2, 3));
+    }
+}
+
 /// A set of many tuples or records of one flat shape is searched without testing each
 /// member for a comparison TLC cannot make, while a value of another shape still stops TLC
 /// (exit 75, trace `x = 0`). The 4,096-pair set passes with 2 distinct and 3 generated
