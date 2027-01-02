@@ -6576,6 +6576,23 @@ mod metal {
         }
     }
 
+    #[test]
+    fn a_one_word_model_keeps_a_bitmap_on_metal_unless_told_otherwise() {
+        for (extra, dense) in [
+            (&[][..], true),
+            (&["--no-dense-bitmap"], false),
+            (&["--slots", "2^18"], false),
+        ] {
+            let v = on_metal(&[&["check", "tests/specs/Grid.tla"], extra].concat(), 0);
+            assert_eq!(counts(&v), (197_136, 673_217, 236), "{extra:?}: {v}");
+            assert_eq!(
+                v["runner"]["extra"]["dense"].is_object(),
+                dense,
+                "{extra:?}: {v}"
+            );
+        }
+    }
+
     /// PaxosCommit with RM = 2 and 3 acceptors: TLC finds 1,321,761 distinct states,
     /// 16,959,159 generated, depth 28
     const PAXOS_COMMIT: [&str; 2] = [

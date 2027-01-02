@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use color_eyre::eyre::{Result, eyre};
 use warpspec_abi::check_order::{CheckMode, InitBatch};
-use warpspec_abi::search_counts::{InitPrefix, WalkRoots, WalkStats};
+use warpspec_abi::search_counts::{InitPrefix, WalkStats};
 use warpspec_abi::wire::claim::{Dispatch, History, Progress, Request, Search, SearchExit, SimulationExit, WalkEnd};
 use warpspec_abi::wire::graph::{GraphDetail, GraphWriter};
 use warpspec_abi::wire::{LivenessStats, VisitedIndex};
@@ -311,7 +311,7 @@ fn begin<P: Spec>(
     }
     let walks = is_walk(request);
     if batch && walks && meta.init_generated == 0 {
-        let stats = WalkStats { initial: WalkRoots::all(0), generated: 0, completed_walks: 0, max_depth_reached: 0, total_depth: 0 };
+        let stats = WalkStats { initial: 0, generated: 0, completed_walks: 0, max_depth_reached: 0, total_depth: 0 };
         return Ok(SearchExit::Simulate(SimulationExit { stats, end: WalkEnd::EmptyInit }));
     }
     if let Search::Simulate(w) | Search::Generate(w) = &request.search

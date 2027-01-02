@@ -102,6 +102,7 @@ pub(super) fn try_run(
         init_stop: jit.model.init_stop.as_ref(),
         checks_liveness: jit.model.checks_liveness,
     };
+    let (init_generated, init_kept) = jit.artifact.model.meta().init_counts();
     let Ok(runner) = JitRun::from_cached(jit_inputs, jit.artifact, &request, || {
         Err("pre-startup warm run requires full startup for trace recovery".into())
     }) else {
@@ -182,8 +183,7 @@ pub(super) fn try_run(
         (Some(wp), SearchExit::Simulate(sim_exit))
             if matches!(sim_exit.end, WalkEnd::Completed)
                 && matches!(seen_states, SeenStates::NotTracked {})
-                && sim_exit.stats.initial.generated == warm.init_generated
-                && sim_exit.stats.initial == jit.model.meta.walk_roots()
+                && sim_exit.stats.initial == init_generated
                 && jit.model.matches_slots(&claim) =>
         {
             let sim = &wp.options;
@@ -205,7 +205,7 @@ pub(super) fn try_run(
             };
             let sim_stats = SimStats {
                 temporal_checks: 0,
-                initial: Some(sim_exit.stats.initial),
+                initial: Some((init_generated, init_kept)),
                 traces_completed: sim_exit.stats.completed_walks,
                 states_generated: sim_exit.stats.generated,
                 max_depth_reached: sim_exit.stats.max_depth_reached,
@@ -216,8 +216,8 @@ pub(super) fn try_run(
             };
             let stats = Stats {
                 init: Some(InitCount {
-                    generated: sim_exit.stats.initial.generated,
-                    distinct: sim_exit.stats.initial.kept,
+                    generated: init_generated,
+                    distinct: init_kept,
                 }),
                 seconds,
                 ..Default::default()

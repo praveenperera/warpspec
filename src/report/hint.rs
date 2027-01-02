@@ -16,7 +16,6 @@ pub(crate) enum Hint {
     NarrowState,
     CompactSet,
     Slots,
-    Frontier,
     SafetyOnly,
     /// Move a temporal INVARIANT to PROPERTY
     TemporalProperty,
@@ -61,10 +60,9 @@ impl Hint {
         match limit {
             CapacityKind::TableFull => storage.slots.map(|_| Self::Slots),
             CapacityKind::CompactSetFull => Some(Self::CompactSet),
-            CapacityKind::FrontierFull | CapacityKind::FrontierOverflow => {
-                storage.frontier.map(|_| Self::Frontier)
-            }
-            CapacityKind::CandidateOverflow => None,
+            CapacityKind::FrontierFull
+            | CapacityKind::FrontierOverflow
+            | CapacityKind::CandidateOverflow => None,
         }
     }
 }
@@ -85,7 +83,6 @@ impl fmt::Display for Hint {
             }
             Self::CompactSet => f.write_str("raise --compact"),
             Self::Slots => f.write_str("Increase --slots or use a growing table"),
-            Self::Frontier => f.write_str("raise --frontier or leave it out"),
             Self::SafetyOnly => f.write_str("Use --skip-liveness to check only safety properties"),
             Self::TemporalProperty => f.write_str("Check temporal formulas with PROPERTY."),
             Self::InstallCargo => f.write_str(NoCargo::HINT),
@@ -132,13 +129,12 @@ mod tests {
         let grown = Storage::default();
         let fixed = Storage {
             slots: NonZeroU64::new(64),
-            frontier: NonZeroU64::new(1),
             ..Default::default()
         };
         for (limit, want) in [
             (CapacityKind::TableFull, Some(Hint::Slots)),
-            (CapacityKind::FrontierFull, Some(Hint::Frontier)),
-            (CapacityKind::FrontierOverflow, Some(Hint::Frontier)),
+            (CapacityKind::FrontierFull, None),
+            (CapacityKind::FrontierOverflow, None),
             (CapacityKind::CandidateOverflow, None),
         ] {
             assert_eq!(Hint::of_capacity(limit, &fixed), want, "{limit:?}");

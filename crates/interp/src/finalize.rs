@@ -2357,7 +2357,7 @@ pub(crate) fn finish_walk(
     let states = walk.walked.states();
     let counts = SearchCounts {
         generated: walk.stats.states_generated,
-        initial: walk.stats.initial.map_or(0, |i| i.generated),
+        initial: walk.stats.initial.map_or(0, |i| i.0),
         distinct: 0,
         diameter: 0,
         queue: 0,

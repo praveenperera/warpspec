@@ -195,7 +195,7 @@ where
 {
     let meta = request.run.meta();
     let mut stats = WalkStats {
-        initial: meta.walk_roots(),
+        initial: meta.init_generated,
         generated: meta.init_generated,
         completed_walks: 0,
         max_depth_reached: 0,
@@ -252,7 +252,7 @@ where
         let end = WalkEnd::Init(WalkInit::Check { initial, failure });
         return exit(request, stats, end, device.device_name(), Duration::ZERO);
     }
-    if stats.initial.kept == 0 {
+    if meta.init_states() == 0 {
         return Err(DeviceStop::Walk(WalkDecline::Initial));
     }
     let walking = Instant::now();
@@ -361,7 +361,7 @@ where
     }
     let mut rng = Rng::for_trace(o.seed, failed.id);
     let mut retries = Rng::retries(o.seed, failed.id);
-    let initial = drawn(request, rng.below(request.run.meta().walk_roots().kept))?;
+    let initial = drawn(request, rng.below(request.run.meta().init_states() as u64))?;
     if states[0] != initial.state {
         return Err(WalkMismatch::State(0).into());
     }

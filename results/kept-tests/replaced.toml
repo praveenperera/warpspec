@@ -3989,12 +3989,6 @@ protected_by = ["warpspec/check::the_default_cuda_backend_takes_nvrtc_for_what_d
 reason = "The option is back, so the test asks the command for its answer again, as in v0.4.0, where it had required the refusal"
 
 [[replaced]]
-test = "warpspec/cli_surface::cpu_storage_and_depth_are_resolved_before_device_selection"
-change = { weakened = "9276c968f41fcd002ea0701a89fb8b1a98652f735842ff87f2c7cf1ab1ea1d95" }
-protected_by = ["warpspec/cli_surface::cpu_storage_and_depth_are_resolved_before_device_selection"]
-reason = "Every flag still gets the same answer from each CPU backend. Those a GPU takes again reach the machine's GPU under --gpu, and the others are refused before it"
-
-[[replaced]]
 test = "warpspec/device_result::kept_only_tracers_decline_pruned_init_for_passes_and_failures"
 change = { weakened = "c0e9e306baa070dee3eb6ab7b9de8b53eb2f70166ad7fdf24a977a03fe7b5e5a" }
 protected_by = ["warpspec/device_result::tracers_decline_a_pruned_init_the_model_does_not_record"]
@@ -4203,96 +4197,6 @@ test = "warpspec/soundness_audit::lazy_apply::only_a_built_function_can_use_its_
 change = { weakened = "735b1b4e2b682a880d21068e1abe151c41836d674984a1c8fc96c0a775313977" }
 protected_by = ["warpspec/soundness_audit::lazy_apply::only_a_built_function_can_use_its_graph_for_selection"]
 reason = "The compiled searches stopped on DomainAfterExcept before too, for another reason"
-
-[[replaced]]
-test = "warpspec/backend_contract::device::sim::settle_walks"
-change = { weakened = "dcb83b42a740d85df0724c79f896c4fc6ed551c5a9206c8754e62f3d41a2cae1" }
-protected_by = [
-    "warpspec/device_walks::an_invariant_that_raises_on_an_initial_state_is_left_to_the_cpu",
-    "warpspec/device_walks::a_walk_names_its_first_state_by_its_place_in_init",
-    "warpspec/device_walks::honest_walks_settle_into_the_cpu_s_claim",
-]
-reason = "It checks the initial states the constraints prune beside the kept ones, in Init's order, and leaves an invariant that raises on one to the CPU. It declines only a model that does not record them"
-
-[[replaced]]
-test = "warpspec/check::cuda_fixture::device::sim::settle_walks"
-change = { weakened = "dcb83b42a740d85df0724c79f896c4fc6ed551c5a9206c8754e62f3d41a2cae1" }
-protected_by = [
-    "warpspec/device_walks::an_invariant_that_raises_on_an_initial_state_is_left_to_the_cpu",
-    "warpspec/device_walks::a_walk_names_its_first_state_by_its_place_in_init",
-    "warpspec/device_walks::honest_walks_settle_into_the_cpu_s_claim",
-]
-reason = "It checks the initial states the constraints prune beside the kept ones, in Init's order, and leaves an invariant that raises on one to the CPU. It declines only a model that does not record them"
-
-[[replaced]]
-test = "warpspec/check::metal_fixture::device::sim::settle_walks"
-change = { weakened = "dcb83b42a740d85df0724c79f896c4fc6ed551c5a9206c8754e62f3d41a2cae1" }
-protected_by = [
-    "warpspec/device_walks::an_invariant_that_raises_on_an_initial_state_is_left_to_the_cpu",
-    "warpspec/device_walks::a_walk_names_its_first_state_by_its_place_in_init",
-    "warpspec/device_walks::honest_walks_settle_into_the_cpu_s_claim",
-]
-reason = "It checks the initial states the constraints prune beside the kept ones, in Init's order, and leaves an invariant that raises on one to the CPU. It declines only a model that does not record them"
-
-[[replaced]]
-test = "warpspec/cuda_matrix::fixture::device::sim::settle_walks"
-change = { weakened = "dcb83b42a740d85df0724c79f896c4fc6ed551c5a9206c8754e62f3d41a2cae1" }
-protected_by = [
-    "warpspec/device_walks::an_invariant_that_raises_on_an_initial_state_is_left_to_the_cpu",
-    "warpspec/device_walks::a_walk_names_its_first_state_by_its_place_in_init",
-    "warpspec/device_walks::honest_walks_settle_into_the_cpu_s_claim",
-]
-reason = "It checks the initial states the constraints prune beside the kept ones, in Init's order, and leaves an invariant that raises on one to the CPU. It declines only a model that does not record them"
-
-[[replaced]]
-test = "warpspec/cuda_package::device::sim::settle_walks"
-change = { weakened = "dcb83b42a740d85df0724c79f896c4fc6ed551c5a9206c8754e62f3d41a2cae1" }
-protected_by = [
-    "warpspec/device_walks::an_invariant_that_raises_on_an_initial_state_is_left_to_the_cpu",
-    "warpspec/device_walks::a_walk_names_its_first_state_by_its_place_in_init",
-    "warpspec/device_walks::honest_walks_settle_into_the_cpu_s_claim",
-]
-reason = "It checks the initial states the constraints prune beside the kept ones, in Init's order, and leaves an invariant that raises on one to the CPU. It declines only a model that does not record them"
-
-[[replaced]]
-test = "warpspec/device_result::device::sim::settle_walks"
-change = { weakened = "dcb83b42a740d85df0724c79f896c4fc6ed551c5a9206c8754e62f3d41a2cae1" }
-protected_by = [
-    "warpspec/device_walks::an_invariant_that_raises_on_an_initial_state_is_left_to_the_cpu",
-    "warpspec/device_walks::a_walk_names_its_first_state_by_its_place_in_init",
-    "warpspec/device_walks::honest_walks_settle_into_the_cpu_s_claim",
-]
-reason = "It checks the initial states the constraints prune beside the kept ones, in Init's order, and leaves an invariant that raises on one to the CPU. It declines only a model that does not record them"
-
-[[replaced]]
-test = "warpspec/device_walks::device::sim::settle_walks"
-change = { weakened = "dcb83b42a740d85df0724c79f896c4fc6ed551c5a9206c8754e62f3d41a2cae1" }
-protected_by = [
-    "warpspec/device_walks::an_invariant_that_raises_on_an_initial_state_is_left_to_the_cpu",
-    "warpspec/device_walks::a_walk_names_its_first_state_by_its_place_in_init",
-    "warpspec/device_walks::honest_walks_settle_into_the_cpu_s_claim",
-]
-reason = "It checks the initial states the constraints prune beside the kept ones, in Init's order, and leaves an invariant that raises on one to the CPU. It declines only a model that does not record them"
-
-[[replaced]]
-test = "warpspec/metal_matrix::fixture::device::sim::settle_walks"
-change = { weakened = "dcb83b42a740d85df0724c79f896c4fc6ed551c5a9206c8754e62f3d41a2cae1" }
-protected_by = [
-    "warpspec/device_walks::an_invariant_that_raises_on_an_initial_state_is_left_to_the_cpu",
-    "warpspec/device_walks::a_walk_names_its_first_state_by_its_place_in_init",
-    "warpspec/device_walks::honest_walks_settle_into_the_cpu_s_claim",
-]
-reason = "It checks the initial states the constraints prune beside the kept ones, in Init's order, and leaves an invariant that raises on one to the CPU. It declines only a model that does not record them"
-
-[[replaced]]
-test = "warpspec/metal_package::device::sim::settle_walks"
-change = { weakened = "dcb83b42a740d85df0724c79f896c4fc6ed551c5a9206c8754e62f3d41a2cae1" }
-protected_by = [
-    "warpspec/device_walks::an_invariant_that_raises_on_an_initial_state_is_left_to_the_cpu",
-    "warpspec/device_walks::a_walk_names_its_first_state_by_its_place_in_init",
-    "warpspec/device_walks::honest_walks_settle_into_the_cpu_s_claim",
-]
-reason = "It checks the initial states the constraints prune beside the kept ones, in Init's order, and leaves an invariant that raises on one to the CPU. It declines only a model that does not record them"
 
 [[replaced]]
 test = "warpspec-interp/lib::live::product::tests::lasso_credits_only_the_chosen_parallel_edge"
@@ -5291,3 +5195,105 @@ protected_by = [
     "warpspec/soundness_audit::view_liveness::logs_that_grow_behind_a_view_violate_as_tlc_reports",
 ]
 reason = "Checks the same model with the same verdict and counts on the interpreter and the default check. The lasso may be any that the spec allows, and each of its steps and its return are checked against the spec"
+
+[[replaced]]
+test = "warpspec/cli_surface::cpu_storage_and_depth_are_resolved_before_device_selection"
+change = { weakened = "ad6732ba4d02ac7a731ccbe1257f3d538f723ebe7b0a10c7c5ed3bae814b8f39" }
+protected_by = ["warpspec/cli_surface::cpu_storage_and_depth_are_resolved_before_device_selection"]
+reason = "Every flag still gets the same answer from each CPU backend. Those a GPU takes again reach the machine's GPU under --gpu, and the others are refused before it"
+
+[[replaced]]
+test = "warpspec/backend_contract::device::sim::settle_walks"
+change = { weakened = "b6b32c698231008adfe88abe28cca60ed0ef4207a3ff31b59dab8ec3af1353ff" }
+protected_by = [
+    "warpspec/device_walks::an_invariant_that_raises_on_an_initial_state_is_left_to_the_cpu",
+    "warpspec/device_walks::a_walk_names_its_first_state_by_its_place_in_init",
+    "warpspec/device_walks::honest_walks_settle_into_the_cpu_s_claim",
+]
+reason = "It checks the initial states the constraints prune beside the kept ones, in Init's order, and leaves an invariant that raises on one to the CPU. It declines only a model that does not record them"
+
+[[replaced]]
+test = "warpspec/check::cuda_fixture::device::sim::settle_walks"
+change = { weakened = "b6b32c698231008adfe88abe28cca60ed0ef4207a3ff31b59dab8ec3af1353ff" }
+protected_by = [
+    "warpspec/device_walks::an_invariant_that_raises_on_an_initial_state_is_left_to_the_cpu",
+    "warpspec/device_walks::a_walk_names_its_first_state_by_its_place_in_init",
+    "warpspec/device_walks::honest_walks_settle_into_the_cpu_s_claim",
+]
+reason = "It checks the initial states the constraints prune beside the kept ones, in Init's order, and leaves an invariant that raises on one to the CPU. It declines only a model that does not record them"
+
+[[replaced]]
+test = "warpspec/check::metal_fixture::device::sim::settle_walks"
+change = { weakened = "b6b32c698231008adfe88abe28cca60ed0ef4207a3ff31b59dab8ec3af1353ff" }
+protected_by = [
+    "warpspec/device_walks::an_invariant_that_raises_on_an_initial_state_is_left_to_the_cpu",
+    "warpspec/device_walks::a_walk_names_its_first_state_by_its_place_in_init",
+    "warpspec/device_walks::honest_walks_settle_into_the_cpu_s_claim",
+]
+reason = "It checks the initial states the constraints prune beside the kept ones, in Init's order, and leaves an invariant that raises on one to the CPU. It declines only a model that does not record them"
+
+[[replaced]]
+test = "warpspec/cuda_matrix::fixture::device::sim::settle_walks"
+change = { weakened = "b6b32c698231008adfe88abe28cca60ed0ef4207a3ff31b59dab8ec3af1353ff" }
+protected_by = [
+    "warpspec/device_walks::an_invariant_that_raises_on_an_initial_state_is_left_to_the_cpu",
+    "warpspec/device_walks::a_walk_names_its_first_state_by_its_place_in_init",
+    "warpspec/device_walks::honest_walks_settle_into_the_cpu_s_claim",
+]
+reason = "It checks the initial states the constraints prune beside the kept ones, in Init's order, and leaves an invariant that raises on one to the CPU. It declines only a model that does not record them"
+
+[[replaced]]
+test = "warpspec/cuda_package::device::sim::settle_walks"
+change = { weakened = "b6b32c698231008adfe88abe28cca60ed0ef4207a3ff31b59dab8ec3af1353ff" }
+protected_by = [
+    "warpspec/device_walks::an_invariant_that_raises_on_an_initial_state_is_left_to_the_cpu",
+    "warpspec/device_walks::a_walk_names_its_first_state_by_its_place_in_init",
+    "warpspec/device_walks::honest_walks_settle_into_the_cpu_s_claim",
+]
+reason = "It checks the initial states the constraints prune beside the kept ones, in Init's order, and leaves an invariant that raises on one to the CPU. It declines only a model that does not record them"
+
+[[replaced]]
+test = "warpspec/device_result::device::sim::settle_walks"
+change = { weakened = "b6b32c698231008adfe88abe28cca60ed0ef4207a3ff31b59dab8ec3af1353ff" }
+protected_by = [
+    "warpspec/device_walks::an_invariant_that_raises_on_an_initial_state_is_left_to_the_cpu",
+    "warpspec/device_walks::a_walk_names_its_first_state_by_its_place_in_init",
+    "warpspec/device_walks::honest_walks_settle_into_the_cpu_s_claim",
+]
+reason = "It checks the initial states the constraints prune beside the kept ones, in Init's order, and leaves an invariant that raises on one to the CPU. It declines only a model that does not record them"
+
+[[replaced]]
+test = "warpspec/device_walks::device::sim::settle_walks"
+change = { weakened = "b6b32c698231008adfe88abe28cca60ed0ef4207a3ff31b59dab8ec3af1353ff" }
+protected_by = [
+    "warpspec/device_walks::an_invariant_that_raises_on_an_initial_state_is_left_to_the_cpu",
+    "warpspec/device_walks::a_walk_names_its_first_state_by_its_place_in_init",
+    "warpspec/device_walks::honest_walks_settle_into_the_cpu_s_claim",
+]
+reason = "It checks the initial states the constraints prune beside the kept ones, in Init's order, and leaves an invariant that raises on one to the CPU. It declines only a model that does not record them"
+
+[[replaced]]
+test = "warpspec/metal_matrix::fixture::device::sim::settle_walks"
+change = { weakened = "b6b32c698231008adfe88abe28cca60ed0ef4207a3ff31b59dab8ec3af1353ff" }
+protected_by = [
+    "warpspec/device_walks::an_invariant_that_raises_on_an_initial_state_is_left_to_the_cpu",
+    "warpspec/device_walks::a_walk_names_its_first_state_by_its_place_in_init",
+    "warpspec/device_walks::honest_walks_settle_into_the_cpu_s_claim",
+]
+reason = "It checks the initial states the constraints prune beside the kept ones, in Init's order, and leaves an invariant that raises on one to the CPU. It declines only a model that does not record them"
+
+[[replaced]]
+test = "warpspec/metal_package::device::sim::settle_walks"
+change = { weakened = "b6b32c698231008adfe88abe28cca60ed0ef4207a3ff31b59dab8ec3af1353ff" }
+protected_by = [
+    "warpspec/device_walks::an_invariant_that_raises_on_an_initial_state_is_left_to_the_cpu",
+    "warpspec/device_walks::a_walk_names_its_first_state_by_its_place_in_init",
+    "warpspec/device_walks::honest_walks_settle_into_the_cpu_s_claim",
+]
+reason = "It checks the initial states the constraints prune beside the kept ones, in Init's order, and leaves an invariant that raises on one to the CPU. It declines only a model that does not record them"
+
+[[replaced]]
+test = "warpspec/cli_surface::storage_preserves_a_violation_on_a_pruned_successor"
+change = { weakened = "9e5555ffb3c653f7a5495fecabbcfc383fdcb2828b155379d78f41fc9f76195b" }
+protected_by = ["warpspec/cli_surface::a_cpu_search_ignores_the_frontier_of_a_gpu_search"]
+reason = "It also required --frontier to stop a CPU search. The option sizes a GPU search alone, as in v0.4.0, so a level wider than it passes"

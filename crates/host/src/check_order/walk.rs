@@ -14,7 +14,7 @@ use crate::search::pool::Pool;
 use crate::search::row::{EncodingOrigin, RowStop, failed_build, invariant_check, pruned_failure, violations};
 use color_eyre::eyre::{Result, bail, eyre};
 use warpspec_abi::check_order::Fate;
-use warpspec_abi::search_counts::{WalkRoots, WalkStats};
+use warpspec_abi::search_counts::WalkStats;
 use warpspec_abi::FaultKind;
 use warpspec_abi::walk::{EmissionCounter, Rng, StepRule, visiting_order};
 use warpspec_abi::wire::claim::{
@@ -107,11 +107,11 @@ fn behavior<P: Spec>(
 ) -> Result<(u64, End)> {
     let mut rng = Rng::for_trace(w.seed, id);
     let mut retries = Rng::retries(w.seed, id);
-    let start = rng.below(P::init().len() as u64) as usize;
-    let mut cur = P::init()[start];
+    let ordinal = rng.below(P::init().len() as u64);
+    let mut cur = P::init()[ordinal as usize];
     let mut path = Path {
         initial: Initial {
-            ordinal: u64::from(P::meta().init_replay.place(start)),
+            ordinal: u64::from(P::meta().init_replay.place(ordinal as usize)),
             state: cur.as_ref()[..P::words()].to_vec(),
         },
         steps: Vec::new(),
@@ -819,7 +819,7 @@ pub(crate) fn search<P: Spec>(
 ) -> Result<SearchExit> {
     let initial = P::meta().init_generated;
     let mut stats = WalkStats {
-        initial: WalkRoots { generated: initial, kept: P::init().len() as u64 },
+        initial,
         generated: initial,
         completed_walks: 0,
         max_depth_reached: 0,

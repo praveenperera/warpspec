@@ -679,7 +679,7 @@ impl<'a> Builder<'a> {
                     && !matches!(verdict, Verdict::InitError { .. })
                 {
                     let initial = sim.stats.initial;
-                    let generated = initial.map_or(sim.stats.states_generated, |i| i.generated);
+                    let generated = initial.map_or(sim.stats.states_generated, |i| i.0);
                     self.message(Message::SimulationInit(generated));
                 }
                 if let Some(init) = report.stats.init {

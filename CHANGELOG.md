@@ -39,6 +39,7 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 - When a `CONSTRAINT` excludes an initial state whose invariant overflows the compiled state encoding, automatic selection falls back to the interpreter. A forced backend stops with exit 1 and shows that state. Both stopped with an internal fault before.
 - A GPU check that cannot order a failure within 2^26 states, or within a higher `--trace-limit`, goes to the CPU. So does one that lacks the memory to. This holds with `--gpu` too, and the report names the GPU that searched and the CPU that settled the check (`gpu_ineligible.outcome` is `cpu_settled`).
 - A GPU search that fills a table, a frontier or a compact set that cannot grow is run again on the CPU under the same options. `--gpu` stops and names the option to raise. A violation found in the same level is still reported.
+- A check with `--frontier` that runs on the CPU says in `notes` that the option sizes only a GPU search.
 - `--gpu --threads 1` runs under a `VIEW`. GPU searches keep the state TLC keeps for each view.
 - NVRTC now compiles the search of a model with `PROPERTIES` too, under `WARPSPEC_CUDA_BACKEND=nvrtc`. Direct PTX kernels check its liveness.
 - An NVRTC download replaces a damaged copy in the cache.

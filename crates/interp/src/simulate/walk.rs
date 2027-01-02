@@ -7,9 +7,7 @@ use std::time::Instant;
 
 use serde_json::json;
 
-use super::checks::{
-    SimBreach, SimFail, SimInit, SimStep, check_constraint, render_sim_trace, step_failure,
-};
+use super::checks::{SimBreach, SimFail, SimInit, SimStep, render_sim_trace, step_failure};
 use super::choice::{Draw, generate_one, generation_effects};
 use super::evidence::{Claimed, Position, Witness, invalid};
 use super::{SimOptions, SimStats, WalkKind, WalkResult, Walked, mean, rate};
@@ -31,7 +29,6 @@ use crate::value::Value;
 use warpspec_abi::check_order::{
     CheckMode, Fate, InitChecks, KeepCallStack, SuccChecks, walk_init, walk_successor,
 };
-use warpspec_abi::search_counts::WalkRoots;
 use warpspec_abi::walk::Rng;
 use warpspec_value::TlcError;
 
@@ -61,8 +58,6 @@ pub(super) fn walk<'a>(
     // Init must finish all writes at level zero before the first invariant
     let mut raw_init: BudgetedVec<Option<Vec<Value>>> = BudgetedVec::new();
     let mut buf: Vec<Option<Value>> = vec![None; prog.hir.vars.len()];
-    // initial states before the witness's own that the constraints prune, which no behavior draws
-    let mut pruned_before = 0;
     m.enter_stage(Stage::Init);
     let init_res = {
         let mut ordinal = 0;
@@ -73,11 +68,6 @@ pub(super) fn walk<'a>(
                 let t = state.ok_or_else(mismatch)?;
                 if ordinal != w.ordinal {
                     ordinal += 1;
-                    if w.roots.kept != w.roots.generated {
-                        let earlier = t.iter().cloned().collect::<Vec<_>>();
-                        let kept = check_constraint(m, &earlier, 1).map_err(|(_, fault)| fault)?;
-                        pruned_before += u64::from(!kept);
-                    }
                     return Ok(true);
                 }
                 if !replay_matches(m.budget(), t.iter(), &w.initial)? {
@@ -355,10 +345,7 @@ pub(super) fn walk<'a>(
         ));
     }
 
-    let initial = Some(WalkRoots {
-        generated: states_generated,
-        kept: init_states.len() as u64,
-    });
+    let initial = Some((states_generated, init_states.len() as u64));
     let trace_range = match sim.replay {
         Some(id) => {
             if id >= sim.traces {
@@ -416,7 +403,7 @@ pub(super) fn walk<'a>(
         let mut retries = Rng::retries(sim.seed, trace_id);
         let init_idx = if let Some(w) = witness {
             // only the selected initial occurrence was retained for replay
-            if Some(rng.below(w.roots.kept)) != w.ordinal.checked_sub(pruned_before) {
+            if !w.draws(rng.below(w.kept)) {
                 return Err(invalid());
             }
             0

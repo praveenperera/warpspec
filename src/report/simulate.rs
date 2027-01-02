@@ -37,9 +37,9 @@ pub(super) fn attach(out: &mut Value, sim: &Simulation) {
         "traces_completed":s.traces_completed,"states_generated":s.states_generated,"temporal_checks":s.temporal_checks,
         "max_depth_reached":s.max_depth_reached,"mean_depth":s.mean_depth,"failing_trace":s.failing_trace,
         "seconds":s.seconds,"states_per_s":s.states_per_s});
-    if let Some(roots) = s.initial {
-        fields["init"] = json!(roots.kept);
-        fields["init_generated"] = json!(roots.generated);
+    if let Some((generated, kept)) = s.initial {
+        fields["init"] = json!(kept);
+        fields["init_generated"] = json!(generated);
     }
     out["simulation"] = fields;
     out["timings"]["search_s"] = json!(s.seconds);

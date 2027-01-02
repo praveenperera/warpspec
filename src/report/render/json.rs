@@ -589,6 +589,7 @@ mod tests {
                 cfg: "S.cfg".into(),
                 mode: crate::report::SearchMode::Exhaustive,
                 workers: 1,
+                frontier: false,
                 requested: "CPU (auto)".into(),
                 started: Instant::now(),
             }),

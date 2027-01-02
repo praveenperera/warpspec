@@ -67,8 +67,6 @@ pub struct Storage {
     pub table: Table,
     /// Fixed capacity, per level for compact searches
     pub slots: Option<std::num::NonZeroU64>,
-    /// Maximum discoveries on a single level
-    pub frontier: Option<std::num::NonZeroU64>,
     /// Maximum workers for independent parent expansions
     pub workers: Option<std::num::NonZeroUsize>,
     /// Spill directory and resident index budget in bytes
@@ -192,7 +190,6 @@ impl Storage {
             Table::Compact(n) => { cmd.arg("--compact").arg(n.get().to_string()); }
         }
         if let Some(n) = self.slots { cmd.arg("--slots").arg(n.to_string()); }
-        if let Some(n) = self.frontier { cmd.arg("--frontier").arg(n.to_string()); }
         if let Some(n) = self.workers { cmd.arg("--workers").arg(n.to_string()); }
         if let Some((dir, ram)) = &self.spill {
             cmd.arg("--spill").arg(dir).arg("--spill-ram").arg(ram.to_string());
@@ -249,8 +246,6 @@ impl Storage {
             #[arg(long)]
             slots: Option<NonZeroU64>,
             #[arg(long)]
-            frontier: Option<NonZeroU64>,
-            #[arg(long)]
             workers: Option<NonZeroUsize>,
             #[arg(long, requires = "spill_ram")]
             spill: Option<PathBuf>,
@@ -266,7 +261,7 @@ impl Storage {
             else if args.fp128 { Table::Wide }
             else if args.no_dense_bitmap { Table::Exact }
             else { Table::Automatic };
-        Self { checkpoint: args.checkpoint, table, slots: args.slots, frontier: args.frontier, workers: args.workers,
+        Self { checkpoint: args.checkpoint, table, slots: args.slots, workers: args.workers,
             spill: args.spill.zip(args.spill_ram), graph: args.graph, live_dir: args.live_spill_dir, live_ram: None }.resolve()
     }
 }
@@ -337,7 +332,7 @@ mod tests {
             for spill in [None, Some((PathBuf::from("spill files"), 0))] {
                 let storage = Storage {
                     checkpoint: crate::CheckpointArgs { checkpoint: Some("new".into()), recover: Some("old".into()), checkpoint_interval: Some(0) },
-                    table, spill, slots: Some(11.try_into().unwrap()), frontier: Some(7.try_into().unwrap()), workers: Some(3.try_into().unwrap()), graph: Some(GraphDetail::States), live_dir: Some("live files".into()), live_ram: None,
+                    table, spill, slots: Some(11.try_into().unwrap()), workers: Some(3.try_into().unwrap()), graph: Some(GraphDetail::States), live_dir: Some("live files".into()), live_ram: None,
                 };
                 let mut cmd = Command::new("runner");
                 storage.configure(&mut cmd);
