@@ -920,6 +920,10 @@ impl<'a> AdmissionContext<'a> {
                             InitialCheck::Invariant {
                                 fate: Fate::Pruned, ..
                             } => Admission::Pruned,
+                            // a walk checks each state of the vector, repeated or not
+                            InitialCheck::Invariant {
+                                fate: Fate::Seen, ..
+                            } => return Err(ClaimError::Evidence),
                             InitialCheck::View { .. }
                             | InitialCheck::Atom { .. }
                             | InitialCheck::Property { .. } => {
