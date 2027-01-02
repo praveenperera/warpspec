@@ -41,6 +41,35 @@ fn no_field(name: &str, key: &str) -> Fault {
     ))
 }
 
+/// The fields of `TLCGet("stats")` under TLC's checkers, `AbstractChecker.getStatistics`
+const CHECKER_STATS: [&str; 7] = [
+    "queue",
+    "distinct",
+    "initial",
+    "generated",
+    "diameter",
+    "duration",
+    "worker",
+];
+
+/// The Java property that has TLC's simulator count what its workers' behaviors reach
+const EXTENDED_STATISTICS: &str = "tlc2.tool.Simulator.extendedStatistics";
+
+/// Its fields under TLC's simulator, `Simulator.getStatistics`
+const SIMULATOR_STATS: [&str; 11] = [
+    "traces",
+    "duration",
+    "generated",
+    "behavior",
+    "worker",
+    "distinct",
+    "distinctvalues",
+    "retries",
+    "actions",
+    "levelmean",
+    "levelvariance",
+];
+
 /// The refusal of `read` in `role`, a total of a search that kept none TLC would read
 fn without_totals(read: impl Display, role: FinalizerRole, why: impl Debug) -> Fault {
     Fault::unsupported(format!(
@@ -149,6 +178,25 @@ impl<'p> Machine<'p> {
                 let read = format!("TLCGet({s})");
                 let n = n.map_err(|why| without_totals(&read, role, why))?;
                 counter(n, &read)
+            }
+            Value::Str(s)
+                if s.as_str() == "duration"
+                    && self.context().finalizer_totals().is_some()
+                    && let Some(seconds) = self.search.walk.get().and_then(|w| w.seconds) =>
+            {
+                Ok(Value::Int(narrow_stat_u64(seconds)))
+            }
+            // the simulator counts a worker's behaviors here, and its main thread, which runs the
+            // POSTCONDITIONs, has none
+            Value::Str(s)
+                if s.as_str() == "diameter"
+                    && self.search.walk.get().is_some()
+                    && matches!(
+                        self.context().finalizer_totals(),
+                        Some((_, FinalizerRole::Postcondition))
+                    ) =>
+            {
+                Ok(Value::Int(0))
             }
             // Under --simulate, TLCGlobals.mainChecker is null so TLCGetStringValue catches
             // NPE and throws EvalException(2145) ("TLCGet(k) was undefined.") for distinct,
@@ -333,23 +381,51 @@ impl<'p> Machine<'p> {
         )
     }
 
-    /// Field `name` of `TLCGet("stats")` in a finalizer: one of the finished search's totals
-    pub(crate) fn stats_field(&self, name: &str) -> R<Value> {
+    /// Field `name` of `TLCGet("stats")`: in a finalizer, one of the finished search's totals.
+    /// None where the record is known and lacks it, and TLC's error for a field its record of
+    /// this mode never has, whatever its other fields hold
+    pub(crate) fn stats_field(&self, name: &str) -> R<Option<Value>> {
+        self.admit_run_record("stats")?;
+        let fields: &[&str] = match self.prog.simulate_mode {
+            true => &SIMULATOR_STATS,
+            false => &CHECKER_STATS,
+        };
+        if !fields.contains(&name) {
+            return match self.stats_record() {
+                Ok(_) => Ok(None),
+                Err(_) => Err(no_field(name, "stats")),
+            };
+        }
         let Some((totals, role)) = self.context().finalizer_totals() else {
             return Err(Fault::unsupported(format!(
                 "TLCGet(\"stats\").{name}, a field the interpreter does not report"
             )));
         };
         if let Some(walk) = self.search.walk.get() {
-            if name == "traces"
-                && let Some(n) = walk.completed
-            {
-                return Ok(Value::Int(narrow_stat_u64(n)));
-            }
-            let why = if name == "traces" {
-                "TLC counts the behaviors it walked before one failed"
-            } else {
-                "TLC measures its own behaviors, which warpspec's walks do not reproduce"
+            let why = match name {
+                "traces" => match walk.completed {
+                    Some(n) => return Ok(Some(Value::Int(narrow_stat_u64(n)))),
+                    None => "TLC counts the behaviors it walked before one failed",
+                },
+                "duration" if let Some(n) = walk.seconds => {
+                    return Ok(Some(Value::Int(narrow_stat_u64(n))));
+                }
+                // SimulationWorkerStatistics counts none of these unless the JVM asks for its
+                // extended statistics
+                "distinct" | "distinctvalues" | "retries" => {
+                    if !self.prog.jvm.sets(EXTENDED_STATISTICS) {
+                        return Ok(Some(Value::Int(-1)));
+                    }
+                    "TLC counts it in its own behaviors with its extended statistics, which warpspec's walks do not reproduce"
+                }
+                // the main thread runs the POSTCONDITIONs, and the worker that failed the ALIAS
+                "worker" => {
+                    if role == FinalizerRole::Postcondition || self.prog.tlc_workers <= 1 {
+                        return Ok(Some(Value::Int(0)));
+                    }
+                    "which of TLC's workers failed depends on their timing"
+                }
+                _ => "TLC measures its own behaviors, which warpspec's walks do not reproduce",
             };
             return Err(Fault::unsupported(format!(
                 "TLCGet(\"stats\").{name} in {}: {why}",
@@ -374,7 +450,7 @@ impl<'p> Machine<'p> {
             }
         };
         // TLC's AbstractChecker.getStatistics narrows every counter via IntValue.narrowToIntValue
-        Ok(Value::Int(narrow_stat_u64(val)))
+        Ok(Some(Value::Int(narrow_stat_u64(val))))
     }
 
     /// TLC's `TLCGet("stats")` record in a finalizer, built unnormalized in TLC's

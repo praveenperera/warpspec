@@ -102,7 +102,10 @@ pub(crate) struct WalkContext {
     pub kind: WalkKind,
     pub traces: i64,
     pub depth: u64,
+    /// Behaviors walked, where every one of them was
     pub completed: Option<u64>,
+    /// Whole seconds the walks took, once they ended
+    pub seconds: Option<u64>,
 }
 
 /// The walk counts and replay settings of a finalized simulation

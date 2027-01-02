@@ -1,8 +1,10 @@
 //! `TLCGet` counter and config semantics across BFS, `--dfid`, and `--simulate`, and
-//! `TLCGet("stats").initial` counting generated (not deduplicated) initial states
+//! `TLCGet("stats").initial` counting generated (not deduplicated) initial states. A field of
+//! `TLCGet("stats")` only TLC's simulator has, such as `traces`, once stopped a plain check,
+//! where TLC raises its error for a field the record lacks
 
 use crate::harness::AUTO_COLD;
-use crate::support::{BACKENDS, check, write_spec};
+use crate::support::{BACKENDS, check, check_every_run, totals, write_spec};
 
 const ALL_BACKENDS: [&str; 4] = ["interp", AUTO_COLD, "jit", "rustc"];
 
@@ -198,6 +200,156 @@ Post == PrintT(ToString(TLCGet("stats"))) /\ PrintT(TLCGet("stats"))
                 &serde_json::json!(expected),
                 "{prior} {backend}: {v}"
             );
+        }
+    }
+}
+
+/// A plain check whose POSTCONDITION reads a statistic of TLC's simulator alone: TLC's exit
+/// code, generated and distinct states, and the record its error shows
+struct SimulatorOnly {
+    tla: &'static str,
+    cfg: &'static str,
+    exit: i32,
+    counts: (u64, u64),
+    trace: &'static [i64],
+    /// The record TLC prints, up to the seconds the run took
+    record: &'static str,
+}
+
+const SIMULATOR_ONLY: [SimulatorOnly; 2] = [
+    SimulatorOnly {
+        tla: include_str!("../specs/tlc/SimWalkStats.tla"),
+        cfg: include_str!("../specs/tlc/SimWalkStats.cfg"),
+        exit: 11,
+        counts: (3, 3),
+        trace: &[0, 2],
+        record: "[queue |-> 1, distinct |-> 3, initial |-> 1, generated |-> 3, diameter |-> 2, duration |-> ",
+    },
+    SimulatorOnly {
+        tla: include_str!("../specs/tlc/SimWorkerActual.tla"),
+        cfg: include_str!("../specs/tlc/SimWorkerActual.cfg"),
+        exit: 10,
+        counts: (2, 1),
+        trace: &[],
+        record: "[queue |-> 0, distinct |-> 1, initial |-> 1, generated |-> 2, diameter |-> 1, duration |-> ",
+    },
+];
+
+#[test]
+fn a_plain_check_has_no_simulator_statistics() {
+    for case in &SIMULATOR_ONLY {
+        let tla = case
+            .tla
+            .replace("MODULE SimWalkStats", "MODULE M")
+            .replace("MODULE SimWorkerActual", "MODULE M");
+        for (run, code, v) in check_every_run(&tla, case.cfg, &[], &["--threads", "1"]) {
+            let at = format!("{run:?}: {v}");
+            assert_eq!(code, Some(case.exit), "{at}");
+            let totals = totals(&v);
+            assert_eq!(totals["generated"], case.counts.0, "{at}");
+            assert_eq!(totals["distinct"], case.counts.1, "{at}");
+            let states: Vec<i64> = (v["trace"].as_array().into_iter().flatten())
+                .filter_map(|s| s["vars"]["x"].as_i64())
+                .collect();
+            assert_eq!(states, case.trace, "{at}");
+            assert_eq!(v["prints"], serde_json::json!([]), "{at}");
+            let checked = &v["postcondition"]["checked"];
+            assert_eq!(checked.as_array().map(Vec::len), Some(1), "{at}");
+            assert_eq!(checked[0]["outcome"], "failed", "{at}");
+            let message = checked[0]["message"].as_str().unwrap_or_default();
+            let missing = "Attempted to select nonexistent field \"traces\" from the record";
+            assert!(message.contains(missing), "{at}");
+            let (_, rest) = message.split_once(case.record).expect(&at);
+            let seconds = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+            assert!(
+                seconds.len() < rest.len() && seconds.starts_with(", worker |-> 0]"),
+                "{at}"
+            );
+        }
+    }
+}
+
+/// Where a model reads the field, its definitions, the cfg lines for it, TLC's exit code and
+/// its generated and distinct states
+const READS: [(&str, &str, &str, i32, Option<(u64, u64)>); 6] = [
+    ("an ASSUME", "ASSUME F", "", 10, None),
+    (
+        "Init",
+        "Start == x = 0 /\\ F",
+        "INIT Start\nNEXT Next\n",
+        75,
+        Some((0, 0)),
+    ),
+    (
+        "Next",
+        "Step == x < 2 /\\ x' = x + 1 /\\ (x < 1 \\/ F)",
+        "INIT Init\nNEXT Step\n",
+        75,
+        Some((2, 2)),
+    ),
+    (
+        "an INVARIANT",
+        "Inv == x < 1 \\/ F",
+        "INVARIANT Inv\n",
+        76,
+        Some((2, 2)),
+    ),
+    (
+        "a CONSTRAINT",
+        "Bound == x < 1 \\/ F",
+        "CONSTRAINT Bound\n",
+        75,
+        Some((2, 1)),
+    ),
+    (
+        "a POSTCONDITION",
+        "Post == F",
+        "POSTCONDITION Post\n",
+        10,
+        Some((3, 3)),
+    ),
+];
+
+/// TLC's error for a field neither record has, or only the simulator's has, wherever it is
+/// read. A forced JIT leaves the reads of the search itself to the interpreter
+#[test]
+fn a_field_tlcs_records_lack_is_its_error_everywhere() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    for field in [
+        "TLCGet(\"stats\").traces",
+        "TLCGet(\"stats\").nope",
+        "Stats.nope",
+        "TLCGet(\"config\").depth",
+        "Config.nope",
+    ] {
+        for (place, defs, cfg, exit, counts) in READS {
+            let tla = format!(
+                "---- MODULE Lacks ----\nEXTENDS Naturals, TLC\nVARIABLE x\nStats == TLCGet(\"stats\")\nConfig == TLCGet(\"config\")\nF == {field} = 0\nInit == x = 0\nNext == x < 2 /\\ x' = x + 1\n{defs}\n====\n"
+            );
+            let steps = match cfg.contains("INIT") {
+                true => "",
+                false => "INIT Init\nNEXT Next\n",
+            };
+            let cfg = format!("{steps}{cfg}CHECK_DEADLOCK FALSE\n");
+            let (tla, cfg) = write_spec(dir.path(), "Lacks", &tla, &cfg);
+            for backend in ["interp", AUTO_COLD] {
+                let (code, v) = check(&tla, &cfg, backend, &[]);
+                let at = format!("{field} in {place} {backend}: {v}");
+                assert_eq!(code, Some(exit), "{at}");
+                let counted = (!totals(&v).is_null()).then(|| {
+                    let totals = totals(&v);
+                    (
+                        totals["generated"].as_u64().unwrap_or_default(),
+                        totals["distinct"].as_u64().unwrap_or_default(),
+                    )
+                });
+                assert_eq!(counted, counts, "{at}");
+                assert!(
+                    v.to_string()
+                        .contains("Attempted to select nonexistent field"),
+                    "{at}"
+                );
+            }
         }
     }
 }

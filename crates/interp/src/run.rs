@@ -482,6 +482,7 @@ fn begin<'run, C: RunGrant, T>(
             traces: plan.configured_traces,
             depth: plan.options.depth,
             completed: None,
+            seconds: None,
         }));
     let mode = match walk {
         Some(_) => StartupMode::RandomWalk,
@@ -629,6 +630,7 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         )?;
         context.completed =
             matches!(found.verdict, Verdict::Passed).then_some(found.stats.traces_completed);
+        context.seconds = Some(found.stats.seconds as u64);
         m.search.walk.set(Some(context));
         let stats = crate::Stats {
             init: found

@@ -218,3 +218,62 @@ fn a_simulation_count_of_zero_or_less_walks_one_behavior_a_worker() {
         }
     }
 }
+
+/// TLC (2026.12.05) under `-simulate num=2 -depth 3`: each statistic its simulator gives that no
+/// walk decides, which once stopped the check, and its error for one only its checkers have
+#[test]
+fn a_simulation_s_known_statistics_read_as_tlcs() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let d = dir.path();
+    for (i, (read, tlc_reads)) in [
+        ("TLCGet(\"stats\").traces", Some("2")),
+        ("TLCGet(\"stats\").duration \\in 0..60", Some("TRUE")),
+        ("TLCGet(\"stats\").worker", Some("0")),
+        ("TLCGet(\"stats\").distinct", Some("-1")),
+        ("TLCGet(\"stats\").distinctvalues", Some("-1")),
+        ("TLCGet(\"stats\").retries", Some("-1")),
+        ("TLCGet(\"duration\") \\in 0..60", Some("TRUE")),
+        ("TLCGet(\"diameter\")", Some("0")),
+        ("TLCGet(\"level\")", Some("0")),
+        ("TLCGet(\"stats\").queue", None),
+        ("TLCGet(\"stats\").initial", None),
+        ("TLCGet(\"stats\").diameter", None),
+        ("TLCGet(\"stats\").nope", None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("SimKnown{i}");
+        write_module(
+            d,
+            &name,
+            &format!(
+                "EXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nPost == PrintT(<<\"read\", {read}>>)"
+            ),
+        );
+        std::fs::write(
+            d.join(format!("{name}.cfg")),
+            "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
+        )
+        .unwrap();
+        for b in BACKENDS {
+            let (code, text) = simulate(d, b, &name, &[]);
+            let at = format!("{b} {read}: {text}");
+            match tlc_reads {
+                Some(value) => {
+                    assert_eq!(code, Some(0), "{at}");
+                    assert!(text.contains(&format!("<<\"read\", {value}>>")), "{at}");
+                    assert!(text.contains("The number of states generated: 7"), "{at}");
+                }
+                None => {
+                    assert_eq!(code, Some(10), "{at}");
+                    assert!(
+                        text.contains("Attempted to select nonexistent field")
+                            && !text.contains("<<\"read\""),
+                        "{at}"
+                    );
+                }
+            }
+        }
+    }
+}

@@ -119,6 +119,12 @@ impl JvmProperties {
         self.given.get(name).map(String::as_str)
     }
 
+    /// Whether the command line sets flag `name` to true, as Java's `Boolean.getBoolean` reads it
+    pub fn sets(&self, name: &str) -> bool {
+        self.get(name)
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+    }
+
     /// The properties in name order
     pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
         self.given.iter().map(|(n, v)| (n.as_str(), v.as_str()))

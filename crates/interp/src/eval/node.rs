@@ -425,9 +425,8 @@ impl<'p> Machine<'p> {
                 if let Some(key) = self.direct_tlc_get_key(r, env) {
                     let direct = match key {
                         "config" => Some(self.config_field(a.as_str())),
-                        "stats" if self.context().finalizer_slots().is_some() => {
-                            Some(self.stats_field(a.as_str()))
-                        }
+                        // the record shows its fields in the error for one it lacks
+                        "stats" => self.stats_field(a.as_str()).transpose(),
                         "spec" => Some(self.spec_field(a.as_str())),
                         _ => None,
                     };
@@ -579,8 +578,8 @@ impl<'p> Machine<'p> {
         }
     }
 
-    /// Unwraps a direct `TLCGet("config" | "stats" | "spec")` expression through nullary `LET`,
-    /// thunk, or argument bindings so `LET s == TLCGet("stats") IN s.diameter` reads modeled
+    /// Unwraps a direct `TLCGet("config" | "stats" | "spec")` expression through definitions
+    /// without parameters, thunks and argument bindings so `LET s == TLCGet("stats") IN s.diameter` reads modeled
     /// fields without materializing unmodeled fields like wall-clock duration
     fn direct_tlc_get_key(&self, mut e: &'p Expr, env: &Env<'p>) -> Option<&'static str> {
         let mut cur = env.clone();
@@ -598,6 +597,10 @@ impl<'p> Machine<'p> {
                         };
                     }
                     return None;
+                }
+                ExprKind::Call(id, args) if args.is_empty() => {
+                    e = &self.prog.hir.ops[*id].body;
+                    cur = None;
                 }
                 ExprKind::Local(s) => {
                     let (b, frame) = lookup(&cur, *s);
