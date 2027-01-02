@@ -29,10 +29,7 @@ impl<'t, C: Claim> Shapes<'t, C> {
                 let (lo, hi) = s.lo.zip(s.hi)?;
                 u64::try_from(hi.checked_sub(lo)?.checked_add(1)?).ok()
             }
-            Shape::Set { elem, .. } => {
-                let n = u32::try_from(self.count(*elem)?).ok()?;
-                1u64.checked_shl(n).filter(|_| n < 63)
-            }
+            Shape::Set { elem, card } => subsets(self.count(*elem)?, *card),
             Shape::Tuple(xs) => self.product(xs.iter().copied()),
             Shape::Records(rows) => rows.iter().try_fold(0u64, |n, r| {
                 n.checked_add(self.product(r.0.iter().map(|(_, s)| *s))?)
@@ -53,6 +50,26 @@ impl<'t, C: Claim> Shapes<'t, C> {
         parts
             .into_iter()
             .try_fold(1u64, |n, p| n.checked_mul(self.count(p)?))
+    }
+
+    /// The sets of at most `most` of `members`
+    fn up_to(&self, members: &[CanonValue], most: usize) -> Option<Vec<CanonValue>> {
+        let mut out = vec![self.tree.set(Vec::new()).ok()?];
+        // the picks of one size, each by the places of its members, and then of the next
+        let mut picks: Vec<Vec<usize>> = vec![Vec::new()];
+        for _ in 0..most {
+            picks = (picks.iter())
+                .flat_map(|pick| {
+                    let from = pick.last().map_or(0, |last| last + 1);
+                    (from..members.len()).map(move |i| [&pick[..], &[i]].concat())
+                })
+                .collect();
+            for pick in &picks {
+                let set = pick.iter().map(|i| members[*i].clone()).collect();
+                out.push(self.tree.set(set).ok()?);
+            }
+        }
+        Some(out)
     }
 
     /// Every value of `id`, none past `limit` of them
@@ -87,9 +104,18 @@ impl<'t, C: Claim> Shapes<'t, C> {
                     .map(|i| i32::try_from(i).ok().map(|i| self.tree.int(i)))
                     .collect()
             }
-            Shape::Set { elem, .. } => {
+            Shape::Set { card: Some(0), .. } => Some(vec![self.tree.set(Vec::new()).ok()?]),
+            Shape::Set { elem, card } => {
                 let all = self.tree.set(self.list(*elem, limit)?).ok()?;
-                let sets = canon::subset::<_, OpError>(self.tree, &all).ok()?;
+                let Node::Set(members) = all.node() else {
+                    return None;
+                };
+                let sets = match card.and_then(|n| usize::try_from(n).ok()) {
+                    Some(most) if most < members.len() => {
+                        self.tree.set(self.up_to(members, most)?).ok()?
+                    }
+                    _ => canon::subset::<_, OpError>(self.tree, &all).ok()?,
+                };
                 match sets.node() {
                     Node::Set(xs) => Some(xs.to_vec()),
                     _ => None,
@@ -260,4 +286,19 @@ pub(super) fn has_mixed_seq_lens(vs: &[CanonValue]) -> bool {
         }
     }
     false
+}
+
+/// How many sets of at most `most` members `n` values make, all their sets where nothing bounds
+/// the members
+fn subsets(n: u64, most: Option<u32>) -> Option<u64> {
+    let most = most.map(u64::from).filter(|most| *most < n);
+    let Some(most) = most else {
+        return 1u64.checked_shl(u32::try_from(n).ok()?).filter(|_| n < 63);
+    };
+    let (mut all, mut picks) = (1u64, 1u64);
+    for i in 0..most {
+        picks = picks.checked_mul(n - i)? / (i + 1);
+        all = all.checked_add(picks)?;
+    }
+    Some(all)
 }

@@ -645,6 +645,31 @@ mod tests {
     }
 
     #[test]
+    fn a_shape_lists_no_set_past_its_most_members() {
+        let tree = test_tree();
+        let mut s: Shapes<'_> = Shapes::new(&tree);
+        for n in 0..7 {
+            let of = s.int(Span::new(1, n));
+            let every = s.set(of, None);
+            let all = s.list(every, 64).unwrap();
+            assert_eq!(all.len(), 1 << n);
+            for most in 0..8 {
+                let some = s.set(of, Some(most));
+                let few: Vec<CanonValue> = (all.iter())
+                    .filter(|v| matches!(v.node(), Node::Set(xs) if xs.len() <= most as usize))
+                    .cloned()
+                    .collect();
+                assert_eq!(s.count(some), u64::try_from(few.len()).ok(), "{n} {most}");
+                assert_eq!(s.list(some, 64), Some(few), "{n} {most}");
+            }
+        }
+        let pairs = s.int(Span::new(1, 4000));
+        let pairs = s.set(pairs, Some(2));
+        assert_eq!(s.count(pairs), Some(1 + 4000 + 4000 * 3999 / 2));
+        assert_eq!(s.list(pairs, 4096), None);
+    }
+
+    #[test]
     fn atoms_apply_update_and_builtins_preserve_compact_shapes() {
         let tree = test_tree();
         let mut s: Shapes<'_> = Shapes::new(&tree);
