@@ -221,7 +221,7 @@ impl<'a> Spec<'a> {
         st: &St,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
-        let domains = self.bound_domains(c, self.target, st)?;
+        let domains = self.bound_domains((c.binds, &c.env), self.target, st)?;
         if let [b] = c.binds {
             let domain = domains.into_iter().flatten().next();
             let domain = domain.expect("one bound has one domain");

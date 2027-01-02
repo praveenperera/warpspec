@@ -60,7 +60,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use outcome::{admission, decline, too_large, unsupported};
-use product::kept_domains;
+use product::startup_domains;
 use sites::Raising;
 use undo::{Changes, Trial};
 use varying::ModelTypes;
@@ -347,7 +347,7 @@ pub(crate) struct Spec<'a> {
     intermediate: Option<St<'a>>,
     /// The most elements an `Append` or `\o` so far gives, as [`Registers::joined`] counts them
     joined: u32,
-    /// The domains startup kept ([`kept_domains`])
+    /// The domains startup kept ([`startup_domains`])
     kept_domains: HashMap<ExprId, CanonValue>,
     /// Deterministic allocator of lexical frame identifiers for this specialization run
     frames: env::FrameAlloc,
@@ -450,7 +450,7 @@ impl<'a> Spec<'a> {
             primed_reads: Vec::new(),
             names: vec![Vec::new()],
             joined: 0,
-            kept_domains: kept_domains(input),
+            kept_domains: startup_domains(input),
             levels: Vec::new(),
             entries: entries::LazyListings::default(),
             guards: 0,

@@ -273,30 +273,18 @@ impl RecursionPlans {
     }
 }
 
-/// The one domain TLC keeps for the recursive function `owner`, which every application is
-/// tested against
-pub(crate) fn kept_domain(input: &CompilerInput<'_>, owner: OpId) -> Option<CanonValue> {
-    match input.startup.rec_doms.get(owner.index())? {
-        Some(sets) => match sets.as_slice() {
-            [Ok(s)] => Some(s.clone()),
-            _ => None,
-        },
-        None => {
-            let op = &input.program.ops[owner];
-            let ExprKind::FuncCons(binds, _) = &op.body.kind else {
-                return None;
-            };
-            match binds.as_slice() {
-                [b] if b.n == 1
-                    && !b.tuple
-                    && op.startup.keeps_domain()
-                    && op.params.is_empty() =>
-                {
-                    constant(input, &b.set)
-                }
-                _ => None,
-            }
+/// The domain TLC keeps for each bound of the recursive function `owner`, which every application
+/// is tested against
+pub(crate) fn kept_domains(input: &CompilerInput<'_>, owner: OpId) -> Option<Vec<CanonValue>> {
+    if let Some(sets) = input.startup.rec_doms.get(owner.index())? {
+        return sets.iter().map(|s| s.as_ref().ok().cloned()).collect();
+    }
+    let op = &input.program.ops[owner];
+    match &op.body.kind {
+        ExprKind::FuncCons(binds, _) if op.startup.keeps_domain() && op.params.is_empty() => {
+            binds.iter().map(|b| constant(input, &b.set)).collect()
         }
+        _ => None,
     }
 }
 

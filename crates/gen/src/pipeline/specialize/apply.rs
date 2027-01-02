@@ -13,14 +13,15 @@
 use crate::pipeline::DeclineRule;
 use warpspec_abi::FaultCause;
 use warpspec_sema::evaluation::FunctionTarget;
-use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind, OpDef, OpId};
+use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind, OpId};
 use warpspec_sema::startup::Definition;
 
+use super::entries::Evaluated;
 use super::env::{Bound, Callable, Env, lookup};
 use super::sets::{SetVal, TupleWidth};
 use super::value::Demand;
 use super::{Halt, MAX_UNFOLD, R, Spec, St, static_bool, unsupported};
-use crate::pipeline::analysis::{Held, LoopShape, RecursionPlan, kept, kept_domain};
+use crate::pipeline::analysis::{Held, LoopShape, RecursionPlan, kept};
 use crate::pipeline::core_ir::{ArenaOp, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Sort};
 use crate::pipeline::types::DeclineReason;
 
@@ -202,22 +203,23 @@ impl<'a> Spec<'a> {
         None
     }
 
-    /// The domain of each bound of `c`, none where a name shares the set of the one before it
+    /// The domain of each of `binds`, written in `env`, none where a name shares the set of the
+    /// one before it
     pub(super) fn bound_domains(
         &mut self,
-        c: &Constructor<'a>,
+        (binds, env): (&'a [Bind], &Env<'a>),
         target: FunctionTarget,
         st: &St,
     ) -> R<Vec<Option<SetVal<'a>>>> {
-        let mut domains = Vec::with_capacity(c.binds.len());
-        for b in c.binds {
+        let mut domains = Vec::with_capacity(binds.len());
+        for b in binds {
             if b.shares_set && !domains.is_empty() {
                 domains.push(None);
                 continue;
             }
             domains.push(Some(match self.kept_domains.get(&b.set.id()) {
                 Some(kept) => SetVal::Value(CoreVal::Static(kept.clone())),
-                None => self.with_target(target, |s| s.set_val(&b.set, &c.env, st))?,
+                None => self.with_target(target, |s| s.set_val(&b.set, env, st))?,
             }));
         }
         Ok(domains)
@@ -234,7 +236,7 @@ impl<'a> Spec<'a> {
         st: &St,
         id: Option<ExprId>,
     ) -> R<Entry<'a>> {
-        let mut domains = self.bound_domains(&c, target, st)?;
+        let domains = self.bound_domains((c.binds, &c.env), target, st)?;
         let key = self.key(args, env, st, id)?;
         let key = if let [arg] = args
             && (c.recursive || (c.anew && target == FunctionTarget::KeepLazy))
@@ -243,38 +245,8 @@ impl<'a> Spec<'a> {
         } else {
             key.value.into()
         };
-        let mut last = None;
-        let mut inner = c.env.clone();
-        if let [b] = c.binds {
-            let domain = domains.pop().flatten().expect("one bound has one domain");
-            self.in_domain(key.value.clone(), &domain, st, id)?;
-            let slots = if b.tuple {
-                self.bind_tuple(&key.value, b.n as usize, TupleUse::SingleFormal, id)?
-            } else {
-                vec![Bound::Val(key.clone())]
-            };
-            inner = self.push_env(&inner, slots);
-        } else {
-            let usage = match self.held(&c, id) {
-                Held::Unbuilt => TupleUse::FirstParts,
-                Held::Built => TupleUse::WholeKey,
-                Held::Either => TupleUse::Unsettled,
-            };
-            self.check_tuple_width(&key.value, c.binds.len(), usage, id)?;
-            let mut parts = Vec::with_capacity(c.binds.len());
-            for (i, domain) in domains.into_iter().enumerate() {
-                let at = self.int(i + 1)?;
-                let part = self.apply(key.value.clone(), at, id)?;
-                last = domain.or(last);
-                let domain = last.as_ref().expect("the first bound has a domain");
-                self.in_domain(part.clone(), domain, st, id)?;
-                parts.push(part);
-            }
-            for (b, part) in c.binds.iter().zip(parts) {
-                let slots = self.bind_member(b, part, TupleWidth::Exact, id)?;
-                inner = self.push_env(&inner, slots);
-            }
-        }
+        let held = self.held(&c, id);
+        let formals = self.formals(c.binds, domains, &key, held, st, id)?;
         if let Some(body) = c.checked_result() {
             return Ok(Entry {
                 body,
@@ -282,15 +254,57 @@ impl<'a> Spec<'a> {
                 plan: c.plan,
             });
         }
+        let env = (formals.into_iter()).fold(c.env, |env, slots| self.push_env(&env, slots));
         Ok(Entry {
             body: c.body,
-            env: inner,
+            env,
             plan: c.plan,
         })
     }
 
-    /// The entry `body` of the recursive function `owner` at `key`, tested against the one
-    /// domain startup kept
+    /// The names `binds` gives the parts of `key`, each tested against its one of `domains`, for a
+    /// function TLC holds as `held`
+    fn formals(
+        &mut self,
+        binds: &'a [Bind],
+        mut domains: Vec<Option<SetVal<'a>>>,
+        key: &Evaluated,
+        held: Held,
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<Vec<Vec<Bound<'a>>>> {
+        if let [b] = binds {
+            let domain = domains.pop().flatten().expect("one bound has one domain");
+            self.in_domain(key.value.clone(), &domain, st, id)?;
+            return Ok(vec![if b.tuple {
+                self.bind_tuple(&key.value, b.n as usize, TupleUse::SingleFormal, id)?
+            } else {
+                vec![Bound::Val(key.clone())]
+            }]);
+        }
+        let usage = match held {
+            Held::Unbuilt => TupleUse::FirstParts,
+            Held::Built => TupleUse::WholeKey,
+            Held::Either => TupleUse::Unsettled,
+        };
+        self.check_tuple_width(&key.value, binds.len(), usage, id)?;
+        let mut last = None;
+        let mut parts = Vec::with_capacity(binds.len());
+        for (i, domain) in domains.into_iter().enumerate() {
+            let at = self.int(i + 1)?;
+            let part = self.apply(key.value.clone(), at, id)?;
+            last = domain.or(last);
+            let domain = last.as_ref().expect("the first bound has a domain");
+            self.in_domain(part.clone(), domain, st, id)?;
+            parts.push(part);
+        }
+        (binds.iter().zip(parts))
+            .map(|(b, part)| self.bind_member(b, part, TupleWidth::Exact, id))
+            .collect()
+    }
+
+    /// The entry `body` of the recursive function `owner` at `key`, tested against the
+    /// domains startup kept
     pub(super) fn kept_entry(
         &mut self,
         (op, owner): (OpId, OpId),
@@ -300,33 +314,30 @@ impl<'a> Spec<'a> {
         st: &St,
         id: Option<ExprId>,
     ) -> R<Entry<'a>> {
-        // TLC evaluates the domain once for every call the function makes to itself
-        let domain = match kept_domain(self.input, owner) {
-            Some(domain) => SetVal::Value(CoreVal::Static(domain)),
-            None => match &self.input.program.ops[owner] {
-                OpDef {
-                    params,
-                    constant: true,
-                    body:
-                        Expr {
-                            kind: ExprKind::FuncCons(binds, _),
-                            ..
-                        },
-                    ..
-                } if params.is_empty() && binds.len() == 1 && !binds[0].tuple => {
-                    self.set_val(&binds[0].set, &None, st)?
-                }
-                _ => {
-                    return unsupported(
-                        DeclineRule::UnsupportedSyntax,
-                        "a recursive function without one constant domain",
-                    );
-                }
-            },
+        let def = &self.input.program.ops[owner];
+        let ExprKind::FuncCons(binds, _) = &def.body.kind else {
+            return unsupported(
+                DeclineRule::UnsupportedSyntax,
+                "a recursive function without a constructor",
+            );
         };
+        // TLC evaluates the domains once for every call the function makes to itself
+        let once = def.constant && def.params.is_empty();
+        if !once
+            && !binds
+                .iter()
+                .all(|b| self.kept_domains.contains_key(&b.set.id()))
+        {
+            return unsupported(
+                DeclineRule::UnsupportedSyntax,
+                "a recursive function without constant domains",
+            );
+        }
+        let domains = self.bound_domains((binds, &None), self.target, st)?;
         let evaluated = self.evaluated(key, env, st, Demand::Value)?;
         let key = self.bound_key(evaluated, key, env, st);
-        self.in_domain(key.value.clone(), &domain, st, id)?;
+        let held = self.facts.held_functions.at(owner, id);
+        self.formals(binds, domains, &key, held, st, id)?;
         Ok(Entry {
             body,
             env: self.push_env(&None, vec![Bound::Val(key)]),

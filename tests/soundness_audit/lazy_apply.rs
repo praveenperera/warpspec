@@ -2426,6 +2426,49 @@ fn a_long_key_of_a_kept_recursive_function_asks_whether_any_use_reads_it_whole()
     }
 }
 
+/// A definition with several bounds that calls itself compiles as one with a single bound does:
+/// startup keeps the domain of each bound, and each part of a key is tested against its own.
+/// TLC 2026.11.28 gives each answer
+#[test]
+fn a_recursive_function_of_several_bounds_compiles() {
+    let choose = |n: u32| {
+        format!(
+            r"B[n, k \in 0..{n}] == IF k = 0 THEN 1 ELSE IF n = 0 THEN 0 ELSE B[n - 1, k - 1] + B[n - 1, k]"
+        )
+    };
+    let dir = tempfile::tempdir().expect("temp dir");
+    let pass = Answer::passed((4, 4, 4));
+    let trace: Vec<_> = (0..4).map(|x| json!({"x": x.to_string()})).collect();
+    let outside = Answer::invariant_error(76, "Inv", (4, 4, 4), &trace);
+    for (name, defs, inv, want) in [
+        ("BoundsShared", choose(4), "B[4, x] = <<1, 4, 6, 4>>[x + 1]", pass),
+        ("BoundsKey", choose(4), "B[<<4, x>>] = <<1, 4, 6, 4>>[x + 1]", pass),
+        ("BoundsOutside", choose(2), "B[2, x] > 0", outside),
+        (
+            "BoundsThree",
+            r"T[a, b \in 0..2, c \in {0, 1}] == IF a = 0 THEN b + c ELSE T[a - 1, b, 1 - c] + 1".into(),
+            "T[2, x % 3, 1] = (x % 3) + 3",
+            pass,
+        ),
+        (
+            "BoundsPattern",
+            r"G[<<a, b>> \in (0..3) \X (0..3)] == IF a = 0 THEN b ELSE G[<<a - 1, b>>] + 1".into(),
+            "G[<<x, 2>>] = x + 2",
+            pass,
+        ),
+        (
+            "BoundsTuple",
+            r"H[a \in 0..3, t \in {<<1, 2>>, <<2, 1>>}] == IF a = 0 THEN t[1] ELSE H[a - 1, t] + t[2]".into(),
+            "H[x, <<1, 2>>] = 1 + 2 * x",
+            pass,
+        ),
+    ] {
+        let inv = format!(r"x \in 0..3 /\ {inv}");
+        let tla = shared_model(name, &defs, "x = 0", r"x < 3 /\ x' = x + 1", &inv);
+        check_function(dir.path(), name, &tla, want);
+    }
+}
+
 /// TLC evaluates a failed check again with a tool that copies each unbuilt function an expression
 /// gives (`CallStackTool.eval`), so `f = f` builds a copy and `f` itself takes the long key. The
 /// error does not come back, and TLC exits 255 with the counts of that second pass. A function the

@@ -47,7 +47,7 @@ pub(crate) use self::forms::{
 };
 pub(crate) use self::held::{Held, HeldFunctions, KeptFunctions};
 pub use self::infer::BoundProof;
-pub(crate) use self::recursion::{LoopShape, RecursionPlan, RecursionPlans, Shrink, kept_domain};
+pub(crate) use self::recursion::{LoopShape, RecursionPlan, RecursionPlans, Shrink, kept_domains};
 use self::search::PreparedPlan;
 pub(super) use self::search::{Capture, Scoped, SearchPlan};
 use self::shape::{Guessed, GuessedShape};

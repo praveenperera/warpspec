@@ -7,23 +7,22 @@ use warpspec_sema::hir::{Expr, ExprId, ExprKind};
 use warpspec_sema::startup::CompilerInput;
 use warpspec_value::canon::{CanonValue, Node};
 
-use super::super::analysis::kept_domain;
+use super::super::analysis::kept_domains;
 use super::super::core_ir::{Action, Domain, Generated, IterPlan, Judge, LoopPlan};
 use super::super::types::CoreVal;
 use super::roots::InitTest;
 use super::{Binding, Mode, R, Spec, St, value};
 
-/// The domain startup kept of each recursive function, by the set expression it evaluated. TLC
-/// never evaluates that expression again
-pub(super) fn kept_domains(input: &CompilerInput<'_>) -> HashMap<ExprId, CanonValue> {
+/// The domains startup kept of each recursive function, by the set expressions it evaluated. TLC
+/// never evaluates those expressions again
+pub(super) fn startup_domains(input: &CompilerInput<'_>) -> HashMap<ExprId, CanonValue> {
     let mut kept = HashMap::new();
     for (id, op) in input.program.ops.iter() {
         if op.rec_fn
             && let ExprKind::FuncCons(binds, _) = &op.body.kind
-            && let [b] = binds.as_slice()
-            && let Some(domain) = kept_domain(input, id)
+            && let Some(domains) = kept_domains(input, id)
         {
-            kept.insert(b.set.id(), domain);
+            kept.extend(binds.iter().map(|b| b.set.id()).zip(domains));
         }
     }
     kept
