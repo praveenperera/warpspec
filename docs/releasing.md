@@ -1,6 +1,6 @@
 # Releasing
 
-Pushing a `v*` tag starts the [release workflow](../.github/workflows/release.yml). It checks the package versions and tests the generator, then creates a draft using the tag’s entry in `CHANGELOG.md`. It uploads five archives, their checksums and both install scripts. After the soundness audit and release record pass, it uploads `SHA256SUMS.txt`, publishes the GitHub release, then publishes to [npm](../npm/README.md) and crates.io.
+Pushing a `v*` tag starts the [release workflow](../.github/workflows/release.yml). It checks the package versions and tests the generator, then creates a draft using the tag’s entry in `CHANGELOG.md`. It uploads five archives, their checksums and both install scripts. After the soundness audit, the checks that every answer and test of the previous release is kept, and the release record pass, it uploads `SHA256SUMS.txt`, publishes the GitHub release, then publishes to [npm](../npm/README.md) and crates.io.
 
 The Linux x86-64 build runs with read access. A GitHub runner checks the SHA-256
 checksum and attaches the archive to the draft before release verification.

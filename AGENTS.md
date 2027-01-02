@@ -139,8 +139,10 @@ Classify every TLC difference before changing code or test expectations:
   that commit, or close and reopen the pull request if it is already pushed. Merge when
   `ci-required` passes and its summary says the full batch ran. Nothing in GitHub enforces
   this, and a focused plan does not run every test.
-- Keep every answer and test of the previous release. CI runs `cargo xtask verify kept-answers`
-  and `cargo xtask verify kept-tests` (`xtask/README.md`, "Kept answers and tests"). When one
+- Keep every answer and test of the previous release (`xtask/README.md`, "Kept answers and
+  tests"). `cargo xtask verify kept-tests check` and `kept-answers history` run on pull requests,
+  nightly and for a release. `cargo xtask verify kept-answers check` runs only nightly and for a
+  release, so run it before merging a change that can lose an answer. When one
   fails, restore the answer or the test. Add an entry only after checking that the tests it
   names cover the same behavior, and never edit a recorded answer to match WarpSpec.
 - Before pushing, run `just pre-push` (formatting, clippy, architecture, internal-ID and script
