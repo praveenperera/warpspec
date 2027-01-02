@@ -1,10 +1,33 @@
-WORKING
+READY: 5efbb10b09567c225d9e850b0d3bd073ae7d65a3
 Mode: 1 "permissionMode":"auto"
 
-Taken over at `5efbb10b09567c225d9e850b0d3bd073ae7d65a3` by a new session. Clone, push, Rust 1.100.1, TLC
-(built from `faafd17` with Java 21, CommunityModules by its pinned digest) and the v0.4.0 binary
-(digest checked) all work. 60 GB disk free. The integration sweep and remaining checks below are being run now;
-a READY line follows once the quick ones pass.
+**Ready to merge: items 1 to 7 of the brief.** No code is pending. The long sweeps below go on after
+the merge, on this same commit.
+
+Checked by this session on `5efbb10`:
+
+- TLC (`faafd17`) against this branch, six modes each (`interp`, `auto`, forced `jit`, `--compact`,
+  `--spill`, both together): `PostLasso`, `PostLassoUnfair`, `SimWalkStats`, `SimWorkerActual`,
+  `SubsetFingerprint`, `InvInit`, `PropInit`, `InvLater`, `PropLater`, and six new lassos (stuttering
+  end, back edge to the first and to a middle state, actions with arguments). Exit code, totals,
+  depth, trace and printed lines are equal in all 90 rows.
+- `cargo fmt --check` (workspace, `xtask`, `fetch-corpus`); every clippy command of `ci.yml` with
+  `-D warnings`; `cargo xtask check-arch`; `cargo xtask check-internal-ids`: all pass.
+- All suites of `warpspec-abi`, `warpspec-interp`, `warpspec-sema`, `warpspec-syntax` and
+  `warpspec-tlc-value` pass, those that read `corpus/` included (`cargo fetch-corpus` works here).
+  So does the unit test of `b57cfee`, which had never been compiled.
+- Audit: `unlistable_successor` (7), `lasso_recovery` (4) and the first 3 of `sim_stats` pass. That
+  includes the two tests the handover named as open.
+
+Still running: the other audit modules listed under "Remaining steps", `warpspec-gen`,
+`warpspec-host`, `xtask`, and the root suites.
+
+For the release owner: five models answer by default but stop under a forced `--cpu-backend jit`,
+where v0.4.0 answered (table "Forced `--cpu-backend jit` against v0.4.0"). They are not accepted
+losses. `results/release-inventory.json` needs a refresh.
+
+The rest of this file is the earlier session's report; where it says "never run", the list above
+is newer.
 
 # Default checks that must answer again
 
