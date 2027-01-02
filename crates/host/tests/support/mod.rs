@@ -21,7 +21,7 @@ use warpspec_abi::wire::claim::{
     SuccessorCheck,
 };
 use warpspec_host::generated::{Models, Registry, Spec};
-use warpspec_host::{EXIT_REQUEST_ENV, WithModel};
+use warpspec_host::{EXIT_MODEL_ENV, EXIT_REQUEST_ENV, WithModel};
 
 /// A checkpoint at this depth or deeper pauses the run, as SIGINT would
 pub const PAUSE_AT: &str = "TLAGPU_PAUSE_AT_DEPTH";
@@ -116,6 +116,7 @@ impl Job {
         cmd.args(&self.flags)
             .env_remove(PAUSE_AT)
             .env(EXIT_REQUEST_ENV, serde_json::to_string(&self.request).expect("a request"))
+            .env(EXIT_MODEL_ENV, self.request.installed_model())
             .envs(self.env.iter().map(|(k, v)| (k, v)))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

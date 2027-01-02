@@ -6,12 +6,26 @@
 //! a new model recompiles the model and the drivers' instances for it, not the library
 
 #[cfg(not(feature = "sweep"))]
-use warpspec_host::generated::Models;
+use warpspec_host::generated::{self, Registry, WithModel};
 #[cfg(feature = "sweep")]
 use warpspec_host::models;
 
 #[cfg(feature = "sweep")]
 include!(env!("TLA_SWEEP_MODELS"));
+
+/// The repository's models. A request names an installed model by its name and artifact, and
+/// these answer for any artifact
+#[cfg(not(feature = "sweep"))]
+struct Models;
+
+#[cfg(not(feature = "sweep"))]
+impl Registry for Models {
+    const NAMES: &'static [&'static str] = generated::Models::NAMES;
+
+    fn with<F: WithModel>(name: &str, f: F) -> warpspec_host::ModelResult<F::Out> {
+        generated::Models::with(name.split_once(':').map_or(name, |(model, _)| model), f)
+    }
+}
 
 fn main() -> warpspec_host::ModelResult<()> {
     warpspec_host::main::<Models>()
