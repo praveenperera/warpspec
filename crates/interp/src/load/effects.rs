@@ -3,7 +3,8 @@
 
 use std::collections::BTreeSet;
 
-use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, JavaNative, OpDef, OpId, VarId};
+use warpspec_sema::builtin::Uses;
+use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, OpDef, OpId, VarId};
 use warpspec_syntax::lower;
 
 use crate::reach::{ActiveCode, callee, mentions, ops_reach};
@@ -37,12 +38,9 @@ pub(super) fn op_repeat_shows(
     makes_strings: &[bool],
 ) -> Vec<bool> {
     let ops = active.ops();
-    let changes_files = active.bodies().any(|e| {
-        mentions(
-            e,
-            |node| matches!(&node.kind, ExprKind::Builtin(bi, _) if is_writer_bi(bi)),
-        )
-    });
+    let changes_files = active
+        .bodies()
+        .any(|e| mentions(e, |node| is_builtin(node, is_writer_bi)));
     let mut shows = ops_reaching(ops, |bi| match bi {
         // without -seed, TLC seeds RandomElement at random per run, so discarding an extra
         // draw for an extending module is unobservable unless it also makes strings whose
@@ -148,25 +146,23 @@ pub(super) fn makes_strings_bi(bi: &BuiltinId, interner: &Interner) -> bool {
 
 /// Whether `bi` draws at random
 pub(super) fn is_draw_bi(bi: &BuiltinId) -> bool {
-    matches!(bi, BuiltinId::RandomElement) || is_random_subset(bi)
+    bi.facts().uses().any_of(Uses::DRAWS)
 }
 
+/// Whether `bi` is one of the draws of the Randomization module
 pub(super) fn is_random_subset(bi: &BuiltinId) -> bool {
-    matches!(
-        bi,
-        BuiltinId::Java(
-            JavaNative::RandomSubset | JavaNative::RandomSetOfSubsets | JavaNative::RandomSubsetSet
-        )
-    )
+    matches!(bi, BuiltinId::Java(_)) && is_draw_bi(bi)
+}
+
+/// Whether `e` itself applies a builtin `leaf` picks
+fn is_builtin(e: &Expr, leaf: impl Fn(&BuiltinId) -> bool) -> bool {
+    matches!(&e.kind, ExprKind::Builtin(bi, _) if leaf(bi))
 }
 
 /// Which operators reach a builtin `leaf` picks when evaluated, directly or through an
 /// operator they call or pass on
 pub(super) fn ops_reaching(ops: &[OpDef], leaf: impl Fn(&BuiltinId) -> bool + Copy) -> Vec<bool> {
-    ops_reaching_expr(
-        ops,
-        |e| matches!(&e.kind, ExprKind::Builtin(bi, _) if leaf(bi)),
-    )
+    ops_reaching_expr(ops, |e| is_builtin(e, leaf))
 }
 
 /// Whether `e` reaches a builtin `leaf` picks, or an operator `hit` marks
@@ -175,9 +171,5 @@ pub(super) fn expr_reaches(
     hit: &[bool],
     leaf: impl Fn(&BuiltinId) -> bool + Copy,
 ) -> bool {
-    reaches_expr(
-        e,
-        hit,
-        |e| matches!(&e.kind, ExprKind::Builtin(bi, _) if leaf(bi)),
-    )
+    reaches_expr(e, hit, |e| is_builtin(e, leaf))
 }
