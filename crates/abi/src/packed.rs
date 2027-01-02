@@ -437,6 +437,9 @@ impl<S: core::fmt::Display> core::fmt::Display for InvFailure<S> {
     }
 }
 
+/// The bit no invariant or pruned-state failure code sets
+const CODE_RESERVED: u32 = 1 << 31;
+
 /// Flag masks describing how a model encodes invariant and pruned-state failure codes.
 ///
 /// Current models always use [`Self::CANONICAL`]; metadata parsed from older generators may
@@ -475,7 +478,7 @@ impl PrunedCodes {
     /// Decodes a nonzero invariant failure, rejecting pruned flags and misplaced traps.
     #[inline]
     pub const fn decode_inv(self, code: u32) -> Option<DecodedInvCode> {
-        if code & (self.property | self.truncated) != 0 {
+        if code & (self.property | self.truncated | CODE_RESERVED) != 0 {
             return None;
         }
         let mask = self.trap_mask();
@@ -512,7 +515,7 @@ impl PrunedCodes {
             return Some(DecodedPrunedCode::Truncated);
         }
         if code & self.property != 0 {
-            if code & self.truncated != 0 {
+            if code & (self.truncated | CODE_RESERVED) != 0 {
                 return None;
             }
             let trap_mask = self.trap_mask();

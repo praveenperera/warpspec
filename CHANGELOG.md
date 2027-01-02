@@ -14,6 +14,7 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 - `warpspec upgrade --version`, the install scripts and the GitHub Action refuse releases before v0.3.0, which ran a separate `tla-gpu-gen`. `upgrade --remove-legacy-gen` is gone; delete a leftover `tla-gpu-gen` by hand.
 - `--dump-dot` under an `ALIAS` stops with exit 1. It wrote the variables where TLC labels each state with the `ALIAS`.
 - `WARPSPEC_LIVE_SPILL_RAM` stops a temporal check that only the interpreter can run, instead of being ignored.
+- Model libraries loaded with the runner's `gen-cpu-bfs --lib PATH` use model ABI version 21, and versions 1 to 17 still load. A library that prunes states under a `CONSTRAINT` without the `pruned` table no longer gets a verdict when it has invariants or properties to check on them, because nothing says it made those checks. Neither does a version 7 to 17 library with an `intern` table whose code raises an error, because nothing says the error is TLC's. A library of an older version also gets no verdict where that version leaves out an order the run needs: before version 3, when computing a successor fails; before version 12, when a breadth-first search checks initial states and Init prints or writes registers, or when an initial state fails and the `CONSTRAINT` prunes others. A library before version 21 that prints gets no verdict for a violation whose trace TLC rebuilds, because TLC prints again then and the library does not say what.
 
 ### Compiler and backends
 

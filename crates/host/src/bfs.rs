@@ -23,7 +23,7 @@ use crate::storage::{BucketCount, Storage, Table, default_ram};
 use crate::fair::LiveEngine;
 use crate::generated::{
     Cause, Cutoff, GenArgs, InitEffects, LevelCut, Narrow, RUNTIME_OPERATORS, RaisedOn, ReplayArgs, Spec, Stopped, Wide, WithModel,
-    exploring_again, fp128_refused, init_error, parse_inv_failure, peak_rss, rt_begin, summary, traced, unknown_totals,
+    admit, exploring_again, fp128_refused, init_error, parse_inv_failure, peak_rss, rt_begin, summary, traced, unknown_totals,
     view_liveness_ok,
 };
 use crate::init_order::{Gate, stop_first};
@@ -171,7 +171,6 @@ impl CpuBfs<'_> {
 
     /// Searches the model, checking `properties`
     fn search<P: Spec>(&self, storage: &Storage, properties: Properties) -> Result<Value> {
-        P::ordered_support()?;
         let start = Instant::now();
         let mut seen = Discoveries::<P>::new(storage)?;
         seen.checkpoint = Session::open::<P>(self.ck, self.args.deadlock::<P>(), self.args.fp128)?;
@@ -335,7 +334,7 @@ fn answer<P: Spec>(seen: &mut Discoveries<P>, args: &GenArgs, storage: &Storage,
         search: Search::Bfs,
     };
     let exit = search::run_sized(seen, &request, storage, properties, InitEvidence::AllowOmittedPruned, None)?;
-    Ok(ExitClaim::new(request, exit)?)
+    admit::<P>(request, exit)
 }
 
 /// Which PROPERTY failure stopped the search
@@ -591,7 +590,6 @@ pub(crate) mod test_support {
         GenArgs {
             model: Some(model.into()),
             lib: None,
-            installed: false,
             inline: false,
             skip_liveness: false,
             no_deadlock: false,

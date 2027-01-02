@@ -5,8 +5,9 @@ use super::*;
 pub(super) fn admit(
     request: &Request,
     outcome: &SearchExit,
+    naming: Naming,
 ) -> ResultOf<(ClosingTotals, HistoryIndex)> {
-    let mut context = AdmissionContext::new(request);
+    let mut context = AdmissionContext::new(request, naming);
     let totals = context.exit(outcome)?;
     Ok((totals, context.index))
 }
@@ -195,13 +196,16 @@ impl Admission {
 }
 
 impl<'a> AdmissionContext<'a> {
-    fn new(request: &'a Request) -> Self {
+    fn new(request: &'a Request, naming: Naming) -> Self {
         Self {
             request,
             mode: request.search.mode(),
             names: HashMap::new(),
             graph: Graph::default(),
-            index: HistoryIndex::default(),
+            index: HistoryIndex {
+                naming,
+                ..HistoryIndex::default()
+            },
         }
     }
     fn name(&mut self, list: List, check: &'a Check) -> ResultOf<()> {
@@ -1355,7 +1359,7 @@ mod tests {
                 }),
             },
         };
-        let mut context = AdmissionContext::new(&request);
+        let mut context = AdmissionContext::new(&request, Naming::Named);
         assert_eq!(
             context.simulation(&exit, &walk).unwrap(),
             ClosingTotals::Unavailable

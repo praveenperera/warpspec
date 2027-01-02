@@ -1,10 +1,10 @@
-//! A lowered model for the CPU host drivers' model ABI (host/src/model_abi.rs), which the
-//! Cranelift JIT compiles in-process from the IR, so checking it runs no rustc
+//! A lowered model for the CPU host drivers (`warpspec_host::compiled`), which the Cranelift
+//! JIT compiles in-process from the IR, so checking it runs no rustc
 //!
 //! [`lower_cpu_module`] packages the typed module and gives the IR with the metadata the drivers
 //! need, or the blocker that sends the model to the rustc runner: liveness atoms the lowering
 //! cannot translate (the rustc runner runs the Rust atoms, so a liveness check is never
-//! dropped), a state wider than the drivers hold, or invariant flags not at the ABI's bits
+//! dropped), a state wider than the drivers hold, or invariant flags not at the host's bits
 
 use crate::gpu::{Blocker, Kind};
 use crate::interp::{Error, Value};
@@ -12,10 +12,10 @@ use crate::ir::{self, HostFn, Int, Ty};
 use crate::meta::{self, ModelMeta};
 use crate::verify::VerifiedModule;
 
-/// The widest state, in 64-bit words, the model ABI's drivers run (`MAX_WORDS` there)
+/// The widest state, in 64-bit words, the CPU drivers run
 pub const MAX_WORDS: usize = warpspec_abi::MAX_WORDS;
 
-/// The model ABI's invariant code flags (`INV_EVAL_ERROR` and `INV_OVERFLOW` there)
+/// The invariant code flags the CPU drivers read
 const INV_EVAL_ERROR: u32 = warpspec_abi::INV_EVAL_ERROR;
 const INV_OVERFLOW: u32 = warpspec_abi::INV_OVERFLOW;
 
@@ -34,7 +34,7 @@ pub fn check_width(words: usize) -> Result<(), Blocker> {
     if words > MAX_WORDS {
         return Err(Blocker::new(
             Kind::Capacity,
-            format!("a state of {words} words, past the {MAX_WORDS} the model ABI's drivers hold"),
+            format!("a state of {words} words, past the {MAX_WORDS} the CPU drivers hold"),
             "narrow the state with bounds in TypeOK or a smaller --int-bits, or check it with the rustc runner",
         ));
     }
@@ -50,12 +50,12 @@ pub fn lower_cpu_module(module: VerifiedModule, name: &str) -> Result<CpuLowered
     };
     let meta = ModelMeta::new(name, &module, liveness);
     check_width(meta.words)?;
-    // the runner reads an invariant code's flags at the ABI's bits
+    // the runner reads an invariant code's flags at the host's bits
     if meta.inv_eval_error != INV_EVAL_ERROR || meta.inv_overflow != INV_OVERFLOW {
         return Err(Blocker::new(
             Kind::UnsupportedConstruct,
             format!(
-                "invariant code flags {:#x} and {:#x}, not the model ABI's",
+                "invariant code flags {:#x} and {:#x}, not the host's",
                 meta.inv_eval_error, meta.inv_overflow
             ),
             "none in the spec: report it with the spec",

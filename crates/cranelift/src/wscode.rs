@@ -11,7 +11,7 @@
 //! serialization. Files omit debug and unwind information and record the CPU target
 //! ([`crate::target_id`]: the triple, the ISA's features and Cranelift's settings) and with
 //! the key its writer filed it under, which must cover everything else that decides what the
-//! code means (the format, the model ABI, the build and the model), and checksummed, so a file
+//! code means (the format, the build and the model), and checksummed, so a file
 //! for another CPU, another key's, or one truncated or corrupted is refused rather than run.
 //! None of that proves the machine code is what this build compiles, which only the file's
 //! writer can vouch for, so [`Artifact::decode`] is unsafe
@@ -48,7 +48,8 @@ use crate::{ImageParts, ImagePurpose, LiveImage, ModelImage, ProbeImage};
 /// 15 carries typed `TrapReason` bits in compiled fault codes
 /// 16 optionally stores compiled trace walks alongside a verdict model image
 /// 17 reloads the sink length after a full chunk is forwarded
-pub const FORMAT: u32 = 17;
+/// 18 states check coverage once and drops the context parameter of entry points
+pub const FORMAT: u32 = 18;
 
 /// The bytes every `.wscode` file starts with, which tell a compiled model apart from a file
 /// warpspec did not write

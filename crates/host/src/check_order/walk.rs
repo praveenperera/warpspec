@@ -397,8 +397,7 @@ fn behavior_lean<P: Spec>(
     let single_action_fast = !generate
         && actions == 1
         && !tlc_actions.is_empty()
-        && tlc_actions.iter().all(|&a| a == 0)
-        && P::ordered_support().is_ok();
+        && tlc_actions.iter().all(|&a| a == 0);
     let mono_actions = !generate
         && actions > 1
         && tlc_actions.iter().all(|&a| a < w.actions)

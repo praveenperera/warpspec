@@ -519,12 +519,7 @@ fn replay_step<P: Spec>(
                 bad = Some("missing original build evidence");
                 return true;
             }
-            let Some(action) = meta
-                .tlc_action_ids
-                .get(b.slot as usize)
-                .copied()
-                .filter(|a| *a != warpspec_abi::NO_SLOT)
-            else {
+            let Some(action) = meta.build_action(b.slot) else {
                 bad = Some("missing TLC action evidence");
                 return true;
             };

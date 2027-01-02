@@ -504,7 +504,7 @@ const RULES: &[(&str, &[&str])] = &[
         &["trace_validation", "invariant_replay", "trace_rebuild"],
     ),
     (
-        "crates/host/src/model_abi",
+        "crates/host/src/compiled",
         &["emitted_stop", "trace_rebuild", "replay_raise"],
     ),
     (

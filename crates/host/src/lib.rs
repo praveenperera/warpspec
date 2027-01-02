@@ -29,6 +29,8 @@ use ewd998::{Params, Sink};
 mod bfs;
 pub mod check_order;
 mod checkpoint;
+#[cfg(feature = "dynamic")]
+pub mod compiled;
 pub mod conform;
 mod dfid;
 mod fair;
@@ -42,7 +44,7 @@ pub mod rt;
 mod search;
 mod simulate;
 #[cfg(feature = "dynamic")]
-pub mod model_abi;
+mod model_abi;
 mod spill;
 mod storage;
 pub use storage::{BucketCount, Storage, Table as StorageTable, default_ram};
@@ -200,7 +202,7 @@ impl Cmd {
     }
 }
 
-/// A generated model's name, when the run names one compiled in
+/// Refuses a run that names a generated model this runner was not built with
 fn check_model<M: Registry>(model: &generated::GenArgs) -> Result<()> {
     if let generated::Source::Compiled(name) = model.source()
         && !M::NAMES.contains(&name)
@@ -338,7 +340,12 @@ impl HostStop {
     }
 
     pub(crate) fn unresolved_recovery(reason: warpspec_abi::UnresolvedRecoveryReason) -> Self {
-        Self { recovery: Some(reason), ..Self::trace_recovery(format!("cannot verify TLC’s trace recovery ({reason:?})")) }
+        let message = if reason == warpspec_abi::UnresolvedRecoveryReason::EffectsNotReplayed {
+            "TLC runs Init and Next again to rebuild the trace, and the model does not say what that prints and writes".into()
+        } else {
+            format!("cannot verify TLC’s trace recovery ({reason:?})")
+        };
+        Self { recovery: Some(reason), ..Self::trace_recovery(message) }
     }
 
     pub(crate) fn trace_recovery(message: impl Into<String>) -> Self {

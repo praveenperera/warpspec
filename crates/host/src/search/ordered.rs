@@ -844,7 +844,7 @@ mod tests {
 
     #[test]
     fn rows_built_ahead_keep_the_family_cursor_of_each_build() {
-        assert_eq!(Models::NAMES, &["family", "pruned"]);
+        assert_eq!(Models::NAMES, &["div", "family", "pruned"]);
         let storage = Storage::default();
         let quiet = Quiet::of::<Params>().expect("a model with no runtime");
         let state = Params::init()[0];

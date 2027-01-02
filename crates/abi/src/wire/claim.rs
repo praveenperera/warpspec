@@ -263,8 +263,17 @@ impl Discovery {
     }
 }
 
+/// Whether a claim's occurrences name the model's actions and slots
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Naming {
+    #[default]
+    Named,
+    Unnamed,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct HistoryIndex {
+    naming: Naming,
     /// The discoveries the claim carries, in ascending order
     origins: Vec<(u64, Discovery)>,
     slots: BTreeSet<(u32, u32, usize)>,
@@ -758,10 +767,15 @@ impl Fault {
 
 impl Occurrence {
     fn admit(&self, index: &mut HistoryIndex) -> Result<(), ClaimError> {
-        if self.action == crate::NO_SLOT
-            || self.slot == crate::NO_SLOT
-            || self.copy >= crate::MULT_MAX
-        {
+        let placed = match index.naming {
+            Naming::Named => self.action != crate::NO_SLOT && self.slot != crate::NO_SLOT,
+            Naming::Unnamed => {
+                self.action == crate::NO_SLOT
+                    && self.slot == crate::NO_SLOT
+                    && self.cursor.len() == 1
+            }
+        };
+        if !placed || self.copy >= crate::MULT_MAX {
             return Err(ClaimError::Evidence);
         }
         index
@@ -1829,7 +1843,19 @@ impl ExitClaim {
 
     /// Admits native evidence under the same rules as JSON
     pub fn new(request: Request, outcome: SearchExit) -> Result<Self, ClaimError> {
-        let (totals, index) = admission::admit(&request, &outcome)?;
+        Self::admit(request, outcome, Naming::Named)
+    }
+
+    /// Admits the exit of a model that cannot tell its actions apart, for the process that
+    /// searched it. Every occurrence has [`NO_SLOT`](crate::NO_SLOT) for its action and slot,
+    /// and its build's place among the state's builds for its cursor. Such a claim matches no
+    /// model's slots, and [`Self::decode`] refuses it
+    pub fn unnamed(request: Request, outcome: SearchExit) -> Result<Self, ClaimError> {
+        Self::admit(request, outcome, Naming::Unnamed)
+    }
+
+    fn admit(request: Request, outcome: SearchExit, naming: Naming) -> Result<Self, ClaimError> {
+        let (totals, index) = admission::admit(&request, &outcome, naming)?;
         Ok(Self(
             Record {
                 version: VERSION,

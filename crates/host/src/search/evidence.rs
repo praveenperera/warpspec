@@ -138,12 +138,7 @@ pub(crate) fn emissions_all_visited<P: Spec>(state: &P::St, level: u64) -> Resul
                 return true;
             }
             built = built.saturating_add(u64::from(b.copies));
-            let Some(action) = meta
-                .tlc_action_ids
-                .get(b.slot as usize)
-                .copied()
-                .filter(|a| *a != warpspec_abi::NO_SLOT)
-            else {
+            let Some(action) = meta.build_action(b.slot) else {
                 bad = Some("missing TLC action evidence");
                 return true;
             };
@@ -215,12 +210,7 @@ fn edge_from_state<P: Spec>(from: &P::St, to_words: &[u64], level: u64) -> Resul
                 return true;
             }
             built = built.saturating_add(u64::from(b.copies));
-            let Some(action) = meta
-                .tlc_action_ids
-                .get(b.slot as usize)
-                .copied()
-                .filter(|a| *a != warpspec_abi::NO_SLOT)
-            else {
+            let Some(action) = meta.build_action(b.slot) else {
                 bad = Some("missing TLC action evidence");
                 return true;
             };
