@@ -40,11 +40,13 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
 pub(crate) mod emission;
+pub(crate) mod eval;
 mod term;
 mod unread;
 mod verify;
 pub(crate) mod visit;
 
+use eval::{Evaluator, Stop};
 use visit::{Seen, Visit};
 
 use std::collections::HashMap;
@@ -55,7 +57,7 @@ use std::rc::Rc;
 use warpspec_sema::hir::{ExprId, VarId};
 use warpspec_sema::startup::{ActionArgs, CapturedScope, Compound, StartupRegister, TemporalTest};
 use warpspec_value::ResourceStop;
-use warpspec_value::canon::{CanonValue, Node};
+use warpspec_value::canon::{CanonValue, Tree};
 
 use super::admission::DeclineReason;
 use super::control::{ControlledError, Polling};
@@ -380,7 +382,6 @@ pub(crate) enum InitDecision {
     Raise { index: usize, site: FaultSiteId },
 }
 
-type Temps = HashMap<TempId, CanonValue>;
 type Step = Result<ControlFlow<FaultSiteId>, DeclineReason>;
 
 fn dynamic_init() -> DeclineReason {
@@ -389,79 +390,65 @@ fn dynamic_init() -> DeclineReason {
     }
 }
 
-fn value(p: &Temps, v: &CoreVal) -> Result<CanonValue, DeclineReason> {
-    match v {
-        CoreVal::Static(c) => Ok(c.clone()),
-        CoreVal::Dynamic(t, _) => p.get(t).cloned().ok_or_else(dynamic_init),
-    }
+fn known<T>(x: Result<T, Stop>) -> Result<T, DeclineReason> {
+    x.map_err(|_| dynamic_init())
 }
 
-fn truth(p: &Temps, v: &CoreVal) -> Result<bool, DeclineReason> {
-    let Node::Bool(b) = value(p, v)?.node() else {
-        return Err(DeclineReason::UnsupportedFeature {
-            why: "an Init condition that is no Boolean".into(),
-        });
-    };
-    Ok(b)
+/// Whether the walk reads a register as it goes, which only a run has the value of
+fn reads_register(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|s| {
+        matches!(
+            s,
+            Stmt::Let {
+                def: Def::ReadRegister { .. },
+                ..
+            }
+        )
+    })
 }
 
 fn init_stmts(
     stmts: &[Stmt],
-    p: &mut Temps,
+    p: &mut Evaluator<'_>,
     mut emit: impl FnMut(InitAction) -> Result<(), DeclineReason>,
 ) -> Step {
-    for s in stmts {
-        match s {
-            Stmt::Let {
-                dst,
-                def: Def::Expr(CoreExpr::Val(v)),
-                ..
-            } => {
-                p.insert(*dst, value(p, v)?);
-            }
-            Stmt::Let {
-                def: Def::Expr(_), ..
-            }
-            | Stmt::If { .. }
-            | Stmt::Fold { .. }
-            | Stmt::Witness { .. } => {
-                return Err(dynamic_init());
-            }
-            Stmt::Let {
-                def: Def::ReadRegister { .. },
-                ..
-            } => {
-                return Err(DeclineReason::UnsupportedEffect {
-                    op: None,
-                    why: "an Init that reads a register as it runs".into(),
-                });
-            }
-            Stmt::Check { cond, site } => {
-                if !truth(p, cond)? {
-                    return Ok(ControlFlow::Break(*site));
-                }
-            }
-            Stmt::Effect { effect, .. } => emit(match effect {
-                Effect::WriteRegister { key, value: v } => InitAction::WriteRegister {
-                    key: key.clone(),
-                    value: value(p, v)?,
-                },
-                Effect::Print { label, value: v } => InitAction::Print {
-                    label: value(p, label)?,
-                    value: value(p, v)?,
-                },
-                Effect::PrintT { value: v } => InitAction::PrintT {
-                    value: value(p, v)?,
-                },
-            })?,
-        }
+    let mut refused = None;
+    let ran = p.stmts(stmts, &mut |p, effect| {
+        emit(match effect {
+            Effect::WriteRegister { key, value } => InitAction::WriteRegister {
+                key: key.clone(),
+                value: p.value(value)?,
+            },
+            Effect::Print { label, value } => InitAction::Print {
+                label: p.value(label)?,
+                value: p.value(value)?,
+            },
+            Effect::PrintT { value } => InitAction::PrintT {
+                value: p.value(value)?,
+            },
+        })
+        .map_err(|why| {
+            refused = Some(why);
+            Stop::Unknown
+        })
+    });
+    match ran {
+        Ok(()) => Ok(ControlFlow::Continue(())),
+        Err(Stop::Fails(site)) => Ok(ControlFlow::Break(site)),
+        Err(Stop::Unknown) => Err(match refused {
+            Some(why) => why,
+            None if reads_register(stmts) => DeclineReason::UnsupportedEffect {
+                op: None,
+                why: "an Init that reads a register as it runs".into(),
+            },
+            None => dynamic_init(),
+        }),
     }
-    Ok(ControlFlow::Continue(()))
 }
 
 fn init_judge(
     mut judge: &Judge,
-    p: &mut Temps,
+    p: &mut Evaluator<'_>,
     checks: &mut Vec<InitAction>,
 ) -> Result<InitDecision, DeclineReason> {
     let mut current = None;
@@ -488,7 +475,7 @@ fn init_judge(
                 rest
             }
             Judge::If { cond, then, els } => {
-                if truth(p, cond)? {
+                if known(p.truth(cond))? {
                     then
                 } else {
                     els
@@ -501,12 +488,14 @@ fn init_judge(
 /// Bound every pass over the same occurrences, including the proofs before packing
 fn init_events(
     init: &Action,
+    tree: &Tree,
     control: Polling<'_>,
     mut emit: impl FnMut(InitEvent) -> Result<(), DeclineReason>,
 ) -> Result<(), ControlledError> {
     const MAX_INIT_STATES: u64 = 1 << 20;
     let mut generated = 0;
-    let _ = walk_init(init, HashMap::new(), control, &mut |event| {
+    let mut p = Evaluator::new(tree, TempId(0));
+    let _ = walk_init(init, &mut p, control, &mut |event| {
         generated += u64::from(matches!(event, InitEvent::Generated { .. }));
         if generated > MAX_INIT_STATES {
             return Err(DeclineReason::ResourceLimit {
@@ -522,11 +511,12 @@ fn init_events(
     Ok(())
 }
 
+/// Every temporary is bound once on a path, before its first use there, so the paths share `p`
 fn walk_init(
     a: &Action,
-    mut p: Temps,
+    p: &mut Evaluator<'_>,
     control: Polling<'_>,
-    emit: &mut impl FnMut(InitEvent) -> Result<(), DeclineReason>,
+    emit: &mut dyn FnMut(InitEvent) -> Result<(), DeclineReason>,
 ) -> Result<ControlFlow<()>, ControlledError> {
     control.tick()?;
     let event = match a {
@@ -535,52 +525,40 @@ fn walk_init(
         Action::Raise(site) | Action::Generate(Generated::Incomplete { site, .. }) => {
             InitEvent::Raise(*site)
         }
-        Action::Do(stmts, rest) => {
-            match init_stmts(stmts, &mut p, |e| emit(InitEvent::Effect(e)))? {
-                ControlFlow::Continue(()) => return walk_init(rest, p, control, emit),
-                ControlFlow::Break(site) => InitEvent::Raise(site),
-            }
-        }
+        Action::Do(stmts, rest) => match init_stmts(stmts, p, |e| emit(InitEvent::Effect(e)))? {
+            ControlFlow::Continue(()) => return walk_init(rest, p, control, emit),
+            ControlFlow::Break(site) => InitEvent::Raise(site),
+        },
         Action::Choose(xs) => {
             for x in xs {
-                if walk_init(x, p.clone(), control, emit)?.is_break() {
+                if walk_init(x, p, control, emit)?.is_break() {
                     return Ok(ControlFlow::Break(()));
                 }
             }
             return Ok(ControlFlow::Continue(()));
         }
         Action::If { cond, then, els } => {
-            return walk_init(if truth(&p, cond)? { then } else { els }, p, control, emit);
+            let taken = if known(p.truth(cond))? { then } else { els };
+            return walk_init(taken, p, control, emit);
         }
         Action::ForEach { plan, body } => {
-            let mut domains = Vec::with_capacity(plan.bounds.len());
-            for b in &plan.bounds {
-                let Domain::Set(set) = &b.domain else {
-                    return Err(dynamic_init().into());
-                };
-                match value(&p, set)?.node() {
-                    Node::Set(xs) => domains.push((b.elem, xs.to_vec())),
-                    Node::Bool(_)
-                    | Node::Int(_)
-                    | Node::Str(_)
-                    | Node::Model(_)
-                    | Node::Seq(_)
-                    | Node::Rec(_)
-                    | Node::Fun(_) => return Err(dynamic_init().into()),
-                }
-            }
-            return each_context(&domains, &mut p, &mut |p| {
-                walk_init(body, p.clone(), control, emit)
+            let walked = p.contexts(plan, &mut |p| {
+                Ok(match walk_init(body, p, control, emit) {
+                    Ok(ControlFlow::Continue(())) => ControlFlow::Continue(()),
+                    ended => ControlFlow::Break(ended),
+                })
             });
+            return match known(walked)? {
+                ControlFlow::Continue(()) => Ok(ControlFlow::Continue(())),
+                ControlFlow::Break(ended) => ended,
+            };
         }
         Action::Found => return Err(dynamic_init().into()),
         Action::Generate(Generated::Complete { state, judge }) => {
-            let values = state
-                .iter()
-                .map(|v| value(&p, v))
-                .collect::<Result<_, _>>()?;
+            let values = state.iter().map(|v| known(p.value(v)));
+            let values = values.collect::<Result<_, _>>()?;
             let mut checks = Vec::new();
-            let decision = init_judge(judge, &mut p, &mut checks)?;
+            let decision = init_judge(judge, p, &mut checks)?;
             InitEvent::Generated {
                 values,
                 checks,
@@ -604,31 +582,14 @@ fn walk_init(
     })
 }
 
-/// Runs `f` once per member of the product of `domains`, the first of which varies fastest
-fn each_context(
-    domains: &[(TempId, Vec<CanonValue>)],
-    p: &mut Temps,
-    f: &mut dyn FnMut(&mut Temps) -> Result<ControlFlow<()>, ControlledError>,
-) -> Result<ControlFlow<()>, ControlledError> {
-    let Some(((elem, members), inner)) = domains.split_last() else {
-        return f(p);
-    };
-    for m in members {
-        p.insert(*elem, m.clone());
-        if each_context(inner, p, f)?.is_break() {
-            return Ok(ControlFlow::Break(()));
-        }
-    }
-    Ok(ControlFlow::Continue(()))
-}
-
 /// Whether the walk of Init ends with an error before it generates a state
 pub(super) fn init_only_fails(
     init: &Action,
+    tree: &Tree,
     control: Polling<'_>,
 ) -> Result<bool, ControlledError> {
     let mut first = None;
-    init_events(init, control, |event| {
+    init_events(init, tree, control, |event| {
         match event {
             InitEvent::Effect(_) => {}
             InitEvent::Generated { .. } => first = first.or(Some(false)),
@@ -643,10 +604,11 @@ pub(super) fn init_only_fails(
 pub(super) fn agreed(
     init: &Action,
     vars: &[VarId],
+    tree: &Tree,
     control: Polling<'_>,
 ) -> Result<Vec<Option<CanonValue>>, ControlledError> {
     let mut seen: Option<Vec<Option<CanonValue>>> = None;
-    init_events(init, control, |event| {
+    init_events(init, tree, control, |event| {
         if let InitEvent::Generated { values, .. } = event {
             let here = vars.iter().map(|v| values.get(v.index()).cloned());
             seen = Some(match seen.take() {
@@ -662,9 +624,13 @@ pub(super) fn agreed(
 }
 
 /// Prove every initial row is discarded before specializing an unreachable VIEW
-pub(super) fn all_pruned(init: &Action, control: Polling<'_>) -> Result<bool, ControlledError> {
+pub(super) fn all_pruned(
+    init: &Action,
+    tree: &Tree,
+    control: Polling<'_>,
+) -> Result<bool, ControlledError> {
     let mut pruned = true;
-    init_events(init, control, |event| {
+    init_events(init, tree, control, |event| {
         if let InitEvent::Generated {
             decision: InitDecision::Keep,
             ..
@@ -1477,6 +1443,7 @@ mod tests {
         let mut received = 0;
         let result = init_events(
             &init,
+            &tree,
             Polling::new(&Unbounded, &PollState::default()),
             |_| {
                 received += 1;

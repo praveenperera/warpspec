@@ -26,7 +26,8 @@ use warpspec_lir::ir::{ConstVal, Int, Ty};
 use warpspec_value::canon::{CanonValue, CheckError, Node, Tree};
 
 use super::compare::Compared;
-use super::mask::{Universe, UniverseId, words};
+use super::mask::{self, Universe, UniverseId, words};
+use crate::pipeline::analysis::MAX_SET_BITS;
 use crate::pipeline::core_ir::Sort;
 use crate::pipeline::schema::{AtomCounts, WORD_MEMBERS};
 use crate::pipeline::specialize::sorts;
@@ -142,6 +143,8 @@ pub struct Universes {
     compounds: Vec<Compounds>,
     /// The universes sets are held as bits over, each after those its members' forms name
     listed: Vec<Universe>,
+    /// The sets of more members than a register holds that a loop walks or a test searches
+    tables: Vec<Universe>,
     /// The longest sequence whose `DOMAIN` the model takes
     domain_seq_cap: u32,
     /// The forms compared by functions of their own
@@ -151,13 +154,28 @@ pub struct Universes {
 impl Universes {
     /// The universe `id` names
     pub fn universe(&self, id: UniverseId) -> &Universe {
-        &self.listed[id.0 as usize]
+        match id.0.checked_sub(mask::TABLES) {
+            Some(i) => &self.tables[i as usize],
+            None => &self.listed[id.0 as usize],
+        }
+    }
+
+    /// The table of the known set `set`, none for one a register holds
+    pub(super) fn table(&self, set: &CanonValue) -> Option<UniverseId> {
+        let Node::Set(xs) = set.node() else {
+            return None;
+        };
+        if xs.len() <= MAX_SET_BITS {
+            return None;
+        }
+        let i = self.tables.iter().position(|t| t.values() == xs)?;
+        Some(UniverseId(mask::TABLES + u32::try_from(i).ok()?))
     }
 
     /// Adds the tables of every listed universe to the module that reads them, and the handles
     /// of every atom and key where the module has an arena
     pub fn declare(&self, out: &mut warpspec_lir::build::ModuleBuilder) -> BuildResult<()> {
-        self.listed.iter().try_for_each(|u| u.declare(out))?;
+        (self.listed.iter().chain(&self.tables)).try_for_each(|u| u.declare(out))?;
         let Some(seed) = &self.seed else {
             return Ok(());
         };
@@ -727,6 +745,7 @@ mod tests {
                 keys: Vec::new(),
             }],
             listed: Vec::new(),
+            tables: Vec::new(),
             rooms: Rooms::default(),
             packed_seqs: Vec::new(),
             seq_packs: HashMap::new(),

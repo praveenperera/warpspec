@@ -520,7 +520,7 @@ impl<'a> Spec<'a> {
             .filter(|v| self.facts.frozen.holds(*v))
             .collect();
         if !frozen.is_empty() {
-            let values = super::core_ir::agreed(init, &frozen, self.control)?;
+            let values = super::core_ir::agreed(init, &frozen, self.tree, self.control)?;
             self.fixed = frozen
                 .into_iter()
                 .zip(values)

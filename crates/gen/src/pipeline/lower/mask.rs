@@ -32,6 +32,9 @@ const MAX_RANKS: u64 = 1 << 16;
 /// A table entry that names no position
 const NONE: u32 = u32::MAX;
 
+/// The first id of a table, whose set is walked and searched and never held as bits
+pub(super) const TABLES: u32 = 1 << 31;
+
 /// The place of a listed universe among the model's
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct UniverseId(pub(super) u32);
@@ -67,6 +70,14 @@ impl Leaf {
         match self {
             Leaf::Bool => x.ne(StagedVal::u32(0)),
             Leaf::Int | Leaf::Index | Leaf::Bits => Ok(x),
+        }
+    }
+
+    /// The constant `code` as the word a table holds
+    fn raw(self, code: i128) -> BuildResult<StagedVal> {
+        match self {
+            Leaf::Bool => Ok(StagedVal::u32(u32::from(code != 0))),
+            Leaf::Int | Leaf::Index | Leaf::Bits => self.literal(code),
         }
     }
 
@@ -405,8 +416,19 @@ enum RowPlan {
         digits: Vec<Digit>,
         positions: usize,
     },
+    /// By a binary search of the scalar parts from column `from` on, in the order of `rows`
+    Sorted { from: usize, rows: Rows },
     /// By comparing it with every member
     Scan,
+}
+
+/// The members of one form in the order of their scalar parts
+#[derive(Clone, Copy)]
+struct Rows {
+    /// How many there are
+    len: usize,
+    /// The position of each, none where they are the whole universe in its own order
+    table: Option<usize>,
 }
 
 /// One scalar part of a rank
@@ -457,6 +479,36 @@ impl Tables {
         match xs.first() {
             Some(&x) if xs.iter().all(|y| *y == x) => Column::Same(x),
             _ => Column::Table(self.add(leaf.int(), xs)),
+        }
+    }
+
+    /// The plan finding the members at `at` by the scalar parts `rows` gives them, which start
+    /// at column `from`. A table has too many members to compare with each
+    fn find(
+        &mut self,
+        id: UniverseId,
+        (leaves, from): (&[Leaf], usize),
+        at: &[usize],
+        rows: &[&[i128]],
+    ) -> RowPlan {
+        let ranked = self.rank(leaves, at, rows);
+        if !matches!(ranked, RowPlan::Scan) || id.0 < TABLES {
+            return ranked;
+        }
+        let mut order: Vec<usize> = (0..at.len()).collect();
+        order.sort_unstable_by_key(|&i| rows[i]);
+        let own = at.len() == at.last().map_or(0, |last| last + 1)
+            && order.iter().enumerate().all(|(i, x)| i == *x);
+        let table = (!own).then(|| {
+            let positions = order.iter().map(|&i| at[i] as i128);
+            self.add(Int::U32, positions.collect())
+        });
+        RowPlan::Sorted {
+            from,
+            rows: Rows {
+                len: at.len(),
+                table,
+            },
         }
     }
 
@@ -554,7 +606,7 @@ impl Universe {
                         .collect();
                     let part: Vec<&[i128]> = at.iter().map(|&i| &codes[i][from..to]).collect();
                     plans.push(match form.splits() {
-                        true => tables.rank(&leaves[from..to], &at, &part),
+                        true => tables.find(id, (&leaves[from..to], from), &at, &part),
                         false => RowPlan::Scan,
                     });
                     starts.push(from);
@@ -566,7 +618,7 @@ impl Universe {
                 let at: Vec<usize> = (0..codes.len()).collect();
                 let part: Vec<&[i128]> = codes.iter().map(Vec::as_slice).collect();
                 let plan = match form.splits() {
-                    true => tables.rank(&leaves, &at, &part),
+                    true => tables.find(id, (&leaves, 0), &at, &part),
                     false => RowPlan::Scan,
                 };
                 let one = std::slice::from_ref(form);
@@ -611,7 +663,10 @@ impl Universe {
     }
 
     fn table(&self, i: usize) -> String {
-        format!("u{}_{i}", self.id.0)
+        match self.id.0.checked_sub(TABLES) {
+            Some(id) => format!("t{id}_{i}"),
+            None => format!("u{}_{i}", self.id.0),
+        }
     }
 
     /// Adds the universe's tables to the module that reads them
@@ -731,6 +786,14 @@ impl Universe {
         u: &Universes,
     ) -> BuildResult<(StagedVal, StagedVal)> {
         let mut parts = Vec::new();
+        if let RowPlan::Sorted { from, rows } = &self.rows[tag] {
+            if !form.split(x, &mut parts)? {
+                return Err(BuildError::InvalidLayout(
+                    "a sorted form with an array".into(),
+                ));
+            }
+            return self.search(b, *from, *rows, parts);
+        }
         let RowPlan::Ranked { digits, positions } = &self.rows[tag] else {
             let x = match &self.rep {
                 Rep::Variants(rows) if rows.get(tag) == Some(form) => {
@@ -788,6 +851,63 @@ impl Universe {
         let found = b.share("found", found.and(at.clone().ne(StagedVal::u32(NONE))?)?)?;
         let at = StagedVal::select(found.clone(), at.cast(Int::U64)?, u64v(0))?;
         Ok((found, b.share("at", at)?))
+    }
+
+    /// Whether a row of `rows` has the scalar parts `parts` from column `from` on, and its
+    /// position
+    fn search(
+        &self,
+        b: &mut BlockBuilder<'_, '_>,
+        from: usize,
+        rows: Rows,
+        parts: Vec<StagedVal>,
+    ) -> BuildResult<(StagedVal, StagedVal)> {
+        let columns = &self.columns[from..from + parts.len()];
+        let mut sought = Vec::with_capacity(parts.len());
+        for ((leaf, _), part) in columns.iter().zip(parts) {
+            let part = match leaf {
+                Leaf::Bool => StagedVal::select(part, StagedVal::u32(1), StagedVal::u32(0))?,
+                Leaf::Int | Leaf::Index | Leaf::Bits => part,
+            };
+            sought.push((*leaf, b.share("part", part)?));
+        }
+        let found = b.let_val("found", StagedVal::bool(false))?;
+        let at = b.let_val("at", u64v(0))?;
+        let lo = b.let_val("lo", u64v(0))?;
+        let hi = b.let_val("hi", u64v(rows.len as u64))?;
+        b.while_loop(lo.get().lt(hi.get())?, |b| {
+            let sum = lo.get().wrapping_add(hi.get())?;
+            let mid = b.let_val("mid", sum.shift_right(u64v(1))?)?;
+            let here = match rows.table {
+                Some(t) => b
+                    .const_val(&self.table(t))?
+                    .index(mid.get())?
+                    .cast(Int::U64)?,
+                None => mid.get(),
+            };
+            let here = b.let_val("row", here)?;
+            let (mut less, mut equal) = (StagedVal::bool(false), StagedVal::bool(true));
+            for ((_, column), (leaf, part)) in columns.iter().zip(&sought).rev() {
+                let held = match column {
+                    Column::Same(code) => leaf.raw(*code)?,
+                    Column::Table(t) => b.const_val(&self.table(*t))?.index(here.get())?,
+                };
+                let held = b.share("held", held)?;
+                let same = b.share("same", held.clone().eq(part.clone())?)?;
+                less = held.lt(part.clone())?.or(same.clone().and(less)?)?;
+                equal = same.and(equal)?;
+            }
+            b.if_then(equal, |b| {
+                b.assign_local(&found, StagedVal::bool(true))?;
+                b.assign_local(&at, here.get())?;
+                b.break_loop()
+            })?;
+            let less = b.share("less", less)?;
+            let above = mid.get().wrapping_add(u64v(1))?;
+            b.assign_local(&lo, StagedVal::select(less.clone(), above, lo.get())?)?;
+            b.assign_local(&hi, StagedVal::select(less, hi.get(), mid.get())?)
+        })?;
+        Ok((found.get(), at.get()))
     }
 
     fn scan(

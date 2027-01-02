@@ -92,6 +92,9 @@ impl<'m> Ctx<'m> {
         let mut doms = Vec::with_capacity(bounds.len());
         for bound in bounds {
             let walked = match &bound.domain {
+                Domain::Set(CoreVal::Static(set)) if let Some(id) = self.u().table(set) => {
+                    Walked::Table(id)
+                }
                 Domain::Set(set) => {
                     let rep = self.rep_of(set)?;
                     if rep == Rep::Handle {
@@ -134,6 +137,26 @@ impl<'m> Ctx<'m> {
                     let local = b.let_val(&format!("v{}", elem.0), member)?;
                     x.bind(*elem, local, Rep::Handle)?;
                     x.nest(b, inner, until, body)
+                });
+            }
+            Walked::Table(id) => {
+                let (x, rows) = (self.clone(), self.u().universe(*id).len() as u64);
+                return carry(|held| {
+                    let next = b.let_val("row", u64v(0))?;
+                    let go = next.get().lt(u64v(rows))?;
+                    let go = match until {
+                        Some(Undecided { acc, open }) => {
+                            go.and(acc.get().eq(StagedVal::bool(open))?)?
+                        }
+                        None => go,
+                    };
+                    b.while_loop(go, |b| {
+                        let at = b.let_val("at", next.get())?;
+                        b.assign_local(&next, at.get().wrapping_add(u64v(1))?)?;
+                        let mut x = x.clone();
+                        held.hold(x.bind_member(b, *elem, *id, at.get()))?;
+                        held.hold(x.nest(b, inner, until, body))
+                    })
                 });
             }
             Walked::Interval { lo, hi } => {

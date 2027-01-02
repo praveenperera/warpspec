@@ -9,9 +9,11 @@ use super::super::entries::{
     CardinalityCharge, Evaluated, Factor, RawEntries, Repeats, SetMaterializationPlan,
 };
 use super::super::env::{Bound, Env};
-use super::super::sets::{TupleWidth, member_frames, ranked_fields};
+use super::super::sets::{RowBody, Rows, TupleWidth, member_frames, ranked_fields};
 use super::super::varying::varies;
-use super::super::{Fails, Halt, R, Spec, St, sorts, static_bool, static_int, unsupported};
+use super::super::{
+    Fails, Halt, R, Spec, St, sorts, static_bool, static_int, too_large, unsupported,
+};
 use super::Demand;
 use super::access::SEQ_ROOM;
 use super::compare::{comparable, mixed};
@@ -202,8 +204,35 @@ impl<'a> Spec<'a> {
                 }
             };
         };
-        let ctxs = self.contexts(&statics)?;
         let plan = self.materialization(charge, exact, id)?;
+        let contexts = (statics.iter())
+            .map(|s| super::super::members(s).map_or(0, |xs| xs.len()))
+            .fold(1, usize::saturating_mul);
+        if contexts > super::super::MAX_UNROLL {
+            let of = RowBody {
+                kind: Collect::Map,
+                binds,
+                width: TupleWidth::Exact,
+                body,
+            };
+            let most = self.rows_before_stop(plan);
+            return match self.known_rows(&of, &statics, most, env, st, id)? {
+                Rows::Known { kept, failing } => {
+                    self.check_appended(plan, |s| s.int(kept.len()), id)?;
+                    if let Some(row) = failing {
+                        return self.raise_row(&of, row, env, st);
+                    }
+                    let sort = sorts::join_all(kept.iter().map(sorts::of_value));
+                    self.compared(&sort, &sort, id, |s| {
+                        !s.computed(st, body, &member_frames(binds, env))
+                    })?;
+                    let set = self.op(self.tree.set(kept), id)?;
+                    Ok(Evaluated::bounded(CoreVal::Static(set), listed))
+                }
+                Rows::Runtime => too_large("a set temporary", None, id),
+            };
+        }
+        let ctxs = self.contexts(&statics)?;
         let mut vs = Vec::with_capacity(ctxs.len());
         for ctx in ctxs {
             let benv = self.bind_context(binds, &ctx, env, id)?;

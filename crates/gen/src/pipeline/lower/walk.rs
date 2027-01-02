@@ -140,6 +140,8 @@ enum Walked {
     Set(Rep, StagedLocal),
     /// The members of a set held whole, as the arena's slice of them
     Whole(StagedLocal),
+    /// Every member of a known set no register holds
+    Table(UniverseId),
     /// The integers from `lo` through `hi`
     Interval { lo: StagedLocal, hi: StagedLocal },
 }

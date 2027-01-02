@@ -55,7 +55,7 @@ const LOOPED: usize = 256;
 type A = R<Action>;
 
 /// One alternative, none, or a choice between several in order
-fn choose(mut alts: Vec<Action>) -> Action {
+pub(super) fn choose(mut alts: Vec<Action>) -> Action {
     match alts.len() {
         0 => Action::Disabled,
         1 => alts.pop().expect("one alternative"),
@@ -971,7 +971,8 @@ impl<'a> Spec<'a> {
                     return Ok(each);
                 }
                 if ms.len() > MAX_UNROLL {
-                    return too_large("an assignment's members", Some(ms.len()), None);
+                    return self
+                        .each_listed(ms, &|s, x| s.assign(v, x, binding, k.clone(), st.clone()));
                 }
                 let mut alts = Vec::with_capacity(ms.len());
                 let can_loop = st.mode == Mode::Init && (2..=LOOPED).contains(&ms.len());
@@ -1044,6 +1045,9 @@ impl<'a> Spec<'a> {
                 }
                 Ok(choose(alts))
             }
+            Stream::Static(ms) if ms.len() > MAX_UNROLL => self.each_listed(ms, &|s, x| {
+                s.assign_passing(v, x, Some(tests), binding, k.clone(), st.clone())
+            }),
             Stream::Static(ms) => {
                 let mut alts = Vec::new();
                 for m in ms {
@@ -1058,9 +1062,6 @@ impl<'a> Spec<'a> {
                     alts.push(a);
                     if last {
                         break;
-                    }
-                    if alts.len() > MAX_UNROLL {
-                        return too_large("an assignment's members", Some(alts.len()), None);
                     }
                 }
                 Ok(choose(alts))
@@ -1132,7 +1133,7 @@ impl<'a> Spec<'a> {
         let body = self.region(|s| s.assign(v, x, &Binding::Stored, k.clone(), st.clone()))?;
         let mut plain = true;
         each_action_stmt(&body, &mut |_| plain = false);
-        if !plain {
+        if !plain && ms.len() <= MAX_UNROLL {
             return Ok(None);
         }
         Ok(Some(Action::ForEach {

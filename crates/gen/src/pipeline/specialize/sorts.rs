@@ -223,6 +223,14 @@ pub fn joined(a: &Sort, b: &Sort, symbols: bool) -> Joined {
 }
 
 /// The record rows of a record or variant sort, none for another sort
+/// Whether `v` has the sort `s` as it is
+pub fn admits(s: &Sort, v: &CanonValue) -> bool {
+    match (s, v.node()) {
+        (Sort::Int, Node::Int(_)) | (Sort::Bool, Node::Bool(_)) | (Sort::Str, Node::Str(_)) => true,
+        _ => join(s, &of_value(v)) == *s,
+    }
+}
+
 pub fn rows(s: &Sort) -> &[BTreeMap<String, Sort>] {
     match s {
         Sort::Variants(rows) => rows,

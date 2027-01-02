@@ -108,7 +108,7 @@ impl<'a> Spec<'a> {
     ) -> R<CanonValue> {
         // an empty interval has no members; a length past usize is past the cap too
         match usize::try_from((hi - lo + 1).max(0)) {
-            Ok(n) if n <= super::super::MAX_UNROLL => {}
+            Ok(n) if n <= super::super::sets::KNOWN => {}
             Ok(n) => return super::super::too_large("an interval", Some(n), id),
             Err(_) => return super::super::too_large("an interval", None, id),
         }

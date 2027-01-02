@@ -24,6 +24,7 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
 mod binds;
+mod each;
 mod filter;
 mod masks;
 mod members;
@@ -54,6 +55,7 @@ use crate::pipeline::core_ir::{
 use crate::pipeline::types::DeclineReason;
 
 pub(super) use binds::TupleWidth;
+pub(super) use each::{KNOWN, RowBody, Rows, run};
 pub(super) use stream::{Stream, Tests};
 pub(super) use structure::ranked_fields;
 

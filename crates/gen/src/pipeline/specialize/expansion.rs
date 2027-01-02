@@ -114,7 +114,7 @@ fn initialize<'a>(
         return made;
     };
     Err(match made {
-        Ok((_, init)) if super::super::core_ir::init_only_fails(&init, control)? => {
+        Ok((s, init)) if super::super::core_ir::init_only_fails(&init, s.tree, control)? => {
             DeclineReason::InitialEvaluation.into()
         }
         Err(e @ ControlledError::Halted(_)) => e,
@@ -193,7 +193,7 @@ fn specialize_search<'i, 's>(
     let next = s.next(search, can_expand)?;
     s.fold_spent = 0;
     let invariants = s.invariants(search)?;
-    let view = if !can_expand && super::super::core_ir::all_pruned(&init, s.control)? {
+    let view = if !can_expand && super::super::core_ir::all_pruned(&init, s.tree, s.control)? {
         None
     } else {
         s.view()?

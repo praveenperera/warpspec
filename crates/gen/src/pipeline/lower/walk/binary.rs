@@ -199,6 +199,12 @@ impl<'m> Ctx<'m> {
                 {
                     return self.has_key(b, f, x);
                 }
+                if let CoreVal::Static(set) = y
+                    && let Some(table) = self.u().table(set)
+                {
+                    let (found, _) = self.place(b, x, &Rep::Mask(table))?;
+                    return Ok(found.unwrap_or_else(|| StagedVal::bool(true)));
+                }
                 let r = self.rep_of(y)?;
                 if let (Rep::Mask(id), Some((held, at))) = (&r, self.member_of(x))
                     && held == *id

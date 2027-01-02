@@ -71,7 +71,13 @@ impl Universes {
         let mut static_sorts = Vec::new();
         let mut constant_functions = Vec::new();
         let mut constants = Vec::new();
+        let mut tables: Vec<CanonValue> = Vec::new();
         visit_program(program, &mut |seen_now| match seen_now {
+            Seen::Val(CoreVal::Static(c), Use::Domain | Use::MembershipSet) if is_table(c) => {
+                if !tables.contains(c) {
+                    tables.push(c.clone());
+                }
+            }
             Seen::Val(v, keyish) => {
                 if let CoreVal::Static(c) = v {
                     let sort = sorts::of_value(c);
@@ -271,6 +277,16 @@ impl Universes {
             },
             Seen::State(..) => {}
         });
+        for table in &tables {
+            let sort = sorts::of_value(table);
+            static_sorts.push(sort.clone());
+            constant_functions.push(sort);
+            for row in rows(table) {
+                rooms.constant(row);
+                function_keys(row, &mut fun_keys);
+                row_parts(row, &mut seen, &mut fields, &mut constants);
+            }
+        }
         // DOMAIN lists every key a function of its sort may have in the form of that sort
         for sort in &program.temps {
             if let Sort::Function { dom, .. } = sort {
@@ -343,6 +359,7 @@ impl Universes {
             symbols: Vec::new(),
             compounds: Vec::new(),
             listed: Vec::new(),
+            tables: Vec::new(),
             rooms,
             packed_seqs: Vec::new(),
             seq_packs: HashMap::new(),
@@ -442,7 +459,23 @@ impl Universes {
             bounds,
             tree,
         )?;
+        tables.iter().try_for_each(|t| u.add_table(t))?;
         Ok(u)
+    }
+
+    /// Lays out the members of the known set `set` as constant tables
+    fn add_table(&mut self, set: &CanonValue) -> Result<(), DeclineReason> {
+        let sort = sorts::elem(&sorts::of_value(set));
+        let rep = Rep::of(&sort, self)?;
+        let at = u32::try_from(self.tables.len()).unwrap_or(u32::MAX);
+        let id = UniverseId(super::super::mask::TABLES.saturating_add(at));
+        let table = Universe::new(id, sort, rep, rows(set).to_vec(), self)
+            .map_err(|e| unsupported(format!("a table of a known set: {e}")))?
+            .ok_or_else(|| {
+                unsupported("a table of a known set whose members no column holds".into())
+            })?;
+        self.tables.push(table);
+        Ok(())
     }
 
     /// Build one ordered universe per member sort, including compatible constants and every
@@ -725,6 +758,55 @@ fn variant_names(sort: &Sort) -> Vec<&String> {
     }
 }
 
+/// Whether the known set `set` has more members than a register holds
+fn is_table(set: &CanonValue) -> bool {
+    rows(set).len() > MAX_SET_BITS
+}
+
+/// The members of `set`
+fn rows(set: &CanonValue) -> &[CanonValue] {
+    match set.node() {
+        Node::Set(xs) => xs,
+        Node::Bool(_)
+        | Node::Int(_)
+        | Node::Str(_)
+        | Node::Model(_)
+        | Node::Seq(_)
+        | Node::Rec(_)
+        | Node::Fun(_) => &[],
+    }
+}
+
+/// The parts of the table row `v` its columns need a place for. A column holds an integer as it
+/// is, so only one inside a set or a function joins the integers sets are held over
+fn row_parts(
+    v: &CanonValue,
+    seen: &mut Vec<CanonValue>,
+    fields: &mut BTreeSet<String>,
+    sets: &mut Vec<CanonValue>,
+) {
+    match v.node() {
+        Node::Int(_) => {}
+        Node::Bool(_) | Node::Str(_) | Node::Model(_) => {
+            // rows repeat few atoms
+            if !seen.contains(v) {
+                seen.push(v.clone());
+            }
+        }
+        Node::Seq(xs) => xs.iter().for_each(|x| row_parts(x, seen, fields, sets)),
+        Node::Rec(fs) => fs.iter().for_each(|(key, x)| {
+            if !fields.contains(key.as_str()) {
+                fields.insert(key.as_str().to_owned());
+            }
+            row_parts(x, seen, fields, sets);
+        }),
+        Node::Set(_) | Node::Fun(_) => {
+            scalars(v, seen, fields);
+            sets.push(v.clone());
+        }
+    }
+}
+
 /// Every scalar inside `v` and the field names needed to compare records
 pub(super) fn scalars(
     v: &CanonValue,
@@ -753,7 +835,7 @@ pub fn tested_sets(p: &CoreProgram) -> HashSet<TempId> {
         if let Seen::Val(CoreVal::Dynamic(t, _), role) = seen {
             match role {
                 Use::MembershipSet => tests.insert(*t),
-                Use::Key | Use::Value => other.insert(*t),
+                Use::Key | Use::Value | Use::Domain => other.insert(*t),
             };
         }
     });

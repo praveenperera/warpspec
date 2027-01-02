@@ -270,7 +270,8 @@ pub fn init_states(core: &VerifiedCore<'_, '_>) -> Result<init::InitStates, Lowe
     prepare(core, control)
         .and_then(|p| {
             let words = p.words as usize;
-            init::states(core.verified(), &p.fields, &p.u, words, control)
+            let tree = &core.layout().input().startup.tree;
+            init::states(core.verified(), &p.fields, &p.u, tree, words, control)
         })
         .map_err(ControlledError::unbounded)
 }
@@ -307,7 +308,8 @@ fn build_raw(
         words,
     } = prepare(core, control)?;
     u.compared = Compared::of(program, &var_reps, &u, repeats);
-    let mut init = init::states(core.verified(), &fields, &u, words as usize, control)?;
+    let tree = &input.startup.tree;
+    let mut init = init::states(core.verified(), &fields, &u, tree, words as usize, control)?;
     let view = if init.words.is_empty() && program.view.is_none() && layout.view.is_none() {
         None
     } else {

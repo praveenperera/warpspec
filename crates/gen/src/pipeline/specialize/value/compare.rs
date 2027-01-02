@@ -7,7 +7,7 @@ use warpspec_value::canon::{CanonValue, Node, OpError, ops};
 
 use super::super::apply::Constructor as Lambda;
 use super::super::env::{Bound, Env, lookup};
-use super::super::sets::TupleWidth;
+use super::super::sets::{TupleWidth, run};
 use super::super::stored::Compared;
 use super::super::varying::ModelTypes;
 use super::super::{Halt, R, Spec, St, members, model_member, sorts, static_int, unsupported};
@@ -447,6 +447,15 @@ impl<'a> Spec<'a> {
             && members(b).is_some_and(|m| m.is_empty())
         {
             return Ok(self.bool(false));
+        }
+        if let CoreVal::Static(b) = &set
+            && let Some((lo, hi)) = run(b)
+            && sorts::of(&x) == Sort::Int
+        {
+            let (lo, hi) = (self.tree.int(lo), self.tree.int(hi));
+            let above = self.compare(CoreBinOp::Ge, x.clone(), CoreVal::Static(lo), id)?;
+            let below = self.compare(CoreBinOp::Le, x, CoreVal::Static(hi), id)?;
+            return Ok(self.connect(true, above, below));
         }
         if let Some(held) = self.contains_all(&x, &set) {
             return Ok(self.bool(held));

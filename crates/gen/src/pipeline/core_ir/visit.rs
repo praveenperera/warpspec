@@ -2,8 +2,8 @@
 //! A visitor can take over a region when its result depends on control flow.
 
 use super::{
-    Action, Block, Collect, CoreBinOp, CoreExpr, CoreProgram, CoreVal, Def, Effect, End, FoldPlan,
-    FoldSource, Generated, IterPlan, Judge, SetSource, Sort, Stmt, TempId,
+    Action, Block, Collect, CoreBinOp, CoreExpr, CoreProgram, CoreVal, Def, Domain, Effect, End,
+    FoldPlan, FoldSource, Generated, IterPlan, Judge, SetSource, Sort, Stmt, TempId,
 };
 use warpspec_value::canon::CanonValue;
 
@@ -13,6 +13,8 @@ pub(crate) enum Use {
     Value,
     Key,
     MembershipSet,
+    /// The set a loop walks
+    Domain,
 }
 
 /// Binding and operand events, in evaluation order.
@@ -41,7 +43,13 @@ pub(crate) trait Visit<'a> {
 
     fn plan(&mut self, plan: &'a IterPlan) {
         for bound in &plan.bounds {
-            bound.domain.operands().for_each(|v| self.read(v));
+            match &bound.domain {
+                Domain::Set(set) => self.seen(Seen::Val(set, Use::Domain)),
+                Domain::Interval { lo, hi } => {
+                    self.read(lo);
+                    self.read(hi);
+                }
+            }
         }
     }
 

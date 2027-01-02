@@ -6,6 +6,7 @@ use warpspec_value::canon::{CanonValue, ops};
 
 use super::super::env::{Env, Scoped, Source};
 use super::super::{Halt, MAX_UNROLL, R, Spec, St, sorts, static_int};
+use super::each::walked;
 use crate::pipeline::analysis::{SetClass, lists_tuples};
 use crate::pipeline::core_ir::{Bound as PlanBound, CoreVal, Domain, IterPlan, Sort};
 use crate::pipeline::types::DeclineReason;
@@ -225,6 +226,7 @@ impl<'a> Spec<'a> {
         &mut self,
         domain: Domain,
     ) -> (PlanBound, CoreVal) {
+        let domain = walked(self.tree, domain);
         let sort = match &domain {
             Domain::Set(set) => sorts::elem(&sorts::of(set)),
             Domain::Interval { .. } => Sort::Int,

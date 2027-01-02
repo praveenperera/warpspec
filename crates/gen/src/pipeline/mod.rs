@@ -132,8 +132,9 @@ fn written(
     specialized: Specialized<'_, '_>,
     control: Polling<'_>,
 ) -> Result<(CompiledPackage, Weight), ControlledError> {
+    let tree = &specialized.layout().input().startup.tree;
     // a run would report the error, but the interpreter owns what TLC shows of it
-    if core_ir::init_only_fails(&specialized.program().init, control)? {
+    if core_ir::init_only_fails(&specialized.program().init, tree, control)? {
         return Err(DeclineReason::InitialEvaluation.into());
     }
     control.check()?;
