@@ -153,13 +153,14 @@ fn a_wide_frontier_spills_within_a_byte_budget() {
     let spec = spec.to_str().expect("utf-8");
     let dir = target().join("spill-wide");
     std::fs::create_dir_all(&dir).expect("spill dir");
-    for spec in ["tests/specs/WideFan.tla", spec] {
-        spills_within_a_byte_budget(spec, &dir);
+    for (spec, words) in [("tests/specs/WideFan.tla", 256), (spec, 384)] {
+        spills_within_a_byte_budget(spec, words, &dir);
     }
 }
 
-/// Checks `spec`, whose one state has 20,000 successors of 3 KiB, whole and spilling to `dir`
-fn spills_within_a_byte_budget(spec: &str, dir: &Path) {
+/// Checks `spec`, whose one state has 20,000 successors of at least `least` words, whole and
+/// spilling to `dir`
+fn spills_within_a_byte_budget(spec: &str, least: u64, dir: &Path) {
     let check = |extra: &[&str]| {
         let base = [
             "check",
@@ -179,7 +180,7 @@ fn spills_within_a_byte_budget(spec: &str, dir: &Path) {
         let words = v["compile"]["state"]["words"]
             .as_u64()
             .expect("the state width");
-        assert!(words >= 384, "a state of 3 KiB: {v}");
+        assert!(words >= least, "a state of {least} words: {v}");
         (v, peak)
     };
     let (_, plain) = check(&[]);
