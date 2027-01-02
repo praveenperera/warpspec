@@ -28,21 +28,21 @@ WORKING
 "Expected answer" is the exit code and counts of the brief's table. TLC itself has not been run here yet.
 
 ## Now
-The retry is pushed as `684171a7`. Its checks are still running.
+Pushed: the retry (`684171a7`) and four commits on top of it. Being tested: the fixed length of section 5, and the
+fixed domains of section 4 (`Present`).
 
-| Rows | State |
+| Rows | State on forced `jit` |
 | --- | --- |
-| `Ind`, `IndInt`, `Ninety`, 7, 8 | answered by the retry |
-| 11, 13 | answered, committed here, in test |
-| 12 | answered, committed here, in test |
-| 9, 10 | the state fits 512 words now, still stopped by the 64-key limit of section 4 |
-| 1-6, 14-16 | open, see `DESIGN.md` |
+| `Ind`, `IndInt`, `Ninety`, 7, 8 | TLC's counts, by the retry |
+| 11, 12, 13 | TLC's counts, pushed |
+| 3, 4, 5, 6, 9, 10 | TLC's exit code, counts, depth and trace length with section 4, not committed yet |
+| 1, 2, 14, 15, 16 | open, see `DESIGN.md` |
 
 Universes of 255, 256, 257 and 1,001 new members give TLC's counts on forced `jit`. At 3,999 the node budget refuses
 the set constructor before any search. v0.4.0 gave no answer within 40 s at 1,001 or 3,999.
 
 `RuntimeFcn` (rows 1, 2) spends its time in `Universes::collect`, which compares every temporary's sort with each of
-10,000 keys. It ends in the 64-key stop. Both go with section 4 of the design.
+10,000 keys. It needs the sorted list of section 4.
 
 ## Decisions so far
 - The retry has one owner, `src/dispatch/widen.rs`. A compiled search is denied every effect, so a discarded search
@@ -61,6 +61,17 @@ the set constructor before any search. v0.4.0 gave no answer within 40 s at 1,00
   stop on forced `jit` without the fix and give TLC's counts with it.
 - Rows 11 and 13: see section 2 of the design. Eleven small specs (`PickSubset*`, `New*`). Ten stop without the fix;
   `PickSubsetView` was answered before too and is kept as a neighbour.
+
+- A variable whose values all have one length has the shape of a tuple for the compiler too. Without that, an EXCEPT
+  on a 1,024-entry sequence tested for a key that is always there and decoded the whole value.
+- A map whose domain changes and has more than 64 possible keys stays an interned value, as it is today. That limit
+  chooses between two forms that both answer on the CPU; it causes no stop.
+
+## Losses found that belong to another rule
+- `x \cup {[s EXCEPT ![i] = v]}` for `s` taken from a set (`FixInSet`, `QOne`): v0.4.0 and TLC answer 25/20 and 13/4,
+  this branch stops with "unsupported construct in compiled model" on forced `jit`. The compiler refuses because TLC
+  may hold the member as a function it has not converted ("EXCEPT on a possibly unconverted lazy function" in
+  `specialize/value/update.rs`). No size is involved. Left for the work on function forms.
 
 ## Checks so far
 On the first commit, built alone in its own worktree unless marked:
