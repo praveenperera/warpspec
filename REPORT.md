@@ -1,50 +1,88 @@
-WORKING
+READY: cc3cd33d33c024168f117466294e64b2d298c466
 Mode:       1 "permissionMode":"auto"
 
 # Graph options (`--coverage`, `--dump-states`, `--dump-dot`), third session
 
-Takes over `cloud/graph-recording-b` at `a9efd688a` (nothing newer there at 15:08 UTC).
-The coverage rule is implemented in the interpreter and for compiled searches (JIT, and the
-rustc runner through the same log). The commits named `WIP` have no tests of their own yet.
+## Ready to merge
 
-## Set-up
+`cloud/graph-recording-c` at the commit above. It starts at `a9efd688a`, the tip of
+`cloud/graph-recording-b`, which has nothing newer.
 
-| item | result |
+**What it closes**
+
+- `--coverage` and `--dump-states` were wrong under temporal properties, after any failure and, in the Init row,
+  without liveness too. They now give TLC's rows and TLC's list in the interpreter, the JIT
+  and `auto`. The rustc runner reads the same log and gave TLC's rows on the one spec tried.
+- The three differences of form are stated in `docs/tlc-compatibility.md`, "State dumps and
+  coverage", with the remaining differences in coverage.
+- Two tests of the earlier sessions were wrong and now say what TLC does: a small `SUBSET {x}` is
+  listed by its members, and `--dump-dot` under an ALIAS is answered.
+
+**Where a merge can conflict**
+
+- `src/dispatch/attempt.rs`: four lines that raise `storage.graph` to `GraphDetail::Edges` where a run
+  has both `--coverage` and a temporal property with a tableau. The graph storage branch should
+  keep this rule: `ReadyRun::counts_revisits()` decides it.
+- `crates/interp/src/check/{recovery,witness}`, `diag.rs`: the counting itself.
+- `CHANGELOG.md`, `docs/{cli,architecture,tlc-compatibility}.md`.
+
+**Checks that ran**
+
+| check | result |
 | --- | --- |
-| clone, push | work |
-| toolchain | stable Rust 1.100.1, Java 21 |
-| TLC | built from `faafd1753`; ant and CommunityModules checksums match the workflow |
-| v0.4.0 binary | runs, checksum matches the release |
-| `tlaplus/Examples` at `286420be1` | fetched, so the tests that read `corpus/` can run |
-| free disk | 60 GB |
-| `cargo check --locked -p warpspec --tests` | passes, 42 s |
-| `cloud/data` | has no `graph-recording-c.tsv`: no listed v0.4.0 tests for this branch |
+| `cargo fmt --all -- --check` | passes |
+| `cargo clippy --workspace --all-targets -- -D warnings`, and for `xtask` | pass |
+| `cargo xtask check-arch`, `check-internal-ids` | pass |
+| `warpspec-interp --lib` | 147 passed |
+| `tests/coverage.rs` (new) | 5 passed: 93 TLC answers on three engine choices |
+| `dot_alias` 5, `finalize_fixtures` 8, `gpu_report` 14, `parity_modes_and_determinism` 8, `everystate_cli_parity` 9, `schema` 26 | pass (run one commit before the last interpreter change) |
+| `cli_surface` | 43 passed; 3 failed on old expectations, corrected and passing alone |
+| `claim_decode_and_view_replay` | 16 passed; 1 failed, showed a real gap, fixed and passing alone |
+| `tier0` | 40 passed; 1 depends on the size of an unoptimized binary, failed on my optimized build and passes on the normal one |
+| `check`, the graph and coverage tests | 9 pass, 2 rustc ones still running |
 
-## State of the four tasks
+**Still missing**
 
-1. Suites and sweep: the optimized test build of the finished code is running, nothing has run yet.
-2. Coverage and state list under liveness, and the Init row: done, with `tests/coverage.rs` (72 TLC
-   answers, each in the interpreter, forced `jit` and `auto`; all four tests fail on the head this
-   session began with) and the documentation.
-3. Done: see `docs/tlc-compatibility.md`, "State dumps and coverage".
-4. Not started.
+- `tests/tlc.rs`, `tests/tool_frames.rs` and the rest of `tests/check.rs` are running or queued.
+- The integration tests of `abi`, `host`, `interp`, `tlc-value`, `trace`, `value` and `gen`, and the
+  filtered `soundness_audit` modules.
+- The sweep of the regression configurations against `7e32ce302`.
+- Speed and memory of the final code. Not measured: what the extra walk of a filtered Init
+  and the fuller log cost under `--coverage`.
+- What `results/release-inventory.json` needs.
 
-400 random specs against TLC (half with SYMMETRY, VIEW, CONSTRAINT or a temporal property), in the
-interpreter: 379 equal in exit, totals, every row, state list and trace (depth checked on 200), 16 differ (11 violations
-in Init, where TLC prints no coverage, and 5 other lassos) and 5 are refused, as on the base.
+## Compared with TLC (exit, totals, every row, state list)
 
-## Compared with TLC so far (interpreter and forced `jit`: exit, totals, every row, state list)
-
-| probe set | cases | equal to TLC | differences |
+| probe set | cases | equal to TLC | the rest |
 | --- | --- | --- | --- |
 | Revisits, errors, traces (`CoverAgain`) | 20 | 19 | `cycle`: another lasso |
 | Passing tableau checks, half with SYMMETRY or VIEW, half with a CONSTRAINT | 24 | 24 | |
 | Init forms, SYMMETRY, VIEW, CONSTRAINT | 22 | 22 | |
-| Violations under SYMMETRY and VIEW | 10 | 2 | other lassos, and refusals the base has too |
+| A check that raises on a successor (`CoverRaise`) | 21 | 21 | forced `jit` refuses 2, as the base |
+| Violations under SYMMETRY and VIEW | 10 | 2 | 5 other lassos, 3 refusals the base has too |
+| 400 random specs, interpreter | 400 | 379 | 11 violations in Init, 5 other lassos, 5 refusals the base has too |
+| the same, forced `jit` | 400 | 367 | 14 with an Init violation or another lasso, 19 refusals |
+| the same, `auto` | 400 | 380 | 16 as in the interpreter, 4 refusals |
 
-A lasso's count follows the printed lasso, and TLC's own choice changes between runs: one
-configuration gave `Add` 21:44 and then 21:42 with the same `-fp 0`. So the rule is fixed, but a
-temporal counterexample has no single right number. WarpSpec counts for the lasso it prints.
+Two seeds, half of the specs with SYMMETRY, VIEW, CONSTRAINT or a temporal property. They ran before
+the fix for raising checks, which changes only the rows after an evaluation error. The random specs also match in their traces, and
+on the second seed in depth for the interpreter.
+
+TLC prints no coverage when an initial state violates an invariant; WarpSpec prints an Init row, as v0.4.0
+did. A lasso's count follows the printed lasso, and TLC's own choice changes between runs: one
+configuration gave `Add` 21:44 and then 21:42 with the same `-fp 0`. So a temporal counterexample
+has no single right number. WarpSpec counts for the lasso it prints.
+
+The earlier report called the coverage of the violation spec `Jugs` the same as TLC's. It was not: v0.4.0 and the
+earlier head gave `FillSmall` 2:12 where TLC gives 2:24. It is now 2:24.
+
+## Decisions
+
+- Init's JSON fields keep their names and hold TLC's numbers, as `docs/cli.md` explains.
+- A raised or missing VIEW match while only counting goes on from the state TLC would take. It does not stop a
+  check that has an answer.
+- Under SYMMETRY the counts come from the reduced graph, as in TLC, and the lasso from the full one.
+- TLC's constraint rows and its rows per unnamed disjunct stay unprinted, as in v0.4.0.
 
 ## TLC's coverage rule (one worker)
 
@@ -87,7 +125,10 @@ not changed them; the project owner decides:
 - The same under a VIEW stops with "an earlier successor that fingerprints alike".
 - A temporal violation under a VIEW stops on a forced `jit`. The interpreter answers.
 
-**Init row.** It differed from TLC without liveness too, in v0.4.0 as well; now fixed. TLC prints
-`generated : generated + rejected`, where a rejected candidate has every variable assigned and
-then fails a later conjunct. WarpSpec printed `distinct : generated`. Example:
-`x = 0 /\ y \in {1,2,3} /\ y < 3` is `2:3` in TLC and was `2:2` in WarpSpec.
+- A set variable that only ever holds `{}`, used as `\E p \in P : p \in s /\ s' = s \ {p}`, stops on a
+  forced `jit` with "a value held as Atom(Model) used as Bool". v0.4.0's `jit` and today's `auto`
+  answer it. It is the most common refusal in the random specs (14 of 400).
+- A liveness PROPERTY under a VIEW (random spec R1x77) stops with "merged states could not be shown to
+  agree on temporal predicates". v0.4.0 passed it, as TLC does.
+- A successor that leaves a variable unassigned stops a forced `jit` ("missing unassigned successor
+  evidence"). `auto` answers.
