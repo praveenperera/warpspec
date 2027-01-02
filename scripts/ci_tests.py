@@ -117,13 +117,12 @@ MACOS_TLC_SHARDS = 2
 
 # The suites a change that differs by system runs there. The full batch also runs the longer ones,
 # the generator's tests that start the command line, and tlc.rs
-# The times recorded for PLATFORM_GENERATED are estimates until a full batch has run them
 PLATFORM_CORE = ("alias", "cache_doctor", "code_cache", "conform", "dfid", "metamorphic", "progress",
                  "schema", "seq_errors", "single_binary", "warm_traced_cache")
 PLATFORM_SLOW = ("cache_eviction", "upgrade")
 PLATFORM_GENERATED = ("io_replay", "parallel_cdot_count_parity", "pipeline_cli", "small_shapes_cli", "symmetry")
 PLATFORM_CLI = (*PLATFORM_CORE, *PLATFORM_SLOW, *PLATFORM_GENERATED)
-# The jobs they share, each of which builds warpspec: 11 minutes on Windows and 8 on macOS from a
+# The jobs they share, each of which builds warpspec: 10 minutes on Windows and 8 on macOS from a
 # cold cache, and as long again for every further job
 PLATFORM_SHARDS = {"macos": 2, "windows": 3}
 PLATFORM_PARTS = {f"{system}-{part}" for system in PLATFORM_SHARDS for part in ("core", "cli", "generator")}
