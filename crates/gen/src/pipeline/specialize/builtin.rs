@@ -16,7 +16,6 @@ mod injective;
 mod sequence;
 mod union;
 
-use sequence::is_sequence;
 use warpspec_abi::FaultCause;
 use warpspec_sema::evaluation::FunctionTarget;
 use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind, JavaNative};
@@ -26,6 +25,7 @@ use warpspec_value::integer::Division;
 
 use super::bags::Combine;
 use super::env::Env;
+use super::operand::Reads;
 use super::value::{Demand, all_static, comparable};
 use super::varying::ModelTypes;
 use super::{Halt, Mode, R, Spec, St, members, sorts, static_bool, static_int, unsupported};
@@ -256,14 +256,10 @@ impl<'a> Spec<'a> {
                     unsupported("IsFiniteSet of a value that is no listed set")
                 }
             },
-            B::Len => {
-                let v = arg(0);
-                if matches!(&v, CoreVal::Dynamic(_, s) if !is_sequence(s) && !matches!(s, Sort::Dynamic | Sort::Symbol))
-                {
-                    return unsupported("Len of a value whose sort is no sequence");
-                }
-                self.length(&v, id)
-            }
+            B::Len => match arg(0) {
+                v @ CoreVal::Static(_) => self.length(&v, id),
+                v @ CoreVal::Dynamic(..) => self.sequence_len(&v, Reads::TupleOrString, "Len", id),
+            },
             B::Head | B::Tail => self.head_tail(b == B::Head, arg(0), id),
             B::Append | B::Concat => self.extend(b == B::Append, arg(0), arg(1), id),
             B::AtAt => self.merge(args, [arg(0), arg(1)], id),
@@ -491,7 +487,7 @@ impl<'a> Spec<'a> {
     }
 
     /// Short-circuit over a domain without constructing a set of results.
-    fn test_members(
+    pub(super) fn test_members(
         &mut self,
         all: bool,
         domain: Domain,

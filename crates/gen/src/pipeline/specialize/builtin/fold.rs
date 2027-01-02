@@ -6,8 +6,8 @@ use warpspec_value::canon::Node;
 
 use super::super::entries::{Evaluated, Repeats};
 use super::super::env::{Bound, Env};
+use super::super::operand::Reads;
 use super::super::{Halt, R, Spec, St, sorts, static_int, unsupported};
-use super::sequence::is_sequence;
 use crate::pipeline::analysis::{
     FoldMethod, FuncKind, MAX_SET_BITS, ShapeId, Shapes, Span, over_interval,
 };
@@ -86,32 +86,20 @@ impl<'a> Spec<'a> {
         }
         let shape = sorts::of(input);
         let varies = shape == Sort::Dynamic && matches!(input, CoreVal::Dynamic(..));
-        if varies && method != FoldMethod::Set {
-            // the methods refuse a value of another kind than they walk before any step
-            let sequence = matches!(
-                method,
-                FoldMethod::Left
-                    | FoldMethod::Right
-                    | FoldMethod::LeftDomain
-                    | FoldMethod::RightDomain
-            );
-            let op = match sequence {
-                true => ArenaOp::Len,
-                false => ArenaOp::ModuleDomain,
-            };
-            self.on_arena(op, [input.clone()], id)?;
-        } else if matches!(
+        // the methods refuse a value of another kind than they walk before any step
+        let sequence = matches!(
             method,
             FoldMethod::Left | FoldMethod::Right | FoldMethod::LeftDomain | FoldMethod::RightDomain
-        ) && !is_sequence(&shape)
-        {
-            return self.fail(
-                FaultCause::ModuleError,
-                "Expected a sequence as the fold argument".into(),
-                id,
-            );
-        }
-        if method != FoldMethod::Set && !varies && !shape.is_function() {
+        );
+        let length = match sequence {
+            true => Some(self.sequence_len(input, Reads::Tuple, "A fold", id)?),
+            false => None,
+        };
+        if length.is_some() || method == FoldMethod::Set {
+            // tested above, and below where it is listed
+        } else if varies {
+            self.on_arena(ArenaOp::ModuleDomain, [input.clone()], id)?;
+        } else if !shape.is_function() {
             let name = if method == FoldMethod::Bag {
                 "FoldBag"
             } else if method == FoldMethod::OnSet {
@@ -214,9 +202,8 @@ impl<'a> Spec<'a> {
         });
         self.fold_steps(base.clone(), plan, id, |s, acc| {
             let mut k = key.clone();
-            if method.reverse() {
-                let len = s.length(input, id)?;
-                let offset = s.arith(CoreBinOp::Sub, len, k, id)?;
+            if let (true, Some(len)) = (method.reverse(), &length) {
+                let offset = s.arith(CoreBinOp::Sub, len.clone(), k, id)?;
                 k = s.arith(CoreBinOp::Add, offset, CoreVal::Static(s.tree.int(1)), id)?;
             }
             if method == FoldMethod::Bag {

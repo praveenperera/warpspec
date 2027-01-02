@@ -41,6 +41,7 @@ mod folds;
 mod guard;
 mod kinds;
 mod lexical;
+mod operand;
 mod outcome;
 mod product;
 mod roots;
