@@ -26,3 +26,21 @@ Code is at the head of `cloud/enabled-in-instances` (on top of the draft `627d7a
 - `crates/gen/tests/pipeline_actions.rs` asserted that a captured operator is declined. It now asserts that it compiles, and the decline is asserted for a scope past the capture limit.
 - `xtask/src/sentinel.rs` needed a closure type to compile its tests on this toolchain.
 - `corpus/examples` was fetched at the commit the brief names, into the ignored folder.
+
+## Random and directed comparison
+
+Each model is compared with TLC on exit code, generated, distinct, depth, property or error, and trace. Models SANY rejects are left out.
+
+| Models | `auto` | `interp` | forced `jit` | v0.4.0 default | v0.4.0 forced `jit` |
+|---|---|---|---|---|---|
+| Random, 4 seeds (1,348) | 1,348 equal | 1,348 equal | 1,136 equal, 212 stops | 494 equal, 23 wrong, 831 stops | 493 equal, 4 wrong, 851 stops |
+
+The directed folders (about 1,400 models: every form of the brief, nested instances, `LET` shapes, property names, captured operators) are equal to TLC on `auto` and `interp`, apart from four models of the two documented TLC soundness bugs, where WarpSpec keeps the sound answer. Forced `jit` gives no other wrong answer.
+
+## Losses against v0.4.0, for the owner to approve by name
+
+All are forced `--cpu-backend jit` stops (exit 1, no answer) that the parent `7e32ce3` already has. `auto` and `interp` answer every one.
+
+- **`ENABLED` in a `CONSTRAINT`, `ACTION_CONSTRAINT` or `Init`**, with or without an instance: "an ENABLED outside a predicate over a stored state". It is the only reason any of the random models v0.4.0's JIT answered stops now (29 of 1,348). `master` refuses it on purpose (`EnabledState::NotStored`), so I did not rework it here.
+- **`PrintT` in an action**, with or without an operator argument: "the compilation is granted no effects". It belongs to the branch that changes the compiler's effects.
+- **A non-boolean invariant**, such as `T == []c` with `c` an integer: v0.4.0's JIT gave TLC's error.
