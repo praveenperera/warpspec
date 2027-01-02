@@ -52,7 +52,7 @@ pub struct DeviceExit {
     claim: ExitClaim,
     progress: Option<LevelProgress>,
     /// How long the run built or loaded its kernels before the search
-    pub(crate) build: Duration,
+    build: Duration,
 }
 
 impl DeviceExit {
@@ -79,6 +79,11 @@ impl DeviceExit {
     /// The counts a level-synchronous search had when a buffer stopped it, never TLC's totals
     pub fn progress(&self) -> Option<&LevelProgress> {
         self.progress.as_ref()
+    }
+
+    /// How long the run built or loaded its kernels before the search
+    pub fn build(&self) -> Duration {
+        self.build
     }
 
     /// The claim, for the supervisor
