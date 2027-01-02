@@ -45,6 +45,8 @@ A runner fault fails verification on either side, regardless of version. For a c
 
 Capture one file per shard on a single platform (Linux or macOS). Use the same candidate commit on every machine.
 
+Leave `WARPSPEC_PREBUILT_MANIFEST` unset, unless it names binaries of this commit. The collector refuses a manifest with no `commit_sha` or with another commit’s.
+
 ```bash
 for k in {1..18}; do
   cargo xtask release-evidence "$inputs" --run "audit-$k"
