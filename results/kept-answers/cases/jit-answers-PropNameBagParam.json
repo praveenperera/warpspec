@@ -1,0 +1,445 @@
+{
+  "case": {
+    "id": "jit-answers-PropNameBagParam",
+    "spec": "results/kept-answers/specs/jit-answers/PropNameBagParam.tla",
+    "cfg": "PropNameBagParam"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "PropNameBagParam.cfg": "b92329dc00792e96aa80707d4a7e72c462eed38efe33fb700f7254e374e576b9",
+    "PropNameBagParam.tla": "8979ac5eff578c3b3d8eda99700ac1e9ea6823f2dae8ce303b6686a13f16f677"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 13,
+        "counts": null,
+        "failure": {
+          "properties": [
+            "G"
+          ]
+        },
+        "trace": [
+          {
+            "x": "TRUE",
+            "y": "TRUE"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 13,
+        "counts": null,
+        "failure": {
+          "properties": [
+            "G"
+          ]
+        },
+        "trace": [
+          {
+            "x": "TRUE",
+            "y": "TRUE"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 13,
+        "counts": null,
+        "failure": {
+          "properties": [
+            "G"
+          ]
+        },
+        "trace": [
+          {
+            "x": "TRUE",
+            "y": "TRUE"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "line 7, col 69 to line 7, col 80 of module PropNameBagParam"
+        },
+        "trace": [
+          {
+            "x": "TRUE",
+            "y": "TRUE"
+          },
+          {
+            "x": "FALSE",
+            "y": "TRUE"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "line 7, col 69 to line 7, col 80 of module PropNameBagParam"
+        },
+        "trace": [
+          {
+            "x": "TRUE",
+            "y": "TRUE"
+          },
+          {
+            "x": "FALSE",
+            "y": "TRUE"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported by the interpreter: the PROPERTY Prop unfolds library operator BagIn, which TLC may compute in Java"
+      }
+    },
+    "auto_cold": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 1,
+            "distinct": 1,
+            "depth": 1
+          },
+          "failure": {
+            "properties": [
+              "F"
+            ]
+          },
+          "trace": [
+            {
+              "x": "TRUE",
+              "y": "TRUE"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_warm": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 1,
+            "distinct": 1,
+            "depth": 1
+          },
+          "failure": {
+            "properties": [
+              "F"
+            ]
+          },
+          "trace": [
+            {
+              "x": "TRUE",
+              "y": "TRUE"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_unprobed": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 1,
+            "distinct": 1,
+            "depth": 1
+          },
+          "failure": {
+            "properties": [
+              "F"
+            ]
+          },
+          "trace": [
+            {
+              "x": "TRUE",
+              "y": "TRUE"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 1,
+            "distinct": 1,
+            "depth": 1
+          },
+          "failure": {
+            "properties": [
+              "F"
+            ]
+          },
+          "trace": [
+            {
+              "x": "TRUE",
+              "y": "TRUE"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_table": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 1,
+            "distinct": 1,
+            "depth": 1
+          },
+          "failure": {
+            "properties": [
+              "F"
+            ]
+          },
+          "trace": [
+            {
+              "x": "TRUE",
+              "y": "TRUE"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_fp128": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 1,
+            "distinct": 1,
+            "depth": 1
+          },
+          "failure": {
+            "properties": [
+              "F"
+            ]
+          },
+          "trace": [
+            {
+              "x": "TRUE",
+              "y": "TRUE"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_fp128": {
+      "answered": {
+        "answer": {
+          "exit": 13,
+          "counts": {
+            "generated": 1,
+            "distinct": 1,
+            "depth": 1
+          },
+          "failure": {
+            "properties": [
+              "F"
+            ]
+          },
+          "trace": [
+            {
+              "x": "TRUE",
+              "y": "TRUE"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the liveness pass keeps its own state graph; --compact needs --skip-liveness"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the liveness pass keeps its own state graph; --compact needs --skip-liveness"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the liveness pass keeps its own state graph; --compact needs --skip-liveness"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the liveness pass keeps its own state graph; --compact needs --skip-liveness"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "usage",
+        "message": "checkpoints save the safety search, and the liveness pass keeps its own state graph; --checkpoint and --recover need --skip-liveness"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "usage",
+        "message": "checkpoints save the safety search, and the liveness pass keeps its own state graph; --checkpoint and --recover need --skip-liveness"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "usage",
+        "message": "checkpoints save the safety search, and the liveness pass keeps its own state graph; --checkpoint and --recover need --skip-liveness"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "usage",
+        "message": "checkpoints save the safety search, and the liveness pass keeps its own state graph; --checkpoint and --recover need --skip-liveness"
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--continue checks safety only; pass --skip-liveness to leave the model's liveness PROPERTIES unchecked"
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--continue checks safety only; pass --skip-liveness to leave the model's liveness PROPERTIES unchecked"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--dfid checks invariants, []P properties and deadlock only; the model has other PROPERTIES, so pass --skip-liveness"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--dfid checks invariants, []P properties and deadlock only; the model has other PROPERTIES, so pass --skip-liveness"
+      }
+    },
+    "auto_simulate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_simulate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_generate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_generate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    }
+  }
+}

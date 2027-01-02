@@ -2574,6 +2574,236 @@ cfg = "LiveAtomStepOverflow"
 flags = { tlc_ints = true }
 
 [[case]]
+id = "jit-answers-MixedKindsError"
+spec = "results/kept-answers/specs/jit-answers/MixedKindsError.tla"
+cfg = "MixedKindsError"
+
+[[case]]
+id = "jit-answers-MixedKindsExcept"
+spec = "results/kept-answers/specs/jit-answers/MixedKindsExcept.tla"
+cfg = "MixedKindsExcept"
+
+[[case]]
+id = "jit-answers-MixedKindsTwoBounds"
+spec = "results/kept-answers/specs/jit-answers/MixedKindsTwoBounds.tla"
+cfg = "MixedKindsTwoBounds"
+
+[[case]]
+id = "jit-answers-CupLazyPrint"
+spec = "results/kept-answers/specs/jit-answers/s_CupLazyPrint.tla"
+cfg = "s_CupLazyPrint"
+
+[[case]]
+id = "jit-answers-EmptyValue"
+spec = "results/kept-answers/specs/jit-answers/s_EmptyValue.tla"
+cfg = "s_EmptyValue"
+
+[[case]]
+id = "jit-answers-Hd1"
+spec = "results/kept-answers/specs/jit-answers/s_Hd1.tla"
+cfg = "s_Hd1"
+
+[[case]]
+id = "jit-answers-Hd9"
+spec = "results/kept-answers/specs/jit-answers/s_Hd9.tla"
+cfg = "s_Hd9"
+
+[[case]]
+id = "jit-answers-Hg10"
+spec = "results/kept-answers/specs/jit-answers/s_Hg10.tla"
+cfg = "s_Hg10"
+
+[[case]]
+id = "jit-answers-Hg14"
+spec = "results/kept-answers/specs/jit-answers/s_Hg14.tla"
+cfg = "s_Hg14"
+
+[[case]]
+id = "jit-answers-Hg16"
+spec = "results/kept-answers/specs/jit-answers/s_Hg16.tla"
+cfg = "s_Hg16"
+
+[[case]]
+id = "jit-answers-Hg6"
+spec = "results/kept-answers/specs/jit-answers/s_Hg6.tla"
+cfg = "s_Hg6"
+
+[[case]]
+id = "jit-answers-Hg8"
+spec = "results/kept-answers/specs/jit-answers/s_Hg8.tla"
+cfg = "s_Hg8"
+
+[[case]]
+id = "jit-answers-Hj1"
+spec = "results/kept-answers/specs/jit-answers/s_Hj1.tla"
+cfg = "s_Hj1"
+
+[[case]]
+id = "jit-answers-Hl4"
+spec = "results/kept-answers/specs/jit-answers/s_Hl4.tla"
+cfg = "s_Hl4"
+
+[[case]]
+id = "jit-answers-Hq7"
+spec = "results/kept-answers/specs/jit-answers/s_Hq7.tla"
+cfg = "s_Hq7"
+
+[[case]]
+id = "jit-answers-Ht12"
+spec = "results/kept-answers/specs/jit-answers/s_Ht12.tla"
+cfg = "s_Ht12"
+
+[[case]]
+id = "jit-answers-Ht20"
+spec = "results/kept-answers/specs/jit-answers/s_Ht20.tla"
+cfg = "s_Ht20"
+
+[[case]]
+id = "jit-answers-Ht4"
+spec = "results/kept-answers/specs/jit-answers/s_Ht4.tla"
+cfg = "s_Ht4"
+
+[[case]]
+id = "jit-answers-K0x16"
+spec = "results/kept-answers/specs/jit-answers/s_K0x16.tla"
+cfg = "s_K0x16"
+
+[[case]]
+id = "jit-answers-K0x25"
+spec = "results/kept-answers/specs/jit-answers/s_K0x25.tla"
+cfg = "s_K0x25"
+
+[[case]]
+id = "jit-answers-K0x8"
+spec = "results/kept-answers/specs/jit-answers/s_K0x8.tla"
+cfg = "s_K0x8"
+
+[[case]]
+id = "jit-answers-K14x19"
+spec = "results/kept-answers/specs/jit-answers/s_K14x19.tla"
+cfg = "s_K14x19"
+
+[[case]]
+id = "jit-answers-K14x3"
+spec = "results/kept-answers/specs/jit-answers/s_K14x3.tla"
+cfg = "s_K14x3"
+
+[[case]]
+id = "jit-answers-K3x6"
+spec = "results/kept-answers/specs/jit-answers/s_K3x6.tla"
+cfg = "s_K3x6"
+
+[[case]]
+id = "jit-answers-K4x10"
+spec = "results/kept-answers/specs/jit-answers/s_K4x10.tla"
+cfg = "s_K4x10"
+
+[[case]]
+id = "jit-answers-K6x3"
+spec = "results/kept-answers/specs/jit-answers/s_K6x3.tla"
+cfg = "s_K6x3"
+
+[[case]]
+id = "jit-answers-KeyPrintStr"
+spec = "results/kept-answers/specs/jit-answers/s_KeyPrintStr.tla"
+cfg = "s_KeyPrintStr"
+
+[[case]]
+id = "jit-answers-LazyProduct"
+spec = "results/kept-answers/specs/jit-answers/s_LazyProduct.tla"
+cfg = "s_LazyProduct"
+
+[[case]]
+id = "jit-answers-LazyRecSet"
+spec = "results/kept-answers/specs/jit-answers/s_LazyRecSet.tla"
+cfg = "s_LazyRecSet"
+
+[[case]]
+id = "jit-answers-LazySubset"
+spec = "results/kept-answers/specs/jit-answers/s_LazySubset.tla"
+cfg = "s_LazySubset"
+
+[[case]]
+id = "jit-answers-NormalizedFnFuncSetMem"
+spec = "results/kept-answers/specs/jit-answers/NormalizedFnFuncSetMem.tla"
+cfg = "NormalizedFnFuncSetMem"
+
+[[case]]
+id = "jit-answers-PropNameBagParam"
+spec = "results/kept-answers/specs/jit-answers/PropNameBagParam.tla"
+cfg = "PropNameBagParam"
+
+[[case]]
+id = "jit-answers-PropNameRelation"
+spec = "results/kept-answers/specs/jit-answers/PropNameRelation.tla"
+cfg = "PropNameRelation"
+
+[[case]]
+id = "jit-answers-RegB0"
+spec = "results/kept-answers/specs/jit-answers/s_RegB0.tla"
+cfg = "s_RegB0"
+
+[[case]]
+id = "jit-answers-RemoveTrue"
+spec = "results/kept-answers/specs/jit-answers/s_RemoveTrue.tla"
+cfg = "s_RemoveTrue"
+
+[[case]]
+id = "jit-answers-Sym"
+spec = "results/kept-answers/specs/jit-answers/s_Sym.tla"
+cfg = "s_Sym"
+
+[[case]]
+id = "jit-answers-Unbuilt"
+spec = "results/kept-answers/specs/jit-answers/s_Unbuilt.tla"
+cfg = "s_Unbuilt"
+
+[[case]]
+id = "jit-answers-Unbuilt_2"
+spec = "results/kept-answers/specs/jit-answers/s_Unbuilt_2.tla"
+cfg = "s_Unbuilt_2"
+
+[[case]]
+id = "jit-answers-Unbuilt_3"
+spec = "results/kept-answers/specs/jit-answers/s_Unbuilt_3.tla"
+cfg = "s_Unbuilt_3"
+
+[[case]]
+id = "jit-answers-Unbuilt_4"
+spec = "results/kept-answers/specs/jit-answers/s_Unbuilt_4.tla"
+cfg = "s_Unbuilt_4"
+
+[[case]]
+id = "jit-answers-Unbuilt_5"
+spec = "results/kept-answers/specs/jit-answers/s_Unbuilt_5.tla"
+cfg = "s_Unbuilt_5"
+
+[[case]]
+id = "jit-answers-Unbuilt_6"
+spec = "results/kept-answers/specs/jit-answers/s_Unbuilt_6.tla"
+cfg = "s_Unbuilt_6"
+
+[[case]]
+id = "jit-answers-Unbuilt_7"
+spec = "results/kept-answers/specs/jit-answers/s_Unbuilt_7.tla"
+cfg = "s_Unbuilt_7"
+
+[[case]]
+id = "jit-answers-Unbuilt_8"
+spec = "results/kept-answers/specs/jit-answers/s_Unbuilt_8.tla"
+cfg = "s_Unbuilt_8"
+
+[[case]]
+id = "LargeSubset"
+spec = "crates/interp/tests/specs/LargeSubset.tla"
+cfg = "LargeSubset"
+
+[[case]]
+id = "SubsetDeadline"
+spec = "crates/interp/tests/specs/SubsetDeadline.tla"
+cfg = "SubsetDeadline"
+
+[[case]]
 id = "LongBetween"
 spec = "results/kept-answers/specs/tuple-keys/LongBetween.tla"
 cfg = "LongBetween"
