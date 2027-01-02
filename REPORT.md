@@ -6,12 +6,12 @@ The branch starts at `0fa0f783`, the last commit of `cloud/default-losses`. The 
 
 | Task | State |
 | --- | --- |
-| Item 1: `-lncheck off` with `VIEW` and `SYMMETRY` (`0fa0f783`) | pushed by the earlier session, being checked here |
+| Item 1: `-lncheck off` with `VIEW` and `SYMMETRY` (`0fa0f783`) | checked against TLC and v0.4.0. Found a soundness bug: a safety part of a temporal property that names a symmetric value got a false pass. Fixed locally on interp and jit, tests running |
 | `0932bed0` Recover a VIEW's trace through unlisted sets | pushed, being checked here |
 | `47cdbe7c` Require a forced overflow stop only when fixed | pushed, being checked here |
 | `ffabdf15` Refuse a safety path that violates nothing | pushed, being checked here |
-| Item 2: a hidden counter that grows (`CountedLogs`) | done in `99b90652`: exit 13, 3 generated, 2 distinct, as TLC |
-| Item 3: forced `jit` on `GrowingLogs` and `CountedLogs` | answers in exact and `--spill`, tests running, commit follows |
+| Item 2: a hidden counter that grows (`CountedLogs`) | done in `99b90656`: exit 13, 3 generated, 2 distinct, as TLC |
+| Item 3: forced `jit` on `GrowingLogs` and `CountedLogs` | done in `98eb5b38`, exact and `--spill`. Both versions refuse `--compact` under any VIEW |
 | `IOExec(..) = [..]` | open |
 | Final checks on the whole branch | open |
 
