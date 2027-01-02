@@ -2034,7 +2034,7 @@ fn a_combination_tests_a_built_set_as_it_was_written() {
                 "x' \\in (s' \\cap {{m \\in ((1..2) \\X {{0}}) : PrintT(m) /\\ Cardinality(s') = 2}})"
             ),
             &written[..],
-            untold,
+            Some(Decline::SetOrder),
         ),
     ]
     .map(|(name, rest, prints, why)| (name, format!("s' = {TWICE} /\\ {rest}"), prints, why));

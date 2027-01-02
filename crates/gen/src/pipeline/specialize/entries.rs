@@ -9,7 +9,7 @@ use warpspec_value::entries::{self, Allocation};
 use super::env::{Callable, Env};
 use super::order::WalkOrder;
 use super::sets::SetVal;
-use super::value::{Demand, all_static, comparable};
+use super::value::{all_static, comparable};
 use super::{Halt, R, Spec, St, sorts, static_bool, static_int};
 use crate::pipeline::analysis::{FuncKind, MAX_REPEATS, kept};
 use crate::pipeline::core_ir::{CoreBinOp, CoreVal, SetOp, Sort};
