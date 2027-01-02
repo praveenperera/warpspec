@@ -207,6 +207,7 @@ impl<'a> Spec<'a> {
                 Demand::Value
                 | Demand::Evaluated
                 | Demand::Listed
+                | Demand::Opened
                 | Demand::Normalized
                 | Demand::Sorted
                 | Demand::SameKind
@@ -231,6 +232,7 @@ impl<'a> Spec<'a> {
             (
                 Demand::Value
                 | Demand::Listed
+                | Demand::Opened
                 | Demand::Normalized
                 | Demand::Sorted
                 | Demand::SameKind

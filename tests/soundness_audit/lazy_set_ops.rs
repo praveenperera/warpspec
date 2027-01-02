@@ -898,3 +898,90 @@ fn a_function_set_over_two_kinds_fails_only_where_tlc_lists_it() {
         ],
     );
 }
+
+/// Sorting compares each two members that end up next to each other. TLC fails on any order
+/// where two of them hold different kinds at their first difference, and passes where that comes
+/// only after an earlier difference
+#[test]
+fn a_clash_inside_the_members_of_a_domain_fails_only_where_sorting_reaches_it() {
+    check_formulas(
+        &[
+            ("TupleApart", r"\A e \in {<<1,2>>, <<2,{}>>} : TRUE"),
+            (
+                "RecordApart",
+                r"\A e \in {[a |-> 1, b |-> {}], [a |-> 2, b |-> 1]} : TRUE",
+            ),
+            ("LengthApart", r"\A e \in {<<>>, <<{}>>, <<1,2>>} : TRUE"),
+            ("ModelApart", r"\A e \in {<<a,2>>, <<b,{}>>} : TRUE"),
+        ],
+        &[
+            ("TupleClash", r"\A e \in {<<1>>, <<{}>>} : TRUE"),
+            (
+                "TupleClashBetween",
+                r"\A e \in {<<1,2>>, <<2,{}>>, <<1,{}>>} : TRUE",
+            ),
+            ("RecordClash", r"\E e \in {[a |-> 1], [a |-> {}]} : TRUE"),
+            ("SetClash", r"\A e \in {{1}, {{}}, {1,2}} : TRUE"),
+            ("Chosen", r"(CHOOSE e \in {<<1>>, <<{}>>} : TRUE) # 1"),
+            ("Mapped", r"{e[1] : e \in {<<1>>, <<{}>>}} # {}"),
+            ("Compared", r"{<<1>>, <<{}>>} # {}"),
+            (
+                "Product",
+                r"\A e \in ({1} \X ((1..2) \cup SUBSET {a})) : TRUE",
+            ),
+        ],
+    );
+}
+
+/// A product asks each factor for a first member before it lists any, and a `\cup` TLC keeps
+/// opens its right operand without a test of its members while the left one has some
+#[test]
+fn a_factor_is_listed_only_once_no_factor_is_empty() {
+    check_formulas(
+        &[
+            ("TwoKindsByNone", r"(((1..2) \cup SUBSET {a}) \X {}) = {}"),
+            (
+                "NestedByNone",
+                r"(({1} \X ((1..2) \cup SUBSET {a})) \X {}) = {}",
+            ),
+            (
+                "RecordByNone",
+                r"[a : ((1..2) \cup SUBSET {a}), b : {}] = {}",
+            ),
+            ("DifferenceOpened", r"(({1} \cup (S \ V)) \X {}) = {}"),
+            (
+                "FilterOpened",
+                r"(({1} \cup {e \in {2} : e.x = 1}) \X {}) = {}",
+            ),
+        ],
+        &[
+            ("TwoKindsByOne", r"(((1..2) \cup SUBSET {a}) \X {1}) # {}"),
+            ("FilterOfNoSet", r"(({1} \cup {e \in V : TRUE}) \X {}) = {}"),
+            ("UnionOfNoSet", r"(({1} \cup (S \cup V)) \X {}) = {}"),
+        ],
+    );
+}
+
+/// TLC evaluates every operand before it lists one, so an error in a later operand comes before
+/// that of an earlier one that is no set
+#[test]
+fn an_operand_is_evaluated_before_an_earlier_one_is_listed() {
+    for (name, formula) in [
+        ("Union", r"((S \cup V) \cup {1 \div 0}) = {}"),
+        ("Product", r"((S \cup V) \X {1 \div 0}) = {}"),
+        ("Functions", r"[(S \cup V) -> {1 \div 0}] = {}"),
+        ("Records", r"[a : (S \cup V), b : {1 \div 0}] = {}"),
+        (
+            "TwoKinds",
+            r"(((1..2) \cup SUBSET {a}) \cup {1 \div 0}) = {}",
+        ),
+    ] {
+        let both = steps(2);
+        check_model_value(
+            name,
+            "TRUE",
+            formula,
+            Answer::error(255, "next_evaluation", (2, 2, 2), &both),
+        );
+    }
+}

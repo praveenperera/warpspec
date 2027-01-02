@@ -3,11 +3,11 @@
 
 use warpspec_abi::{FaultCause, TrapReason};
 use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind};
-use warpspec_value::canon::CanonValue;
+use warpspec_value::canon::{CanonValue, ops};
 
 use super::super::env::Env;
 use super::super::value::Demand;
-use super::super::{Fails, Halt, R, Spec, St, Trial, members};
+use super::super::{Fails, Halt, MAX_UNROLL, R, Spec, St, Trial, members};
 use crate::pipeline::core_ir::{CoreVal, FaultSite, SiteCause, stmts_need_runtime};
 
 /// What one member's test does on every path
@@ -199,6 +199,9 @@ impl<'a> Spec<'a> {
                 Ok(Trial::Proof(Some(all)))
             });
         }
+        if let ExprKind::Product(factors) = &e.kind {
+            return self.loose_product(factors, &env, st);
+        }
         let ExprKind::Builtin(op @ (BuiltinId::Union | BuiltinId::BigUnion), args) = &e.kind else {
             return Ok(None);
         };
@@ -249,6 +252,39 @@ impl<'a> Spec<'a> {
             Err(Halt::Fails(_) | Halt::Decline(_)) => Ok(Trial::Proof(None)),
             Err(h @ Halt::Halted(_)) => Err(h),
         })
+    }
+
+    /// The tuples of a product with a factor whose members no one value holds
+    fn loose_product(
+        &mut self,
+        factors: &'a [Expr],
+        env: &Env<'a>,
+        st: &St,
+    ) -> R<Option<Vec<CanonValue>>> {
+        let mut told = Vec::with_capacity(factors.len());
+        for x in factors {
+            let listed = self.probe(|s| {
+                Ok(Trial::Proof(match s.listed(x, env, st) {
+                    Ok(CoreVal::Static(set)) => members(&set).map(|xs| xs.to_vec()),
+                    Ok(CoreVal::Dynamic(..)) | Err(Halt::Fails(_) | Halt::Decline(_)) => None,
+                    Err(h @ Halt::Halted(_)) => return Err(h),
+                }))
+            })?;
+            let listed = match listed {
+                Some(xs) => Some(xs),
+                None => self.loose_members(x, env, st)?,
+            };
+            match listed {
+                Some(xs) => told.push(xs),
+                None => return Ok(None),
+            }
+        }
+        let factors = told.iter().map(Vec::as_slice).collect();
+        let Ok(rows) = ops::product_rows(factors, MAX_UNROLL, "a product of sets") else {
+            return Ok(None);
+        };
+        let rows = rows.into_iter().map(|row| self.tree.seq(row));
+        Ok(rows.collect::<Result<_, _>>().ok())
     }
 
     /// What `test` does by itself, its code thrown away

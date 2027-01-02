@@ -1051,6 +1051,12 @@ impl<'a> Spec<'a> {
             self.value_by(right, right_env, st, Demand::Evaluated)?;
             return self.discarded_set(id).map(Evaluated::from);
         }
+        self.evaluated_first(&[(left, left_env), (right, right_env)], st, d)?;
+        let d = match op {
+            SetOp::Union => d,
+            SetOp::Intersect => d.of_tested(),
+            SetOp::Difference => self.opened((left, left_env), st, d, id)?,
+        };
         // `SetEnumValue.cap` and `diff` test every member, and so does listing a lazy set.
         // Its `isEmpty` ends at the first member left
         let (eager, lazy) = (
@@ -1136,10 +1142,9 @@ impl<'a> Spec<'a> {
         // TLC lists a union's operands and a difference's left one to list the set, and takes
         // the members of an intersection from either
         let inner = match op {
-            SetOp::Union | SetOp::Difference => match d.is_evaluated() {
-                true => Demand::Value,
-                false => d.of_operand(),
-            },
+            SetOp::Union | SetOp::Difference if d.is_evaluated() => Demand::Value,
+            SetOp::Union => d.of_union(None),
+            SetOp::Difference => d.of_operand(),
             SetOp::Intersect => Demand::Value,
         };
         if op != SetOp::Union
@@ -1182,7 +1187,11 @@ impl<'a> Spec<'a> {
         }
         let a = self.operand_by(left, left_env, st, inner)?;
         let b = match op {
-            SetOp::Union => self.operand_by(right, right_env, st, inner)?,
+            SetOp::Union if d.is_evaluated() => self.operand_by(right, right_env, st, inner)?,
+            SetOp::Union => {
+                let right_d = d.of_union(Some(empty_set(&a.value)));
+                self.operand_by(right, right_env, st, right_d)?
+            }
             SetOp::Intersect | SetOp::Difference => self.operand(right, right_env, st)?,
         };
         let ca = ca.or(a.reduces.then_some(true));

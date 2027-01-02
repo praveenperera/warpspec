@@ -248,7 +248,7 @@ impl Tree {
     /// TLC's order on `a` and `b`: TLC's error where their kinds clash, declined where they
     /// are otherwise not proven comparable
     pub fn cmp(&self, a: &CanonValue, b: &CanonValue) -> Result<Ordering, CheckError> {
-        Ok(ComparablePair::new(self, "compare", a, b)?.cmp())
+        super::cmp(self, a, b)
     }
 
     /// TLC's equality on `a` and `b`: TLC's error where their kinds clash, declined where

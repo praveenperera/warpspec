@@ -40,6 +40,7 @@ impl<'a> Spec<'a> {
                     _ => None,
                 };
                 if let Some(xs) = loose {
+                    self.sorted_together(&xs, id)?;
                     return self.scanned(xs.len(), !forall, id, |s, i| {
                         let member = [xs[i].clone()];
                         let benv = s.bind_context(binds, &member, env, id)?;
@@ -249,6 +250,7 @@ impl<'a> Spec<'a> {
             }
         }
         self.binds_tuples(st, std::slice::from_ref(b), env)?;
+        let d = self.opened((&b.set, env), st, d, id)?;
         let base = |s: &mut Self| s.domain_set(&b.set, env, st, d.of_walked(), id);
         let set = match self.or_declined(base)? {
             Some(set) => set,
@@ -275,6 +277,12 @@ impl<'a> Spec<'a> {
         d: Demand,
         id: Option<ExprId>,
     ) -> R<Option<CoreVal>> {
+        // TLC keeps a filter over a set it keeps, and then tests no member before it is listed
+        let whole =
+            d.lists_whole() || self.value_class(st, &b.set, env).class.reduces() == Some(true);
+        if !whole && !d.tests_empty() {
+            return Ok(None);
+        }
         let Some(xs) = self.loose_members(&b.set, env, st)? else {
             return Ok(None);
         };
@@ -304,9 +312,10 @@ impl<'a> Spec<'a> {
             }
             Ok(None) | Err(Halt::Decline(_)) => Ok(None),
             Err(Halt::Fails(_)) => {
-                self.scanned(xs.len(), false, id, |s, i| {
-                    keeps(s, &xs[i])?;
-                    Ok(s.bool(true))
+                // only the first member TLC keeps is sure to be asked for
+                self.scanned(xs.len(), !whole, id, |s, i| {
+                    let keep = keeps(s, &xs[i])?;
+                    Ok(if whole { s.bool(true) } else { keep })
                 })?;
                 Ok(None)
             }

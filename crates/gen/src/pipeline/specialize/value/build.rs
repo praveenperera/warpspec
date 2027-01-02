@@ -40,6 +40,11 @@ impl<'a> Spec<'a> {
         let vs = self.each_value(xs, env, st)?;
         self.members_compared(st, xs, &vs, env, id)?;
         let raw = RawEntries::Listed(vs.as_slice().into());
+        if d.lists_whole()
+            && let Some(members) = all_static(&vs)
+        {
+            self.sorted_together(&members, id)?;
+        }
         let set = self.make_set(vs, id)?;
         self.demanded(Evaluated::new(set, raw).reducible(true), d, id)
     }
@@ -704,6 +709,7 @@ impl<'a> Spec<'a> {
             self.value_by(r, r_env, st, Demand::Evaluated)?;
             return self.discarded_set(id);
         }
+        self.evaluated_first(&[(d, d_env), (r, r_env)], st, demand)?;
         let dom = match self.or_declined(|s| s.value_by(d, d_env, st, demand.of_walked()))? {
             Some(dom) => dom,
             None => {
@@ -814,6 +820,26 @@ impl<'a> Spec<'a> {
             }
             return self.discarded_set(id);
         }
+        let fields: Vec<_> = fs.iter().map(|(_, x)| (x, env)).collect();
+        self.evaluated_first(&fields, st, demand)?;
+        let listed = |s: &mut Self| s.listed_record_set(fs, id, env, st, demand);
+        match self.or_declined(listed)? {
+            Some(set) => Ok(set),
+            None => match self.loose_factors(&fields, id, st, demand)? {
+                Some(none) => Ok(none),
+                None => listed(self),
+            },
+        }
+    }
+
+    fn listed_record_set(
+        &mut self,
+        fs: &'a [(warpspec_sema::hir::Name, Expr)],
+        id: Option<ExprId>,
+        env: &Env<'a>,
+        st: &St,
+        demand: Demand,
+    ) -> R<CoreVal> {
         let field_demand = match fs.len() == 1 {
             true => demand.of_operand(),
             false => Demand::Value,
@@ -872,6 +898,8 @@ impl<'a> Spec<'a> {
         st: &St,
         demand: Demand,
     ) -> R<CoreVal> {
+        let factors: Vec<_> = xs.iter().map(|x| (x, env)).collect();
+        self.evaluated_first(&factors, st, demand)?;
         let power = |s: &Self, x: &'a Expr| {
             s.form(st, x, env) == SetClass::Lazy(LazyForm::Subset)
                 && !s.facts.effects.at(x.id()).any()
@@ -894,7 +922,64 @@ impl<'a> Spec<'a> {
                 |s| s.listed_product(powers, id, env, st, demand),
             );
         }
-        self.listed_product(xs, id, env, st, demand)
+        let listed = |s: &mut Self| s.listed_product(xs, id, env, st, demand);
+        match self.or_declined(listed)? {
+            Some(set) => Ok(set),
+            None => match self.loose_factors(&factors, id, st, demand)? {
+                Some(none) => Ok(none),
+                None => listed(self),
+            },
+        }
+    }
+
+    /// The product of `factors` where no one value holds the members of some of them: the empty
+    /// set where another factor is empty, as TLC asks each before it lists any. Otherwise
+    /// sorting the product compares two members of each factor
+    fn loose_factors(
+        &mut self,
+        factors: &[(&'a Expr, &Env<'a>)],
+        id: Option<ExprId>,
+        st: &St,
+        demand: Demand,
+    ) -> R<Option<CoreVal>> {
+        let quiet = |s: &Self, e: &Expr| !s.facts.effects.at(e.id()).any();
+        if !demand.lists() || !factors.iter().all(|(e, _)| quiet(self, e)) {
+            return Ok(None);
+        }
+        let mut loose = Vec::new();
+        let mut untold = Vec::new();
+        let mut empty = false;
+        for &(e, env) in factors {
+            let told = self.probe(|s| {
+                Ok(Trial::Proof(match s.listed(e, env, st) {
+                    Ok(CoreVal::Static(set)) => members(&set).map(|xs| xs.is_empty()),
+                    Ok(CoreVal::Dynamic(..)) | Err(Halt::Fails(_) | Halt::Decline(_)) => None,
+                    Err(h @ Halt::Halted(_)) => return Err(h),
+                }))
+            })?;
+            match told {
+                Some(none) => empty |= none,
+                None => match self.loose_members(e, env, st)?.filter(|xs| !xs.is_empty()) {
+                    Some(xs) => loose.push(xs),
+                    None => untold.push((e, env)),
+                },
+            }
+        }
+        if empty && untold.is_empty() {
+            return self
+                .op(self.tree.set(Vec::new()), id)
+                .map(|set| Some(CoreVal::Static(set)));
+        }
+        if !empty && demand.lists_whole() {
+            match (&untold[..], loose.first()) {
+                ([], Some(xs)) => self.sorted_together(xs, id)?,
+                (&[(e, env)], _) => {
+                    self.value_by(e, env, st, demand.of_operand())?;
+                }
+                _ => {}
+            }
+        }
+        Ok(None)
     }
 
     fn listed_product(
@@ -922,6 +1007,9 @@ impl<'a> Spec<'a> {
             keys.push(self.tree.int(i));
             let factor_demand = if seen_static_empty {
                 Demand::Evaluated
+            } else if all_earlier_nonempty && xs.len() > 1 {
+                // a factor whose first member is there is listed only if no later one is empty
+                demand.of_walked()
             } else if all_earlier_nonempty {
                 demand.of_operand()
             } else {

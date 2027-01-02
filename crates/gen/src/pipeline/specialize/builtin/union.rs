@@ -1,9 +1,11 @@
 //! UNION, `\cup`, `\cap` and `\`, and `@@`
 
+use std::cmp::Ordering;
+
 use warpspec_abi::FaultCause;
 use warpspec_sema::evaluation::Entry;
 use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind, LocalSlot};
-use warpspec_value::canon::{CanonValue, Node, OpError, ops};
+use warpspec_value::canon::{self, CanonValue, CheckError, Node, OpError, ops};
 
 use super::super::entries::Evaluated;
 use super::super::env::{Bound, Env};
@@ -16,6 +18,17 @@ use crate::pipeline::core_ir::{
     ArenaOp, Collect, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, SetOp, SetSource, Sort,
 };
 use crate::pipeline::types::DeclineReason;
+
+/// What TLC does sorting members no one value holds together
+enum Sorting {
+    Passes,
+    Fails,
+    /// It compares a pair it fails on, or does not, as the sort goes
+    Depends,
+}
+
+/// The most members whose every pair is compared to tell whether TLC can sort them
+const SORTED_PAIRWISE: usize = 64;
 
 impl<'a> Spec<'a> {
     /// In UNION `{f[x] : x \in S}`, a local `f == [x \in S |-> body]` needs no
@@ -137,24 +150,73 @@ impl<'a> Spec<'a> {
         Ok(Some(Evaluated::bounded(all, listed).reducible(reducible)))
     }
 
-    /// TLC's error for members of several kinds in a set it sorts. That compares two of
-    /// different kinds in whatever order it goes: only model values compare with every kind,
-    /// and they all come first
+    /// TLC's error for members it cannot sort. Sorting compares each two that end up next to each
+    /// other, so it fails in whatever order it goes where no order has TLC compare every such
+    /// pair. Members it may or may not sort, as it goes, are declined
     pub(in crate::pipeline::specialize) fn sorted_together(
         &mut self,
         members: &[CanonValue],
         id: Option<ExprId>,
     ) -> R<()> {
-        let mut kinds = members.iter().filter_map(sorts::kind_of_value);
-        let first = kinds.next();
-        match kinds.any(|kind| Some(kind) != first) {
-            true => self.fail(
+        let fails = |s: &mut Self| {
+            s.fail(
                 FaultCause::EvalError,
                 "Attempted to sort a set of values of different kinds".into(),
                 id,
-            ),
-            false => Ok(()),
+            )
+        };
+        // only model values compare with every kind, and they all come first
+        let mut kinds = members.iter().filter_map(sorts::kind_of_value);
+        let first = kinds.next();
+        if kinds.any(|kind| Some(kind) != first) {
+            return fails(self);
         }
+        match self.tree.set(members.to_vec()) {
+            Ok(_) => return Ok(()),
+            Err(OpError::Decline(_) | OpError::Tlc(_)) => {}
+            Err(e @ OpError::Stop(_)) => return self.op(Err(e), id),
+        }
+        match self.sorting(members) {
+            Sorting::Passes => Ok(()),
+            Sorting::Fails => fails(self),
+            Sorting::Depends => {
+                unsupported("sorting members of which TLC compares some pairs only")
+            }
+        }
+    }
+
+    /// What sorting `members` does. An order in which TLC compares every two neighbours is the
+    /// only one the pairs it compares allow
+    fn sorting(&self, members: &[CanonValue]) -> Sorting {
+        if members.len() > SORTED_PAIRWISE {
+            return Sorting::Depends;
+        }
+        let mut each = true;
+        let mut before = vec![vec![]; members.len()];
+        for (i, x) in members.iter().enumerate() {
+            for (j, y) in members.iter().enumerate().skip(i + 1) {
+                match canon::cmp(self.tree, x, y) {
+                    Ok(Ordering::Less) => before[j].push(i),
+                    Ok(Ordering::Greater) => before[i].push(j),
+                    Ok(Ordering::Equal) | Err(CheckError::Decline(_)) => return Sorting::Depends,
+                    Err(CheckError::Tlc(_)) => each = false,
+                }
+            }
+        }
+        if each {
+            return Sorting::Passes;
+        }
+        let mut left: Vec<usize> = (0..members.len()).collect();
+        while !left.is_empty() {
+            let free = |i: &usize| before[*i].iter().all(|j| !left.contains(j));
+            let mut next = left.iter().copied().filter(free);
+            match (next.next(), next.next()) {
+                (Some(_), Some(_)) => return Sorting::Fails,
+                (Some(only), None) => left.retain(|i| *i != only),
+                (None, _) => return Sorting::Depends,
+            }
+        }
+        Sorting::Depends
     }
 
     /// The values of `xs`, sets TLC lists whole once it has evaluated them all

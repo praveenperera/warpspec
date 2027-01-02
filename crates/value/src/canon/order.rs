@@ -239,13 +239,72 @@ fn structural_clash<'s, S: Store + ?Sized>(store: &'s S, a: S::Ref<'s>, b: S::Re
 
 /// TLC's order on `a` and `b` (`compareTo`), which sorts sets and decides `CHOOSE`; TLC's
 /// error where their kinds clash and declined where the pair is otherwise not proven
-/// comparable
+/// comparable. It ends at the first difference, whatever kinds come after that
 pub fn cmp<'s, S: Store + ?Sized>(
     s: &'s S,
     a: S::Ref<'s>,
     b: S::Ref<'s>,
 ) -> Result<Ordering, CheckError> {
-    Ok(ComparablePair::new(s, "compare", a, b)?.cmp())
+    match ComparablePair::new(s, "compare", a, b) {
+        Ok(pair) => Ok(pair.cmp()),
+        Err(err @ CheckError::Decline(Decline::Incomparable { .. })) => {
+            told_order(s, a, b).ok_or(err)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// The order of `a` and `b` where TLC finds it before it compares two parts of different kinds,
+/// whichever is the receiver. A record compared with a tuple fails only as the receiver. Two
+/// powersets compare by their bases, so of two sets of one size only scalars tell
+fn told_order<'s, S: Store + ?Sized>(s: &'s S, a: S::Ref<'s>, b: S::Ref<'s>) -> Option<Ordering> {
+    let first = |x: &'s S::Child, y: &'s S::Child| {
+        let (x, y) = (s.child(x), s.child(y));
+        (!s.identical(x, y)).then_some((x, y))
+    };
+    match (s.node(a), s.node(b)) {
+        (Node::Model(_), Node::Model(_)) => None,
+        (Node::Model(_), _) if s.sort(a) == SortId::UNTYPED_MODEL => Some(Ordering::Less),
+        (_, Node::Model(_)) if s.sort(b) == SortId::UNTYPED_MODEL => Some(Ordering::Greater),
+        (Node::Set(xs), Node::Set(ys)) => match xs.len().cmp(&ys.len()) {
+            Ordering::Equal => {
+                let (x, y) = xs.iter().zip(ys).find_map(|(x, y)| first(x, y))?;
+                scalars(s, x, y).then(|| cmp(s, x, y).ok())?
+            }
+            by_size @ (Ordering::Less | Ordering::Greater) => Some(by_size),
+        },
+        (Node::Seq(xs), Node::Seq(ys)) => match xs.len().cmp(&ys.len()) {
+            Ordering::Equal => {
+                let (x, y) = xs.iter().zip(ys).find_map(|(x, y)| first(x, y))?;
+                cmp(s, x, y).ok()
+            }
+            by_size @ (Ordering::Less | Ordering::Greater) => Some(by_size),
+        },
+        (Node::Rec(xs), Node::Rec(ys)) => match xs.len().cmp(&ys.len()) {
+            Ordering::Equal => {
+                let mut fields = xs.iter().zip(ys);
+                if !(fields.clone()).all(|((m, _), (n, _))| s.str_cmp(m, n).is_eq()) {
+                    return None;
+                }
+                let (x, y) = fields.find_map(|((_, x), (_, y))| first(x, y))?;
+                cmp(s, x, y).ok()
+            }
+            by_size @ (Ordering::Less | Ordering::Greater) => Some(by_size),
+        },
+        (Node::Seq(xs), Node::Fun(ys)) => Some(xs.len().cmp(&ys.len())).filter(|o| o.is_ne()),
+        (Node::Fun(xs), Node::Seq(ys)) => Some(xs.len().cmp(&ys.len())).filter(|o| o.is_ne()),
+        (Node::Fun(xs), Node::Fun(ys)) => Some(xs.len().cmp(&ys.len())).filter(|o| o.is_ne()),
+        _ => None,
+    }
+}
+
+/// Whether TLC compares `x` and `y` whatever set each comes from: an untyped model value and
+/// any other value, or two scalars of one kind
+fn scalars<'s, S: Store + ?Sized>(s: &'s S, x: S::Ref<'s>, y: S::Ref<'s>) -> bool {
+    match (s.sort(x), s.sort(y)) {
+        (SortId::UNTYPED_MODEL, _) | (_, SortId::UNTYPED_MODEL) => true,
+        (x, y) => x == y && matches!(x, SortId::BOOL | SortId::INT | SortId::STR),
+    }
 }
 
 /// TLC's equality (`=`) on `a` and `b`: TLC's error where their kinds clash, such as
@@ -281,14 +340,7 @@ fn told_apart<'s, S: Store + ?Sized>(s: &'s S, a: S::Ref<'s>, b: S::Ref<'s>) -> 
     let apart = (xs.iter().zip(ys))
         .map(|(x, y)| (s.child(x), s.child(y)))
         .find(|(x, y)| !s.identical(*x, *y));
-    let Some((x, y)) = apart else {
-        return false;
-    };
-    let (x, y) = (s.sort(x), s.sort(y));
-    match (x, y) {
-        (SortId::UNTYPED_MODEL, _) | (_, SortId::UNTYPED_MODEL) => true,
-        _ => x == y && matches!(x, SortId::BOOL | SortId::INT | SortId::STR),
-    }
+    apart.is_some_and(|(x, y)| scalars(s, x, y))
 }
 
 /// The order of kinds this module falls back to on a pair no proof reaches, so the order stays

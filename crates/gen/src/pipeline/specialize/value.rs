@@ -58,6 +58,9 @@ pub(super) enum Demand {
     /// A set TLC lists as soon as it has it, which fails where it kept the set lazily for an
     /// operand that is no set
     Listed,
+    /// A set TLC opens to list but may take no member of, as `\cup` does with its right operand
+    /// while the left one has members. An operand that is no set fails as it is opened
+    Opened,
     /// A set TLC lists whole before it looks at any member, to compare, count or sort it
     Normalized,
     /// A set TLC lists whole to sort it, as it does before it takes the first member of a bound
@@ -83,7 +86,9 @@ impl Demand {
     /// Whether TLC lists the set as soon as it has it
     pub(super) fn lists(self) -> bool {
         match self {
-            Self::Listed | Self::Normalized | Self::Sorted | Self::Assignment => true,
+            Self::Listed | Self::Opened | Self::Normalized | Self::Sorted | Self::Assignment => {
+                true
+            }
             Self::Value
             | Self::Evaluated
             | Self::SameKind
@@ -96,7 +101,7 @@ impl Demand {
     /// Whether TLC fails on a value that is no set, which a comparison may take
     pub(super) fn needs_set(self) -> bool {
         match self {
-            Self::Listed | Self::Sorted | Self::Assignment => true,
+            Self::Listed | Self::Opened | Self::Sorted | Self::Assignment => true,
             Self::Normalized
             | Self::SameKind
             | Self::Value
@@ -114,6 +119,7 @@ impl Demand {
             Self::Value
             | Self::Evaluated
             | Self::Listed
+            | Self::Opened
             | Self::SameKind
             | Self::Assignment
             | Self::Truth(_)
@@ -125,9 +131,12 @@ impl Demand {
     /// Whether TLC immediately lists or tests emptiness of a non-`SUBSET` lazy set
     pub(super) fn tests_empty(self) -> bool {
         match self {
-            Self::Listed | Self::Normalized | Self::Sorted | Self::SameKind | Self::Assignment => {
-                true
-            }
+            Self::Listed
+            | Self::Opened
+            | Self::Normalized
+            | Self::Sorted
+            | Self::SameKind
+            | Self::Assignment => true,
             Self::Value
             | Self::Evaluated
             | Self::Truth(_)
@@ -144,7 +153,7 @@ impl Demand {
     /// What an operand TLC lists only to list the set made of it is asked for
     pub(super) fn of_operand(self) -> Self {
         match self {
-            Self::Listed | Self::Assignment => Self::Listed,
+            Self::Listed | Self::Opened | Self::Assignment => Self::Listed,
             Self::Normalized => Self::Normalized,
             Self::Sorted => Self::Sorted,
             Self::SameKind => Self::SameKind,
@@ -157,10 +166,48 @@ impl Demand {
     /// made of it: the base of a filter, the domain of a set of functions
     pub(super) fn of_walked(self) -> Self {
         match self {
-            Self::Listed | Self::Normalized | Self::Sorted | Self::Assignment => Self::Listed,
+            Self::Listed | Self::Opened | Self::Normalized | Self::Sorted | Self::Assignment => {
+                Self::Listed
+            }
             Self::SameKind => Self::SameKind,
             Self::Evaluated => Self::Evaluated,
             Self::Value | Self::Truth(_) | Self::Invariant | Self::Injectivity(_) => Self::Value,
+        }
+    }
+
+    /// What the operands of a `\cup` are asked for where it is asked for `self`. Only once the
+    /// left one runs out does TLC take a member of the right one, `left_empty` where it has none
+    pub(super) fn of_union(self, left_empty: Option<bool>) -> Self {
+        match self {
+            Self::Opened => Self::Opened,
+            Self::Listed | Self::SameKind | Self::Assignment => match left_empty {
+                None | Some(true) => self.of_operand(),
+                Some(false) => Self::Opened,
+            },
+            Self::Normalized
+            | Self::Sorted
+            | Self::Value
+            | Self::Evaluated
+            | Self::Truth(_)
+            | Self::Invariant
+            | Self::Injectivity(_) => self.of_operand(),
+        }
+    }
+
+    /// What a set that tests the members it lists is asked for. Opening it tests none
+    pub(super) fn of_tested(self) -> Self {
+        match self {
+            Self::Opened => Self::Value,
+            Self::Value
+            | Self::Evaluated
+            | Self::Listed
+            | Self::Normalized
+            | Self::Sorted
+            | Self::SameKind
+            | Self::Assignment
+            | Self::Truth(_)
+            | Self::Invariant
+            | Self::Injectivity(_) => self,
         }
     }
 
@@ -177,6 +224,7 @@ impl Demand {
             (
                 Self::Value
                 | Self::Listed
+                | Self::Opened
                 | Self::Normalized
                 | Self::Sorted
                 | Self::SameKind
@@ -185,6 +233,7 @@ impl Demand {
                 Self::Value
                 | Self::Evaluated
                 | Self::Listed
+                | Self::Opened
                 | Self::Normalized
                 | Self::Sorted
                 | Self::SameKind,
@@ -193,6 +242,7 @@ impl Demand {
             (
                 Self::Value
                 | Self::Listed
+                | Self::Opened
                 | Self::Normalized
                 | Self::Sorted
                 | Self::SameKind
@@ -237,6 +287,51 @@ impl<'a> Spec<'a> {
         let v = self.value_by(e, env, st, Demand::Invariant);
         self.entries = entries;
         v
+    }
+
+    /// Fails where opening a set made of `base` opens `base` and it is no set, and gives what the
+    /// rest of that set is asked for
+    pub(super) fn opened(
+        &mut self,
+        base: (&'a Expr, &Env<'a>),
+        st: &St,
+        d: Demand,
+        id: Option<ExprId>,
+    ) -> R<Demand> {
+        let (e, env) = base;
+        if d == Demand::Opened
+            && !self.value_class(st, e, env).always_reduces()
+            && !self.facts.effects.at(e.id()).any()
+            && let Some(set) = self.or_declined(|s| s.value_by(e, env, st, d))?
+        {
+            self.enumerable(set, id)?;
+        }
+        Ok(d.of_tested())
+    }
+
+    /// Evaluates `operands` where listing one could hide what evaluating a later one raises: TLC
+    /// has them all before it lists any for `d`
+    pub(super) fn evaluated_first(
+        &mut self,
+        operands: &[(&'a Expr, &Env<'a>)],
+        st: &St,
+        d: Demand,
+    ) -> R<()> {
+        let quiet = |s: &Self, e: &Expr| !s.facts.effects.at(e.id()).any();
+        if !d.tests_empty() || !operands.iter().all(|(e, _)| quiet(self, e)) {
+            return Ok(());
+        }
+        let kept =
+            (operands.iter()).position(|(e, env)| !self.value_class(st, e, env).always_reduces());
+        let hides = kept.is_some_and(|i| {
+            (operands[i + 1..].iter()).any(|(e, _)| self.may_raise_non_eval(e, st, 16))
+        });
+        if hides {
+            for (e, env) in operands {
+                self.value_by(e, env, st, Demand::Evaluated)?;
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn value_by(
@@ -397,7 +492,7 @@ impl<'a> Spec<'a> {
             (BuiltinId::Union | BuiltinId::Intersect | BuiltinId::SetMinus, [x, y]) => {
                 self.combine_sets(b, [x, y], env, st, d, id)
             }
-            (BuiltinId::BigUnion, [sets]) => self.union_of(sets, env, st, d, id),
+            (BuiltinId::BigUnion, [sets]) => self.union_of(sets, env, st, d.of_tested(), id),
             (BuiltinId::Subset, [set]) => self.power_of(set, env, st, d, id).map(Evaluated::from),
             (BuiltinId::Domain, [operand]) => self
                 .function_domain(operand, env, st, d, id)
@@ -465,6 +560,7 @@ impl<'a> Spec<'a> {
             Demand::Value
             | Demand::Evaluated
             | Demand::Listed
+            | Demand::Opened
             | Demand::Normalized
             | Demand::Sorted
             | Demand::SameKind

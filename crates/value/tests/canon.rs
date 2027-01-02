@@ -960,3 +960,44 @@ fn a_member_of_another_kind_fails_every_walk_that_reaches_it() {
         Err(OpError::Decline(Decline::Incomparable { .. }))
     ));
 }
+
+/// TLC's `compareTo` ends at the first difference, so two values are in order where parts of two
+/// kinds come only after it, and clash where those are the first difference
+#[test]
+fn the_order_of_two_values_ends_at_their_first_difference() {
+    let t = tree();
+    let v = V(&t);
+    let none = || v.set(Vec::new());
+    let pair = |x: CanonValue, y: CanonValue| v.seq(vec![x, y]);
+    for (x, y) in [
+        (pair(v.int(1), v.int(2)), pair(v.int(2), none())),
+        (pair(v.model("m"), none()), pair(v.int(1), v.int(2))),
+        (v.seq(vec![none()]), pair(v.int(1), v.int(2))),
+        (v.set(vec![none()]), v.set(vec![v.int(1), v.int(2)])),
+        (
+            v.set(vec![v.int(1), v.model("m")]),
+            v.set(vec![v.seq(Vec::new()), v.model("n")]),
+        ),
+        (v.model("m"), none()),
+    ] {
+        assert_eq!(t.cmp(&x, &y), Ok(Ordering::Less), "{x} {y}");
+        assert_eq!(t.cmp(&y, &x), Ok(Ordering::Greater), "{y} {x}");
+    }
+    for (x, y) in [
+        (pair(v.int(1), v.int(2)), pair(v.int(1), none())),
+        (v.set(vec![v.int(1)]), v.set(vec![none()])),
+    ] {
+        assert!(matches!(
+            t.cmp(&x, &y),
+            Err(CheckError::Tlc(OpFault::KindClash { .. }))
+        ));
+    }
+    // a powerset may compare by its base, which the members it has do not show
+    let (x, y) = (v.set(vec![none(), v.set(vec![v.int(1)])]), none());
+    let z = v.set(vec![none(), v.set(vec![v.model("m")])]);
+    assert_eq!(t.cmp(&y, &x), Ok(Ordering::Less));
+    assert!(matches!(
+        t.cmp(&x, &z),
+        Err(CheckError::Decline(Decline::Incomparable { .. }))
+    ));
+}
