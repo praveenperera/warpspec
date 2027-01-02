@@ -106,7 +106,7 @@ jobs:
 
       - name: Build warpspec
         run: |
-          cargo build --locked --release -p warpspec
+          cargo build --locked --release -p warpspec -p warpspec-reference
           echo "WARPSPEC_BIN=$PWD/target/release/warpspec" >> "$GITHUB_ENV"
 
       - name: Install CommunityModules for file effects
@@ -220,7 +220,7 @@ jobs:
 
       - name: Build warpspec
         run: |
-          cargo build --locked --release -p warpspec
+          cargo build --locked --release -p warpspec -p warpspec-reference
           echo "WARPSPEC_BIN=$PWD/target/release/warpspec" >> "$GITHUB_ENV"
 
       - name: Install CommunityModules for file effects

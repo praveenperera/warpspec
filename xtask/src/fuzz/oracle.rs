@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use color_eyre::eyre::Result;
@@ -1154,7 +1154,6 @@ struct Found {
 #[derive(Deserialize)]
 struct ReportCache {
     hit: Option<bool>,
-    dir: Option<PathBuf>,
 }
 
 /// Parses warpspec's `--json` report, trusted only when warpspec exited with the code it

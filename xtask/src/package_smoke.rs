@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
-use color_eyre::eyre::{Context, Result, bail, ensure, eyre};
+use color_eyre::eyre::{Context, Result, ensure, eyre};
 use flate2::read::GzDecoder;
 use serde_json::Value;
 use sha2::{Digest, Sha256};

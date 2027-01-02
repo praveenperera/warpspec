@@ -46,10 +46,10 @@ jobs:
           shared-key: pr-fast-feedback
       - name: Build the CPU checker and xtask
         run: |
-          cargo build --locked -p warpspec --config 'profile.dev.package.warpspec-interp.opt-level=2'
+          cargo build --locked -p warpspec -p warpspec-reference --config 'profile.dev.package.warpspec-interp.opt-level=2'
           cargo build --locked --manifest-path xtask/Cargo.toml
           mkdir bin
-          cp target/debug/warpspec xtask/target/debug/xtask bin/
+          cp target/debug/warpspec target/debug/warpspec-reference xtask/target/debug/xtask bin/
       # a filter applies to every target of one cargo test, so the suites run apart
       - name: Test the sentinel and its completion grades
         run: |
@@ -89,7 +89,7 @@ jobs:
           name: cpu-tools
           path: bin
       # artifacts drop the executable bit
-      - run: chmod +x bin/xtask bin/warpspec
+      - run: chmod +x bin/*
       - name: Check affected models and interpreter scaling
         if: matrix.checks == 'probes'
         run: bin/xtask sentinel --base "$BASE" --warpspec bin/warpspec --github-annotations

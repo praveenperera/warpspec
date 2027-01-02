@@ -733,8 +733,8 @@ jobs:
         run: node npm/scripts/npm.mjs publish
 
   # pull requests package every crate, install warpspec from the packages outside the
-  # checkout as `cargo install warpspec` would, and check a spec with the rustc runner it
-  # builds, so a crate that leaves out a file the install needs fails here, not on the tag
+  # checkout as `cargo install warpspec` would, and check a spec with it on the JIT,
+  # so a crate that leaves out a file the install needs fails here, not on the tag
   crates-smoke:
     name: Install from the packaged crates
     if: github.event_name == 'pull_request'
