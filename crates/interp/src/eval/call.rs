@@ -244,6 +244,7 @@ impl<'p> Machine<'p> {
         cx: &Ctx,
         result_mode: Option<FunctionTarget>,
     ) -> R<Callable<'p>> {
+        let shared;
         let (binds, sets, body, fenv, state) = match target {
             Callable::Val(fv, source) => {
                 let fv = self.taken_whole(fv)?;
@@ -344,11 +345,16 @@ impl<'p> Machine<'p> {
                 body,
                 env,
                 state,
-                ..
-            } => (binds, sets, body, env, state),
+                object,
+            } => {
+                shared = object.definition();
+                (binds, sets, body, env, state)
+            }
         };
         let key = self.function_key(args, env, cx)?;
-        state.tests_key_width(binds, &key.value)?;
+        if let Some(id) = shared {
+            self.tests_kept_width(id, binds, &key.value)?;
+        }
         let use_cx = cx;
         let cx = &state.context(cx);
         let _domain = self.early_domain(body, &sets);
@@ -630,8 +636,8 @@ impl<'p> Machine<'p> {
             sets,
             body,
             env: fenv,
-            state,
-            object: _,
+            object,
+            ..
         } = target
         else {
             if matches!(
@@ -651,7 +657,9 @@ impl<'p> Machine<'p> {
         };
         // an action walks the entry on the step being built, not on the function's state
         let arg = self.function_key(args, env, cx)?;
-        state.tests_key_width(binds, &arg.value)?;
+        if let Some(id) = object.definition() {
+            self.tests_kept_width(id, binds, &arg.value)?;
+        }
         let of = Constructor {
             binds,
             sets: &sets,

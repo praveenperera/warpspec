@@ -326,6 +326,7 @@ impl Scheduled<'_> {
             module_name,
             state_order,
             cache_plan,
+            whole_reads: Default::default(),
             detached_evals,
             action_source,
             fp: opts.fp,

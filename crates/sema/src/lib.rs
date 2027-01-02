@@ -58,6 +58,7 @@ pub mod scopes;
 pub mod shadow;
 pub mod startup;
 pub mod symmetry;
+pub mod whole;
 
 pub use actions::{
     Action, ActionHost, Body, CallThrew, Callee, HostAction, HostError, Lookup, Overridden,

@@ -1077,7 +1077,7 @@ fn key_width(v: &Value) -> Option<usize> {
         .then_some(first)
 }
 
-fn tuple_width(key: &Value) -> Option<usize> {
+pub(super) fn tuple_width(key: &Value) -> Option<usize> {
     match key {
         Value::Seq(xs, _) => Some(xs.len()),
         _ => None,

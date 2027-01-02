@@ -62,6 +62,14 @@ impl FunctionObject {
             entries,
         }
     }
+
+    /// The recursive definition whose kept function this is
+    pub(super) fn definition(&self) -> Option<OpId> {
+        match self {
+            Self::Definition(id) => Some(*id),
+            Self::Made { .. } => None,
+        }
+    }
 }
 
 impl<'p> Machine<'p> {

@@ -9,7 +9,7 @@ use crate::error::{Fault, R};
 use crate::eval::Machine;
 use crate::eval::context::{Ctx, SnapCtx};
 use crate::eval::env::{Binding, Env, Frame, lookup};
-use crate::eval::function::long_key_refusal;
+use crate::eval::function::{long_key_refusal, tuple_width};
 use crate::eval::memo::Memo;
 use crate::eval::op_cache::Fold;
 use crate::eval::provenance::Key;
@@ -52,19 +52,6 @@ impl EntryState {
         match state {
             Self::Use => self.clone(),
             own => own,
-        }
-    }
-
-    /// Refuses a key longer than the `binds` of a recursive function startup kept. Every use
-    /// shares that function, and startup's domain alone does not tell whether one converted it
-    pub(super) fn tests_key_width(&self, binds: &[Bind], key: &Value) -> R<()> {
-        match (self, key) {
-            (Self::Startup, Value::Seq(parts, _))
-                if binds.len() > 1 && parts.len() > binds.len() =>
-            {
-                Err(long_key_refusal(binds.len(), parts.len()))
-            }
-            (Self::Startup | Self::Use | Self::Captured(_), _) => Ok(()),
         }
     }
 }
@@ -262,22 +249,37 @@ impl<'p> Machine<'p> {
             },
             None => self.recursive_function(owner_id, binds, cx)?,
         };
-        let key = self.recursive_key(arg, env, cx, (binds, &sets), &state)?;
+        let key = self.eval(arg, env, cx)?;
+        if matches!(state, EntryState::Startup) {
+            self.tests_kept_width(owner_id, binds, &key)?;
+        }
+        let key = self.recursive_key(key, arg, env, cx, (binds, &sets))?;
         let (body, env) = function_entry(&op.body, None, Vec::new(), key, None)?;
         Ok(RecursiveEntry { body, env, state })
     }
 
-    /// The key `arg` gives a recursive function bound by `binds` over `sets`
+    /// Refuses a key longer than the `binds` of the recursive function `id` startup kept, where
+    /// some expression may read it whole. Every use shares that function, and a use TLC evaluated
+    /// on another state or worker may have built it. Unbuilt it binds the first parts of the key
+    pub(super) fn tests_kept_width(&self, id: OpId, binds: &[Bind], key: &Value) -> R<()> {
+        let Some(width) = tuple_width(key).filter(|width| *width > binds.len()) else {
+            return Ok(());
+        };
+        if binds.len() > 1 && self.prog.may_read_whole(id) {
+            return Err(long_key_refusal(binds.len(), width));
+        }
+        Ok(())
+    }
+
+    /// The `key` the expression `arg` gives a recursive function bound by `binds` over `sets`
     fn recursive_key(
         &self,
+        key: Value,
         arg: &'p Expr,
         env: &Env<'p>,
         cx: &Ctx,
         (binds, sets): (&[Bind], &[Value]),
-        state: &EntryState,
     ) -> R<Key> {
-        let key = self.eval(arg, env, cx)?;
-        state.tests_key_width(binds, &key)?;
         Ok(Key {
             value: self.check_function_key(key, binds, sets)?,
             built: self.key_provenance(std::slice::from_ref(arg), env, cx),
@@ -434,13 +436,8 @@ impl<'p> Machine<'p> {
                 }
             {
                 let (leading, arg) = self.instance_args(&helper, e, env)?;
-                let key = self.recursive_key(
-                    arg,
-                    env,
-                    cx,
-                    (domain.binds, &domain.sets),
-                    &EntryState::Use,
-                )?;
+                let key = self.eval(arg, env, cx)?;
+                let key = self.recursive_key(key, arg, env, cx, (domain.binds, &domain.sets))?;
                 let state = match &e.kind {
                     ExprKind::Call(id, _) => self
                         .prog

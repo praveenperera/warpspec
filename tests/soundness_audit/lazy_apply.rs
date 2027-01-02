@@ -24,9 +24,15 @@ use crate::support::{
     write_spec,
 };
 
-// startup keeps one recursive function for every use, and only its domain is known here
-const KEPT_WIDTH: Decline =
-    Decline::Runner("applying a function of 2 bounds at a tuple of length 3, which TLC answers");
+const WIDTH: &str = "applying a function of 2 bounds at a tuple of length 3, which TLC answers";
+/// A recursive function startup keeps for every use, one of which may build it
+const KEPT_WIDTH: Refusals = Refusals {
+    interp: Decline::Runner(WIDTH),
+    cold: Decline::Generation(WIDTH),
+    compiled: Decline::Generation(
+        "a key longer than the bounds of a function that another operation may have built",
+    ),
+};
 /// A definition startup keeps whose value is no function, or one an infinite domain keeps unlisted
 const OPAQUE: Decline =
     Decline::Generation("a lazy function or filter lives in one machine, and TLC holds it unbuilt");
@@ -2199,6 +2205,21 @@ fn a_long_key_reads_what_an_earlier_use_converted() {
             r"LET F[i \in {1}, j \in {1}] == IF i = 0 THEN F[i, j] ELSE 0 IN F[<<1, 1, 2>>] = 0"
                 .into(),
         ),
+        (
+            "LongRecursiveHeld",
+            "",
+            r"LET F[i \in {1}, j \in {1}] == IF i = 0 THEN F[i, j] ELSE 0 IN Len(<<F>>) = 1 /\ F[<<1, 1, 2>>] = 0".into(),
+        ),
+        (
+            "LongHeldAfterUse",
+            "",
+            format!(r"LET F == {LISTED} IN F[<<1, 1, 2>>] = 0 /\ Len(<<F>>) = 1 /\ F[<<1, 1, 2>>] = 0"),
+        ),
+        (
+            "LongRecursiveKept",
+            r"F[i \in {1}, j \in {1}] == IF i = 0 THEN F[i, j] ELSE 0",
+            "F[<<1, 1, 2>>] = 0".into(),
+        ),
     ];
     for (name, defs, inv) in &passes {
         check_long_key(
@@ -2235,38 +2256,173 @@ fn a_long_key_reads_what_an_earlier_use_converted() {
             String::new(),
             format!(r"LET F == {LISTED} IN Len(<<F>>) = 1 /\ F[<<1, 1, 2>>] = 0"),
         ),
+        (
+            "LongBetween",
+            String::new(),
+            format!(r"LET F == {LISTED} IN F[<<1, 1, 2>>] = 0 /\ F = F /\ F[<<1, 1, 2>>] = 0"),
+        ),
         ("ShortKey", POWER.into(), r"F[<<{}>>] = 0".into()),
     ];
     for (name, defs, inv) in &fails {
         let want = Answer::invariant_error(76, "Inv", (2, 2, 2), &trace);
         check_long_key(dir.path(), name, &module(name, defs, inv), Ok(want));
     }
-    // TLC holds a recursive function, and one an application found unbuilt, unbuilt past a use the
-    // interpreter builds it for. It passes each but `LongBetween`, which it fails at the last key
-    let unknown = [
+}
+
+/// TLC evaluates the definition of a `LET` in an action again at each use, so a comparison builds
+/// a function that no later use sees. Once the step has assigned every variable, and in an operand
+/// or under `ENABLED`, it holds the value of the first use. TLC 2026.11.28 gives each answer
+#[test]
+fn a_long_key_sees_the_function_this_use_of_a_let_makes() {
+    const ONE: &str = r"[i \in {1}, j \in {1} |-> 0]";
+    let dir = tempfile::tempdir().expect("temp dir");
+    let defs = "Id(f) == f\nUse(f) == f[<<1, 1, 2>>]";
+    let passes = [
         (
-            "LongBetween",
-            "",
-            format!(r"LET F == {LISTED} IN F[<<1, 1, 2>>] = 0 /\ F = F /\ F[<<1, 1, 2>>] = 0"),
+            "LetKey",
+            format!(r"LET F == {ONE} IN F = F /\ F[<<1, 1, 2>>] = 0"),
         ),
         (
-            "LongRecursiveHeld",
-            "",
-            r"LET F[i \in {1}, j \in {1}] == IF i = 0 THEN F[i, j] ELSE 0 IN Len(<<F>>) = 1 /\ F[<<1, 1, 2>>] = 0".to_string(),
+            "LetAlias",
+            format!(r"LET F == {ONE} G == F IN G = G /\ G[<<1, 1, 2>>] = 0"),
         ),
         (
-            "LongHeldAfterUse",
-            "",
-            format!(r"LET F == {LISTED} IN F[<<1, 1, 2>>] = 0 /\ Len(<<F>>) = 1 /\ F[<<1, 1, 2>>] = 0"),
+            "LetIf",
+            format!(r"LET F == IF x = 0 THEN {ONE} ELSE {ONE} IN F = F /\ F[<<1, 1, 2>>] = 0"),
         ),
         (
-            "LongRecursiveKept",
-            r"F[i \in {1}, j \in {1}] == IF i = 0 THEN F[i, j] ELSE 0",
-            "F[<<1, 1, 2>>] = 0".to_string(),
+            "LetQuant",
+            format!(r"LET F == {ONE} IN F = F /\ \E q \in {{2}} : F[<<1, 1, q>>] = 0"),
+        ),
+        (
+            "LetState",
+            r"LET F == [i \in {1}, j \in {1} |-> x] IN F = F /\ F[<<1, 1, 2>>] = x".into(),
+        ),
+        (
+            "LetTuple",
+            format!(r"LET R == <<{ONE}>> IN R = R /\ R[1][<<1, 1, 2>>] = 0"),
+        ),
+        (
+            "LetHead",
+            format!(r"LET R == <<{ONE}>> IN R = R /\ Head(R)[<<1, 1, 2>>] = 0"),
+        ),
+        (
+            "LetField",
+            format!(r"LET R == [a |-> {ONE}] IN R = R /\ R.a[<<1, 1, 2>>] = 0"),
+        ),
+        (
+            "LetNested",
+            format!(r"LET F == [a \in {{1}} |-> {ONE}] IN F = F /\ F[1][<<1, 1, 2>>] = 0"),
+        ),
+        (
+            "LetPassed",
+            format!(r"LET F == {ONE} IN F = F /\ Id(F) = F /\ Use(F) = 0"),
+        ),
+        (
+            "LetInner",
+            format!(r"LET F == {ONE} IN (LET G == F IN G = G /\ F[<<1, 1, 2>>] = 0)"),
+        ),
+        (
+            "LetParameter",
+            format!(r"LET F == {ONE} G(k) == F[k] IN F = F /\ G(<<1, 1, 2>>) = 0"),
+        ),
+        (
+            "LetUpdate",
+            format!(r"LET F == {ONE} IN F = F /\ [F EXCEPT ![1, 1] = 0][<<1, 1, 2>>] = 0"),
+        ),
+        (
+            "LetUpdateLong",
+            format!(r"LET F == {ONE} IN F = F /\ [F EXCEPT ![<<1, 1, 2>>] = 7][1, 1] = 0"),
         ),
     ];
-    for (name, defs, inv) in &unknown {
-        check_long_key(dir.path(), name, &module(name, defs, inv), Err(KEPT_WIDTH));
+    let model =
+        |name: &str, init: &str, next: &str| shared_model(name, defs, init, next, r"x \in 0..2");
+    let (step, pass) = (r"x' = x + 1", Answer::passed((3, 3, 3)));
+    for (name, test) in &passes {
+        let tla = model(name, "x = 0", &format!(r"x < 2 /\ ({test}) /\ {step}"));
+        check_long_key(dir.path(), name, &tla, Ok(pass));
+    }
+    let key = passes[0].1.as_str();
+    let init = format!(r"({key}) /\ x = 0");
+    let tla = model("LetInit", &init, &format!(r"x < 2 /\ {step}"));
+    check_long_key(dir.path(), "LetInit", &tla, Ok(pass));
+
+    let trace = [json!({"x":"0"})];
+    let held = [
+        ("LetAssigned", format!(r"{step} /\ ({key})")),
+        ("LetOperand", format!(r"(({key}) = TRUE) /\ {step}")),
+        (
+            "LetEnabled",
+            format!(r"ENABLED (({key}) /\ x' = 1) /\ {step}"),
+        ),
+        (
+            "LetMember",
+            format!(r"(LET F == {ONE} IN F = F /\ \E f \in {{F}} : f[<<1, 1, 2>>] = 0) /\ {step}"),
+        ),
+        (
+            "LetMerged",
+            format!(r"(LET F == {ONE} IN (F @@ (<<1, 1>> :> 1))[<<1, 1, 2>>] = 0) /\ {step}"),
+        ),
+    ];
+    for (name, next) in &held {
+        let tla = model(name, "x = 0", &format!(r"x < 2 /\ {next}"));
+        let want = Answer::error(75, "next_evaluation", (1, 1, 1), &trace);
+        check_long_key(dir.path(), name, &tla, Ok(want));
+    }
+    let tla = model("LetInitAssigned", &format!(r"x = 0 /\ ({key})"), step);
+    let want = Answer::error(75, "init_evaluation", (0, 0, 0), &[]);
+    check_long_key(dir.path(), "LetInitAssigned", &tla, Ok(want));
+}
+
+/// Startup keeps a recursive constant function unbuilt and every use shares it, so it stays so
+/// unless some expression reads it whole. Where one does, whether TLC has evaluated it first can
+/// depend on the workers, and a longer key is refused. TLC 2026.11.28 gives each answer
+#[test]
+fn a_long_key_of_a_kept_recursive_function_asks_whether_any_use_reads_it_whole() {
+    const F: &str = r"F[i \in 0..2, j \in {1}] == IF i = 0 THEN 0 ELSE F[i - 1, j] + 1";
+    const ONE: &str = r"F[k \in {1}] == IF k = 0 THEN F[k] ELSE [i \in {1}, j \in {1} |-> 0]";
+    const CALLED: &str =
+        "RECURSIVE G(_)\nG(k) == IF k = 0 THEN G(k) ELSE [i \\in {1}, j \\in {1} |-> 0]";
+    const LONG: &str = "F[<<x, 1, 2>>] = x";
+    let dir = tempfile::tempdir().expect("temp dir");
+    let model = |name: &str, defs: &str, next: &str, inv: &str| {
+        let (next, inv) = (
+            format!(r"x < 2 /\ ({next}) /\ x' = x + 1"),
+            format!(r"x \in 0..2 /\ {inv}"),
+        );
+        shared_model(name, defs, "x = 0", &next, &inv)
+    };
+    let check = |name: &str, defs: &str, next: &str, inv: &str, want| {
+        check_long_key(dir.path(), name, &model(name, defs, next, inv), Ok(want));
+    };
+    let pass = Answer::passed((3, 3, 3));
+    for (name, defs, next, inv) in [
+        ("KeptLong", F, "TRUE", LONG),
+        ("KeptStep", F, LONG, "TRUE"),
+        ("KeptDomain", F, "DOMAIN F # {}", LONG),
+        (
+            "KeptEnabled",
+            F,
+            "TRUE",
+            r"(ENABLED (F[<<x, 1, 2>>] = x /\ x' = 1))",
+        ),
+        ("KeptNested", ONE, "TRUE", "F[1][<<1, 1, x>>] = 0"),
+        ("CalledNested", CALLED, "TRUE", "G(1)[<<1, 1, x>>] = 0"),
+    ] {
+        check(name, defs, next, inv, pass);
+    }
+    let trace = [json!({"x":"0"})];
+    let error = Answer::invariant_error(75, "Inv", (1, 1, 1), &trace);
+    let converted = format!("{F}\nASSUME F = F");
+    check("KeptAssumed", &converted, "TRUE", LONG, error);
+    check("KeptShort", F, "TRUE", "F[<<x>>] = x", error);
+    for (name, next, inv) in [
+        ("KeptReadAfter", "TRUE", format!(r"{LONG} /\ F = F")),
+        ("KeptReadElsewhere", "F = F", LONG.to_string()),
+        ("KeptHeld", "Len(<<F>>) = 1", LONG.to_string()),
+    ] {
+        let tla = model(name, F, next, &inv);
+        KEPT_WIDTH.check(dir.path(), name, &tla, SHARED_CFG);
     }
 }
 

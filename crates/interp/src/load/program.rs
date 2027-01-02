@@ -3,11 +3,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use warpspec_sema::hir::{ConstId, Expr, ExprId, ExprKind, Literal, Name, OpId};
 use warpspec_sema::plan::{CheckPlan, ResolvedProgram};
 use warpspec_sema::projection::ViewProjection;
+use warpspec_sema::whole::WholeReads;
 use warpspec_tlc_value::order::SharedNames;
 
 use super::options::AfterAssigned;
@@ -139,6 +140,18 @@ pub struct Program {
     pub(crate) consts: Vec<Value>,
 }
 
+impl FrozenProgram {
+    /// Whether some expression may read the whole recursive function `id` startup keeps, after
+    /// which TLC holds it built
+    pub(crate) fn may_read_whole(&self, id: OpId) -> bool {
+        let ops = &self.hir.ops;
+        let kept = |op: OpId| ops[op].startup.keeps_domain().then_some(op);
+        self.whole_reads
+            .get_or_init(|| WholeReads::of(ops, &self.plan, kept))
+            .contains(id)
+    }
+}
+
 impl std::ops::Deref for Program {
     type Target = FrozenProgram;
 
@@ -256,6 +269,9 @@ pub struct FrozenProgram {
     pub(crate) plan: CheckPlan,
     /// Which values a machine keeps of each operator, by its id's index
     pub(crate) cache_plan: Vec<CachePlan>,
+    /// The recursive functions startup keeps that some expression may read whole, found at the
+    /// first key whose answer depends on it
+    pub(crate) whole_reads: OnceLock<WholeReads>,
     /// Whether some definition reaches a `TLCEval` that TLC computes apart from the state it
     /// is written for ([`crate::tlc_eval`]), so what TLC's `Context` binds is worth tracking
     pub(crate) detached_evals: bool,

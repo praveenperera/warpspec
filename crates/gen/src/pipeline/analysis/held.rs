@@ -14,9 +14,9 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind, Literal, Name, OpId, PathEl};
-use warpspec_sema::resolve::frame_reads;
+use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind, OpId};
 use warpspec_sema::startup::CompilerInput;
+use warpspec_sema::whole::WholeReads;
 use warpspec_value::canon::{AdmissionError, Decline, LazyState};
 
 use super::callgraph::{CallGraph, kept};
@@ -56,7 +56,9 @@ type Owners = BTreeSet<OpId>;
 /// operation may build. The syntax alone tells, whatever form a bound has
 pub(crate) struct KeptFunctions {
     functions: HashMap<OpId, Function>,
-    read_whole: HashSet<OpId>,
+    /// The recursive functions startup computes the domain of and no operation builds
+    recursive: HashSet<OpId>,
+    read_whole: WholeReads,
 }
 
 /// What TLC holds of each kept function at each operation of the search
@@ -86,7 +88,10 @@ impl HeldFunctions {
     /// What TLC holds of the function of the definition `op` at the operation `at`
     pub(crate) fn at(&self, op: OpId, at: Option<ExprId>) -> Held {
         let Some(f) = self.kept.functions.get(&op) else {
-            return Held::Either;
+            return match self.kept.recursive.contains(&op) {
+                true => Held::Unbuilt,
+                false => Held::Either,
+            };
         };
         let built = || {
             at.and_then(|at| self.points.built_before.get(&at))
@@ -115,14 +120,25 @@ enum Throughout {
 
 impl KeptFunctions {
     pub(super) fn of(input: &CompilerInput<'_>) -> Self {
-        let mut kept = Self {
-            functions: functions(input),
-            read_whole: HashSet::new(),
+        let functions = functions(input);
+        let ops = &input.program.ops;
+        let mut recursive: HashSet<OpId> = (ops.iter())
+            .filter(|(_, op)| op.startup.keeps_domain())
+            .map(|(id, _)| id)
+            .collect();
+        let read_whole = match functions.is_empty() && recursive.is_empty() {
+            true => WholeReads::default(),
+            false => WholeReads::of(ops, input.plan, |op| match functions.get(&op) {
+                Some(f) => Some(f.owner),
+                None => recursive.contains(&op).then_some(op),
+            }),
         };
-        if !kept.functions.is_empty() {
-            kept.find_readers(input);
+        recursive.retain(|op| !read_whole.contains(*op));
+        Self {
+            functions,
+            recursive,
+            read_whole,
         }
-        kept
     }
 
     pub(super) fn points(
@@ -149,7 +165,7 @@ impl KeptFunctions {
     fn throughout(&self, f: &Function) -> Throughout {
         match f.made {
             Made::Startup(LazyState::Built) => Throughout::Built,
-            _ if self.read_whole.contains(&f.owner) => Throughout::Read,
+            _ if self.read_whole.contains(f.owner) => Throughout::Read,
             Made::Startup(LazyState::Unbuilt) => Throughout::Unbuilt,
             Made::Startup(LazyState::Unsettled) => Throughout::Read,
             Made::FirstUse => Throughout::Unread,
@@ -184,178 +200,6 @@ impl KeptFunctions {
     /// The function `e` names
     fn named(&self, e: &Expr) -> Option<Function> {
         self.functions.get(&self.definition(e)?).copied()
-    }
-
-    fn find_readers(&mut self, input: &CompilerInput<'_>) {
-        for (id, op) in input.program.ops.iter() {
-            // what reads the value of a definition reads it where the definition is named
-            let result = match self.functions.contains_key(&id) {
-                true => Reader::None,
-                false => Reader::Whole,
-            };
-            self.read(&op.body, result);
-        }
-        let plan = input.plan;
-        for e in plan
-            .checked_exprs()
-            .chain(plan.assumes.iter().map(|(_, e)| e))
-        {
-            self.read(e, Reader::Whole);
-        }
-    }
-
-    /// Adds the functions that evaluating `e`, whose value `reader` takes, may build
-    fn read(&mut self, e: &Expr, reader: Reader) {
-        if let Some(f) = self.named(e) {
-            if reader == Reader::Whole {
-                self.read_whole.insert(f.owner);
-            }
-            return;
-        }
-        match &e.kind {
-            ExprKind::OpRef(op) => {
-                if let Some(f) = self.functions.get(op).copied() {
-                    self.read_whole.insert(f.owner);
-                }
-            }
-            ExprKind::Label(x) => self.read(x, reader),
-            ExprKind::Let(group, body) => {
-                for def in &group.defs {
-                    self.read(&def.body, Reader::Whole);
-                }
-                self.read(body, reader);
-            }
-            ExprKind::If(cond, yes, no) => {
-                self.read(cond, Reader::Whole);
-                self.read(yes, reader);
-                self.read(no, reader);
-            }
-            ExprKind::Tuple(parts) => parts.iter().for_each(|x| self.read(x, reader)),
-            ExprKind::Record(fields) => fields.iter().for_each(|(_, x)| self.read(x, reader)),
-            ExprKind::Builtin(BuiltinId::Domain, args) => {
-                for x in args {
-                    if self.named(x).is_none() {
-                        self.read(x, Reader::Whole);
-                    }
-                }
-            }
-            ExprKind::App(f, args) => {
-                args.iter().for_each(|x| self.read(x, Reader::Whole));
-                self.read_applied(f, args, reader);
-            }
-            ExprKind::Field(r, name) => self.read_field(r, name, reader),
-            ExprKind::Except(f, updates) => self.read_updated(f, updates, reader),
-            ExprKind::Quant(_, binds, body) | ExprKind::SetMap(body, binds) => {
-                self.read_bound(binds, body);
-                self.read(body, Reader::Whole);
-            }
-            _ => e.each_child(&mut |x| self.read(x, Reader::Whole)),
-        }
-    }
-
-    fn read_applied(&mut self, f: &Expr, args: &[Expr], reader: Reader) {
-        if self.named(f).is_some() {
-            return;
-        }
-        let ExprKind::Tuple(parts) = &f.kind else {
-            return self.read(f, Reader::Whole);
-        };
-        let selected = match args {
-            [arg] => match arg.kind {
-                ExprKind::Lit(Literal::Int(i)) => usize::try_from(i).ok(),
-                _ => None,
-            },
-            _ => None,
-        };
-        for (i, part) in parts.iter().enumerate() {
-            self.read(
-                part,
-                match selected {
-                    Some(at) if at != i + 1 => Reader::None,
-                    Some(_) | None => reader,
-                },
-            );
-        }
-    }
-
-    fn read_field(&mut self, r: &Expr, name: &Name, reader: Reader) {
-        let ExprKind::Record(fields) = &r.kind else {
-            return self.read(r, Reader::Whole);
-        };
-        for (field, x) in fields {
-            self.read(
-                x,
-                match field == name {
-                    true => reader,
-                    false => Reader::None,
-                },
-            );
-        }
-    }
-
-    /// An EXCEPT copies a function it does not build, and drops a field it replaces
-    fn read_updated(&mut self, f: &Expr, updates: &[(Vec<PathEl>, Expr)], reader: Reader) {
-        for (path, new) in updates {
-            for el in path {
-                if let PathEl::Idx(keys) = el {
-                    keys.iter().for_each(|k| self.read(k, Reader::Whole));
-                }
-            }
-            self.read(new, Reader::Whole);
-        }
-        if self.named(f).is_some() {
-            return;
-        }
-        let ExprKind::Record(fields) = &f.kind else {
-            return self.read(f, Reader::Whole);
-        };
-        for (field, x) in fields {
-            let replaced = updates.iter().any(|(path, new)| {
-                matches!(path.as_slice(), [PathEl::Field(name)] if name == field)
-                    && frame_reads(new, 0, 1) == [false]
-            });
-            self.read(
-                x,
-                match replaced {
-                    true => Reader::None,
-                    false => reader,
-                },
-            );
-        }
-    }
-
-    /// The sets `binds` range over. TLC lists a set of one member without reading the member,
-    /// so a name `body` leaves out reads nothing
-    fn read_bound(&mut self, binds: &[Bind], body: &Expr) {
-        for (i, bind) in binds.iter().enumerate() {
-            let only = match &bind.set.kind {
-                ExprKind::SetEnum(members) if binds.iter().all(|b| !b.shares_set) => {
-                    match members.as_slice() {
-                        [only] => Some(only),
-                        _ => None,
-                    }
-                }
-                _ => None,
-            };
-            let Some(only) = only else {
-                self.read(&bind.set, Reader::Whole);
-                continue;
-            };
-            let frame = (binds.len() - 1 - i) as u32;
-            let reads = frame_reads(body, frame, bind.n as usize);
-            let reader = |read: bool| match read {
-                true => Reader::Whole,
-                false => Reader::None,
-            };
-            match &only.kind {
-                ExprKind::Tuple(parts) if bind.tuple && parts.len() == reads.len() => {
-                    for (part, read) in parts.iter().zip(reads) {
-                        self.read(part, reader(read));
-                    }
-                }
-                _ => self.read(only, reader(bind.tuple || reads != [false])),
-            }
-        }
     }
 
     /// Finds what TLC has built before each operation, from the roots down
@@ -481,14 +325,6 @@ impl KeptFunctions {
             _ => Owners::new(),
         }
     }
-}
-
-/// Who takes the value of an expression
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Reader {
-    /// An operation that may read all of it
-    Whole,
-    None,
 }
 
 /// What startup tells of the value it kept for the definition `op`, where that is a function or
