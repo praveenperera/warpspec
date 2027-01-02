@@ -413,7 +413,7 @@ pub(super) fn preflight(r: &Request) -> Result<Plan, Refusal> {
             workers: NonZeroUsize::new(workers as usize),
             spill: None,
             checkpoint,
-            graph: graph.is_some(),
+            graph: r.dumps.graph_reader(),
             live_dir: None,
         },
         memory,

@@ -37,7 +37,7 @@ pub(crate) use row::EncodingOrigin;
 pub(crate) use span::Sizes;
 pub(crate) use visited::{Numbering, Visited};
 
-use crate::Storage;
+use crate::{GraphReader, Storage};
 use crate::check_order::walk;
 use crate::generated::{InitEffects, LiveMeta, Spec, claim_refusal as refusal, rt_begin};
 use crate::init_order::claim_progress;
@@ -236,14 +236,13 @@ fn begin<P: Spec>(
                 Ok(recorder) => (Some(recorder), None),
                 Err(e) => return refused(e),
             },
-            Ok(TemporalGraph::FullStates) => {
-                if route.is_some_and(Route::lists_rows) {
-                    return refused(
-                        crate::HostStop::unsupported("temporal PROPERTIES under SYMMETRY with listed history").into(),
-                    );
+            Ok(TemporalGraph::FullStates) => match storage.graph {
+                // TLC counts an action's successors again where its liveness step generates them
+                Some(GraphReader::Coverage) => {
+                    return refused(crate::HostStop::unsupported("--coverage of temporal PROPERTIES under SYMMETRY").into());
                 }
-                (None, Some(OrbitSteps::of::<P>()))
-            }
+                Some(GraphReader::Dump) | None => (None, Some(OrbitSteps::of::<P>())),
+            },
         }
     } else {
         (None, None)

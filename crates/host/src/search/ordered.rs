@@ -215,7 +215,7 @@ impl<P: Spec> Search<'_, P> {
             Route::Parallel(quiet) => (Some(Spans::<P>::new(pool.workers().get(), self.table, sizes, quiet)?), None),
             Route::Ordered { ahead, .. } => (None, ahead.map(Ahead::new)),
         };
-        let keep_all = route.lists_rows() || self.request.seen_states || self.storage.graph;
+        let keep_all = route.lists_rows() || self.request.seen_states || self.storage.graph.is_some();
         let keep_states = keep_all || self.orbits.is_some_and(OrbitSteps::revisits::<P>);
         // the lock-free bitmap path keeps nothing but the bitmap and the two levels it works on
         let can_fast_bitmap = matches!(route, Route::Parallel(_))
@@ -565,7 +565,7 @@ impl<P: Spec> Search<'_, P> {
                     self.seen.liveness = Some(stats);
                     if self.rows.listed {
                         return refused(
-                            crate::HostStop::unsupported("temporal PROPERTIES under SYMMETRY with listed history")
+                            crate::HostStop::unsupported("a violated temporal PROPERTY under SYMMETRY with listed history")
                                 .into(),
                         );
                     }
@@ -586,7 +586,7 @@ impl<P: Spec> Search<'_, P> {
                 counts: FinishedCounts::Recorded(self.history),
             })
         } else {
-            SearchExit::Bfs(if self.storage.graph {
+            SearchExit::Bfs(if self.storage.graph.is_some() {
                 BfsExit::Recorded(self.history)
             } else {
                 BfsExit::Finished { totals, roots: prefix.inserted }
@@ -765,7 +765,7 @@ impl<P: Spec> Search<'_, P> {
     fn save(&mut self, cursor: &Cursor, index: usize) -> Result<Option<SearchExit>> {
         let Discoveries { checkpoint: Some(ck), states, tally, .. } = &mut *self.seen else { return Ok(None) };
         ensure!(!self.request.seen_states, "checkpoint recovery does not support specs that inspect seen states");
-        ensure!(!self.storage.graph, "checkpoints require a safety search without full graph capture");
+        ensure!(self.storage.graph.is_none(), "checkpoints require a safety search without full graph capture");
         let current = index..cursor.end();
         let counts = Totals {
             init: self.prefix.inserted,
@@ -799,7 +799,7 @@ impl<P: Spec> Search<'_, P> {
     fn recover(&mut self, saved: &Loaded, cursor: &mut Cursor) -> Result<Option<SearchExit>> {
         let meta = P::meta();
         ensure!(!self.request.seen_states, "checkpoint recovery does not support specs that inspect seen states");
-        ensure!(!self.storage.graph, "checkpoint recovery requires a safety search without full graph capture");
+        ensure!(self.storage.graph.is_none(), "checkpoint recovery requires a safety search without full graph capture");
         ensure!(saved.tot.init == self.prefix.inserted, "checkpoint Init differs");
         ensure!(
             saved.tot.depth >= 1

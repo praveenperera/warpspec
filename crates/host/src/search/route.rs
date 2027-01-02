@@ -79,7 +79,7 @@ impl Route {
                 return Some(Self::Ordered { because: OrderedBecause::DepthFirst { max_set_size }, ahead: None });
             }
             Search::Continue => OrderedBecause::Continue,
-            Search::Bfs if storage.graph => OrderedBecause::Graph,
+            Search::Bfs if storage.graph.is_some() => OrderedBecause::Graph,
             Search::Bfs => match (quiet, runtime) {
                 (Some(quiet), _) => return Some(Self::Parallel(quiet)),
                 (None, Some(rt)) if rt.one_worker => OrderedBecause::RegisterWrites,

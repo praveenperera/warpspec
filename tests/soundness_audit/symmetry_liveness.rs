@@ -641,6 +641,41 @@ fn listed_history_flags_refuse_compiled_symmetry_liveness_cleanly() {
     }
 }
 
+/// A temporal check that passes over every state still writes the dump of the search by orbits,
+/// whose 9 states TLC dumps. A compiled `--coverage` stops: TLC also counts the successors its
+/// liveness step generates again
+#[test]
+fn a_passing_symmetry_liveness_check_dumps_the_search_by_orbits() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let (dot, states) = (dir.path().join("graph.dot"), dir.path().join("states.dump"));
+    let spill = dir.path().join("spill");
+    let spilling = ["--spill", arg(&spill), "--spill-ram", "1M"];
+    let runs = (BACKENDS.into_iter().map(|b| (b, &[][..])))
+        .chain([("jit", &spilling[..]), ("auto", &spilling[..])]);
+    for (backend, storage) in runs {
+        for (flag, path, state) in [
+            ("--dump-dot", &dot, "[label=\"/\\"),
+            ("--dump-states", &states, "State "),
+        ] {
+            let extra = [&[flag, arg(path)], storage].concat();
+            let (r, v) = check_with("SymLive", "SymLiveLive", backend, "1", &extra);
+            assert_eq!(
+                r.end,
+                Some(End::Holds((9, 17, 6)).parts()),
+                "{backend} {extra:?}: {v}"
+            );
+            let dump = std::fs::read_to_string(path).expect("the dump");
+            let dumped = dump.lines().filter(|l| l.contains(state)).count();
+            assert_eq!(dumped, 9, "{backend} {extra:?}: {dump}");
+            std::fs::remove_file(path).expect("to remove the dump");
+        }
+    }
+    let (_, v) = check_with("SymLive", "SymLiveLive", "jit", "1", &["--coverage"]);
+    assert_eq!(v["result"], "stopped", "{v}");
+    assert_eq!(v["error"]["reason"], "unsupported", "{v}");
+    assert!(v["stats"].is_null(), "{v}");
+}
+
 /// Representative passing and violated SYMMETRY liveness cases reused across JIT storage and
 /// parallelism modes
 const JIT_MATRIX_CASES: [(&str, &str, End); 6] = [
