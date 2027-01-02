@@ -219,6 +219,11 @@ impl<'m, 'p> Search<'m, 'p, Claimed> {
             // representatives, so safety checks do not run on them during replay
             self.checks = Checks::Temporal;
         }
+        if lasso.views.is_some() {
+            // a walk of views goes through states the search saw as another of their view, which
+            // TLC checks no invariant or action property on
+            self.checks = Checks::Temporal;
+        }
         let (verdict, states) = match (&self.live, &self.unrecorded) {
             (Some(g), _) => {
                 let plan = &g.plan;

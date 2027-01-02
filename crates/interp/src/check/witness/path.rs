@@ -34,6 +34,21 @@ pub(in crate::check) struct Stem {
     edges: Vec<claim::Occurrence>,
 }
 
+/// The turns of a claimed cycle that its counterexample shows
+struct Turns<'c> {
+    /// The node the cycle starts at
+    close: usize,
+    /// One past its last node
+    end: usize,
+    /// The state its last step reaches
+    arrival: &'c [u64],
+    /// Nodes from one state in the view the cycle starts in to the next
+    turn: usize,
+    /// Whether the cycle goes on for ever. A walk that does not close is checked in full before
+    /// it is refused, since a claim wrong in its steps is a fault and no refusal
+    closed: bool,
+}
+
 /// A matched occurrence, with the values TLC kept after fingerprinting
 struct WitnessState {
     values: List<Value>,
@@ -159,18 +174,31 @@ impl WireReplay {
             }
             .into_fault()
         })?;
+        let Turns {
+            close,
+            end,
+            arrival,
+            turn,
+            closed,
+        } = self.turns(s, plan, l, close)?;
+        let claimed = &l.nodes[..end];
         let mut ids = HashMap::new();
         let mut expected = Vec::new();
         let mut walk = Vec::new();
-        for node in &l.nodes {
-            let state = self.decode(&node.state)?;
+        let steps = claimed.iter().map(|node| node.state.as_slice());
+        for words in steps.chain([arrival]) {
+            let state = self.decode(words)?;
             let id = node_id(expected.len())?;
-            walk.push(*ids.entry(node.state.as_slice()).or_insert_with(|| {
+            walk.push(*ids.entry(words).or_insert_with(|| {
                 expected.push(state);
                 id
             }));
         }
-        if !full_states {
+        let back = walk
+            .pop()
+            .ok_or_else(|| WitnessMismatch::EmptyCycleNodes.into_fault())?;
+        // the search kept one state of each view the walk went through
+        if !full_states && l.views.is_none() {
             check(expected.len() as u64 <= self.expected.distinct, || {
                 WitnessMismatch::CycleDistinctOverflow {
                     nodes: expected.len(),
@@ -184,13 +212,14 @@ impl WireReplay {
                 .first()
                 .ok_or_else(|| WitnessMismatch::EmptyCycleNodes.into_fault())?,
         )?;
+        let mut keys = vec![root.key];
         let mut states = vec![root.values];
         let mut labels = HashMap::new();
         let mut cycle = Vec::new();
         let bit = |bits: &[u64], k: usize| bits[k / 64] & (1 << (k % 64)) != 0;
-        for (i, node) in l.nodes.iter().enumerate() {
-            let next = if i + 1 == walk.len() { close } else { i + 1 };
-            let (a, b) = (walk[i], walk[next]);
+        for (i, node) in claimed.iter().enumerate() {
+            let next = if i + 1 == end { close } else { i + 1 };
+            let (a, b) = (walk[i], walk.get(i + 1).copied().unwrap_or(back));
             match &node.edge {
                 claim::Edge::Stutter {} => {
                     check(a == b, || WitnessMismatch::CycleStutterStateMismatch {
@@ -206,12 +235,19 @@ impl WireReplay {
                     )?;
                     // a closing edge must not replace the first occurrence of an equal state
                     if b as usize == states.len() {
+                        keys.push(target.key);
                         states.push(target.values);
                     }
                     labels.entry((a, b)).or_insert(label);
                 }
             }
             let (from, to) = (&states[a as usize], &states[b as usize]);
+            if i >= close && (i + 1 - close).is_multiple_of(turn) {
+                let first = walk[close] as usize;
+                let stays =
+                    keys[b as usize].same_state(State::Built(to), &keys[first], &states[first]);
+                check(stays, || WitnessMismatch::CycleTurnLeavesView { step: i })?;
+            }
             let q = t.nodes.get(node.tableau as usize).ok_or_else(|| {
                 WitnessMismatch::MissingCycleTableauNode {
                     step: i,
@@ -284,6 +320,9 @@ impl WireReplay {
                 }
             }
         }
+        if !closed {
+            return Err(live::never_closed());
+        }
         self.confirm_lookups(s)?;
         // TLC's recovery of the lasso runs Init, Next and the PROPERTIES again, none of which a
         // claim repeats
@@ -291,17 +330,74 @@ impl WireReplay {
             .unwalked_recovery()
             .map_err(|r| Fault::unsupported(r.to_string()))?;
         let mut cycle = walk.split_off(close);
-        live::normalize_walk(&mut walk, &mut cycle);
+        live::normalize_walk(&mut walk, &mut cycle, back);
         let stem = walk.len();
         walk.extend(cycle);
         if s.prog.plan.view.is_none() {
             plan.attribute(s.m, &states, &walk, stem)?;
         }
         let property = check_entry.property.clone();
-        let (lasso, behavior) = live::render_walk(s.m, &property, &states, &walk, stem, |a, b| {
-            labels.get(&(a, b))
-        })?;
+        let label = |a, b| labels.get(&(a, b));
+        let (lasso, behavior) =
+            live::render_walk(s.m, &property, &states, &walk, stem, back, label)?;
         Ok((Verdict::LivenessViolated { property, lasso }, behavior))
+    }
+
+    /// Where the walk of `l`, whose cycle starts at node `first`, closes. Under a VIEW that is
+    /// the first turn that returns to the state an earlier one started from, or from which every
+    /// later turn goes the same way ([`live::Growth`]), as where the interpreter follows the walk
+    /// itself
+    fn turns<'c, 'p>(
+        &self,
+        s: &Search<'_, 'p, Claimed>,
+        plan: &Plan<'p>,
+        l: &'c claim::Lasso,
+        first: usize,
+    ) -> R<Turns<'c>> {
+        check(l.views.is_some() == s.prog.plan.view.is_some(), || {
+            WitnessMismatch::CycleWithoutViewTurns
+        })?;
+        let end = l.nodes.len();
+        let Some(views) = &l.views else {
+            let arrival = &l.nodes[first].state;
+            return Ok(Turns {
+                close: first,
+                end,
+                arrival,
+                turn: end - first,
+                closed: true,
+            });
+        };
+        let turn = usize::try_from(views.nodes).unwrap_or(usize::MAX);
+        let starts: Vec<(usize, &[u64])> = (first..end)
+            .step_by(turn)
+            .map(|at| (at, l.nodes[at].state.as_slice()))
+            .chain([(end, views.arrival.as_slice())])
+            .collect();
+        let growth = live::Growth::new(s.m, plan);
+        let mut decoded: Vec<Vec<Value>> = Vec::with_capacity(starts.len());
+        for &(end, arrival) in &starts {
+            let to = self.decode(arrival)?;
+            for (&(close, state), from) in starts.iter().zip(&decoded) {
+                if state == arrival || growth.repeats(from, &to) {
+                    return Ok(Turns {
+                        close,
+                        end,
+                        arrival,
+                        turn,
+                        closed: true,
+                    });
+                }
+            }
+            decoded.push(to);
+        }
+        Ok(Turns {
+            close: first,
+            end,
+            arrival: &views.arrival,
+            turn,
+            closed: false,
+        })
     }
 }
 

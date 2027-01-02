@@ -1626,6 +1626,7 @@ Post == PrintT(<<TLCGet("distinct"),TLCGet("queue"),TLCGet("generated"),TLCGet("
                             initial: 0,
                             nodes,
                             close_to: 0,
+                            views: None,
                             acceptance: if check.accept.is_empty() {
                                 Acceptance::Unconditional {}
                             } else {
@@ -1786,6 +1787,7 @@ Show == [n |-> x]"#,
                                 edge: Edge::Stutter {},
                             }],
                             close_to: 0,
+                            views: None,
                             acceptance,
                         },
                     }))

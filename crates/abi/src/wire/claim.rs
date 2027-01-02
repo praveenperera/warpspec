@@ -76,7 +76,7 @@ impl Dispatch {
 }
 
 /// JSON claim schema, independent of the C model table version
-pub const VERSION: u64 = 10;
+pub const VERSION: u64 = 11;
 
 /// Why a record cannot enter replay
 #[derive(Debug)]
@@ -677,7 +677,7 @@ pub struct Node {
     pub state: Vec<u64>,
     /// Tableau node at this occurrence
     pub tableau: u32,
-    /// Goes to the next node, or back to the closing index for the last node
+    /// Goes to the next node, or for the last node to the closing index or the walk's arrival
     #[serde(deserialize_with = "object")]
     pub edge: Edge,
 }
@@ -692,6 +692,18 @@ pub enum Acceptance {
     Sets { witnesses: Vec<u64> },
 }
 
+/// How a walk of views went through concrete states. A view stands for many of them, so a turn of
+/// the cycle need not return to the state it started from. Whether a later turn goes the same way
+/// is for the receiver to decide
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewTurns {
+    /// Nodes of one turn, each turn with the tableau nodes of the first
+    pub nodes: u64,
+    /// The state the last node's edge reaches, in the view each turn starts from
+    pub arrival: Vec<u64>,
+}
+
 /// A temporal counterexample, without a duplicate copy of the closing state
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -701,11 +713,14 @@ pub struct Lasso {
     pub property: Check,
     /// Zero-based Init occurrence of the first node
     pub initial: u64,
-    /// Stem followed by one complete turn of the cycle
+    /// Stem followed by one complete turn of the cycle, or by each turn taken under a VIEW
     #[serde(deserialize_with = "objects")]
     pub nodes: Vec<Node>,
-    /// First cycle node and target of the closing edge
+    /// First cycle node, and target of the closing edge but under a VIEW
     pub close_to: u64,
+    /// The turns the walk took under a VIEW, whose nodes hold the states it reached rather than
+    /// the ones the search kept for their views
+    pub views: Option<ViewTurns>,
     /// Acceptance witnesses on this turn
     #[serde(deserialize_with = "object")]
     pub acceptance: Acceptance,

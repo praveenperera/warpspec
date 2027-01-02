@@ -574,6 +574,16 @@ pub struct ViewWitness<S, L> {
     pub back: Option<L>,
 }
 
+/// A walk of views whose trips met no two states every later trip goes alike from
+pub struct OpenWalk<S, L, E> {
+    /// Concrete states in order through the last whole trip, which the last of them ends
+    pub path: Vec<(S, Option<L>)>,
+    /// Index of the state the first trip starts from, past the path where no trip was whole
+    pub first: usize,
+    /// Why no further trip was taken
+    pub why: E,
+}
+
 /// Lift a normalized view walk to a concrete cycle at the same product position.
 /// A first trip may be transient, so only a repeated concrete cycle entry closes it: two states
 /// `same` says every later trip goes alike from
@@ -585,8 +595,37 @@ pub fn replay_view<S, L, E>(
     step: impl Fn(&S, u32) -> Result<(L, S), E>,
     validate: impl Fn(u32, u32, &S, &S) -> Result<(), E>,
     exhausted: impl FnOnce() -> E,
-) -> Result<ViewWitness<S, L>, E> {
+) -> Result<ViewWitness<S, L>, OpenWalk<S, L, E>> {
     let mut path = vec![(initial, None)];
+    let mut whole = 0;
+    match close_view(
+        stem, cycle, &mut path, &mut whole, same, step, validate, exhausted,
+    ) {
+        Ok((first, back)) => Ok(ViewWitness { path, first, back }),
+        Err(why) => {
+            path.truncate(whole);
+            Err(OpenWalk {
+                path,
+                first: stem.len(),
+                why,
+            })
+        }
+    }
+}
+
+/// Extends `path` until the cycle closes, and gives the state it closes at and the closing
+/// action. `whole` is the length of the path as the last trip ended
+#[allow(clippy::too_many_arguments)]
+fn close_view<S, L, E>(
+    stem: &[u32],
+    cycle: &[u32],
+    path: &mut Vec<(S, Option<L>)>,
+    whole: &mut usize,
+    same: impl Fn(&S, &S) -> bool,
+    step: impl Fn(&S, u32) -> Result<(L, S), E>,
+    validate: impl Fn(u32, u32, &S, &S) -> Result<(), E>,
+    exhausted: impl FnOnce() -> E,
+) -> Result<(usize, Option<L>), E> {
     let mut from = stem.first().copied().unwrap_or(cycle[0]);
     for &to in stem.iter().chain(cycle).skip(1).take(stem.len()) {
         let s = &path.last().unwrap().0;
@@ -598,11 +637,7 @@ pub fn replay_view<S, L, E>(
     if cycle.len() == 1 {
         let s = &path.last().unwrap().0;
         validate(from, from, s, s)?;
-        return Ok(ViewWitness {
-            path,
-            first: stem.len(),
-            back: None,
-        });
+        return Ok((stem.len(), None));
     }
     // a lossy view may hide an unbounded counter
     for _ in 0..64 {
@@ -620,23 +655,21 @@ pub fn replay_view<S, L, E>(
                     .step_by(cycle.len())
                     .find(|&i| same(&path[i].0, &t))
             {
-                return Ok(ViewWitness {
-                    path,
-                    first,
-                    back: Some(label),
-                });
+                return Ok((first, Some(label)));
             }
             path.push((t, Some(label)));
             from = to;
         }
+        *whole = path.len();
     }
     Err(exhausted())
 }
 
-/// Remove consecutive repeated views without changing the cycle entry
-pub fn normalize_walk(stem: &mut Vec<u32>, cycle: &mut Vec<u32>) {
+/// Remove consecutive repeated states, or views, without changing the cycle entry. The last step
+/// of the cycle reaches `back`
+pub fn normalize_walk(stem: &mut Vec<u32>, cycle: &mut Vec<u32>, back: u32) {
     cycle.dedup();
-    while cycle.len() > 1 && cycle[0] == cycle[cycle.len() - 1] {
+    while cycle.len() > 1 && cycle[cycle.len() - 1] == back {
         cycle.pop();
     }
     stem.dedup();

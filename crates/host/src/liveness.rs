@@ -1082,17 +1082,34 @@ fn alias_agrees<P: Spec>(rep: &P::St, s: &P::St) -> bool {
     agrees
 }
 
+/// The concrete states of a walk of views, and the slot of each step, up to where the cycle
+/// returned to a state or through its last whole turn
+type Followed<P> = std::result::Result<
+    warpspec_tableau::product::ViewWitness<<P as Spec>::St, u32>,
+    warpspec_tableau::product::OpenWalk<<P as Spec>::St, u32, color_eyre::Report>,
+>;
+
 fn view_error(why: &str) -> color_eyre::Report {
     crate::HostStop::unsupported(format!("liveness under VIEW: {why}")).into()
 }
 
 /// Validate the concrete path before committing its verdict or counting its steps
-fn replay_view<P: Spec>(g: &Graph, mut stem: Vec<u32>, mut cycle: Vec<u32>) -> Result<Lasso<P::St>> {
-    warpspec_tableau::product::normalize_walk(&mut stem, &mut cycle);
+fn replay_view<P: Spec>(g: &Graph, stem: Vec<u32>, cycle: Vec<u32>) -> Result<Lasso<P::St>> {
+    let witness = follow_views::<P>(g, stem, cycle).map_err(|walk| walk.why)?;
+    let mut states: Vec<_> = witness.path.into_iter().map(|(s, _)| s).collect();
+    let cycle = states.split_off(witness.first);
+    Lasso::new(states, cycle)
+}
+
+/// Follow a walk of views through concrete states as TLC's replay does, each step of it with the
+/// temporal predicates the graph recorded, until the cycle returns to a state
+fn follow_views<P: Spec>(g: &Graph, mut stem: Vec<u32>, mut cycle: Vec<u32>) -> Followed<P> {
+    let back = cycle[0];
+    warpspec_tableau::product::normalize_walk(&mut stem, &mut cycle, back);
     let graph = g.view(P::meta());
     let initial = g.state::<P>(stem.first().copied().unwrap_or(cycle[0]));
     let refuse = |why: &str| color_eyre::Report::new(crate::HostStop::unsupported(format!("liveness under VIEW: replay {why}")));
-    let witness = warpspec_tableau::product::replay_view(
+    warpspec_tableau::product::replay_view(
         &stem, &cycle, initial, |s, t| s.as_ref() == t.as_ref(),
         |s, to| trace::lasso_step::<P>(s, &g.state::<P>(to)).ok_or_else(|| refuse("has no concrete successor in the next view")),
         |from, to, s, t| {
@@ -1120,10 +1137,7 @@ fn replay_view<P: Spec>(g: &Graph, mut stem: Vec<u32>, mut cycle: Vec<u32>) -> R
             Ok(())
         },
         || refuse("did not close a concrete cycle in 64 trips"),
-    )?;
-    let mut states: Vec<_> = witness.path.into_iter().map(|(s, _)| s).collect();
-    let cycle = states.split_off(witness.first);
-    Lasso::new(states, cycle)
+    )
 }
 
 impl Graph {

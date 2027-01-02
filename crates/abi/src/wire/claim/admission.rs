@@ -69,6 +69,13 @@ struct Graph<'a> {
 }
 
 impl<'a> Graph<'a> {
+    /// Whether `state` is one the search kept, rather than another of its view or none it met
+    fn keeps(&self, state: &[u64]) -> bool {
+        let id = self.identity.get(state);
+        id.and_then(|id| self.states.get(id))
+            .is_some_and(|kept| *kept == state)
+    }
+
     fn insert(&mut self, c: &'a Candidate) -> ResultOf<()> {
         match c.admission {
             Admission::New => {
@@ -764,18 +771,35 @@ impl<'a> AdmissionContext<'a> {
                 return Err(ClaimError::Lasso);
             }
         }
+        if let Some(views) = &l.views {
+            self.state(&views.arrival)?;
+            let turn = usize::try_from(views.nodes).map_err(|_| ClaimError::Lasso)?;
+            let turns = l.nodes[l.close_to as usize..].chunks(turn.max(1));
+            let first = turns.clone().next().ok_or(ClaimError::Lasso)?;
+            let alike = |t: &[Node]| {
+                t.iter()
+                    .map(|n| n.tableau)
+                    .eq(first.iter().map(|n| n.tableau))
+            };
+            if turn == 0 || first.len() != turn || !turns.into_iter().all(alike) {
+                return Err(ClaimError::Lasso);
+            }
+        }
         if let Some(h) = history {
             self.graph.root(l.initial, &l.nodes[0].state, h)?
         }
+        let arrival = l.views.as_ref().map_or(&close.state, |v| &v.arrival);
         let mut edges = HashMap::new();
         for (i, n) in l.nodes.iter().enumerate() {
             self.state(&n.state)?;
-            let target = &l.nodes.get(i + 1).unwrap_or(close).state;
+            let target = l.nodes.get(i + 1).map_or(arrival, |n| &n.state);
+            // the search expanded the states it kept, and a walk of views leaves those
+            let listed = history.is_some() && (l.views.is_none() || self.graph.keeps(&n.state));
             n.edge.admit(&mut self.index)?;
             match &n.edge {
                 Edge::Stutter {} => {
                     require(n.state == *target)?;
-                    if history.is_some() {
+                    if listed {
                         // BFS dequeues a prefix of the discovery order
                         let id = *self
                             .graph
@@ -786,7 +810,7 @@ impl<'a> AdmissionContext<'a> {
                     }
                 }
                 Edge::Real { occurrence: o } => {
-                    if history.is_some() {
+                    if listed {
                         require(
                             self.graph.transitions.get(&(&n.state, o)) == Some(&target.as_slice()),
                         )?

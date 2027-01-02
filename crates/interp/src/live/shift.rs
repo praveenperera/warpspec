@@ -38,7 +38,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use super::graph::Recorder;
+use super::formula::Plan;
 use crate::eval::{Binding, Env, Machine};
 use crate::value::Value;
 use warpspec_sema::hir::{
@@ -115,19 +115,19 @@ struct Trip {
 }
 
 /// The proof that a trip around a cycle of views can be taken again and again
-pub(super) struct Growth<'a, 'p> {
+pub(crate) struct Growth<'a, 'p> {
     m: &'a Machine<'p>,
-    g: &'a Recorder<'p>,
+    plan: &'a Plan<'p>,
     /// Whether the model is [`uniform`] over the trip last asked about, as the trips of one walk
     /// mostly do the same
     typed: RefCell<Option<(Trip, bool)>>,
 }
 
 impl<'a, 'p> Growth<'a, 'p> {
-    pub(super) fn new(m: &'a Machine<'p>, g: &'a Recorder<'p>) -> Self {
+    pub(crate) fn new(m: &'a Machine<'p>, plan: &'a Plan<'p>) -> Self {
         Self {
             m,
-            g,
+            plan,
             typed: RefCell::new(None),
         }
     }
@@ -135,7 +135,7 @@ impl<'a, 'p> Growth<'a, 'p> {
     /// Whether the trip from `s` to `t`, two states of one view, repeats for ever: it only put
     /// the same values behind one prefix of every log it changed and moved some integers, and
     /// neither Next nor an atom of the checks can tell how often that happened before
-    pub(super) fn repeats(&self, s: &[Value], t: &[Value]) -> bool {
+    pub(crate) fn repeats(&self, s: &[Value], t: &[Value]) -> bool {
         // TLC's replay, which the trip is, steps through states a constraint prunes
         let constraints = self.m.constraints();
         if constraints.prunes_states() || constraints.prunes_steps() {
@@ -148,7 +148,7 @@ impl<'a, 'p> Growth<'a, 'p> {
         match &*typed {
             Some((known, answer)) if *known == trip => *answer,
             _ => {
-                let answer = uniform(self.m, self.g, &trip);
+                let answer = uniform(self.m, self.plan, &trip);
                 *typed = Some((trip, answer));
                 answer
             }
@@ -242,9 +242,9 @@ fn grown(s: &[Value], t: &[Value]) -> Option<Trip> {
     })
 }
 
-/// Whether neither an action of Next nor an atom of `g`'s checks depends on how often `trip` was
+/// Whether neither an action of Next nor an atom of `plan`'s checks depends on how often `trip` was
 /// taken
-fn uniform<'p>(m: &Machine<'p>, g: &Recorder<'p>, trip: &Trip) -> bool {
+fn uniform<'p>(m: &Machine<'p>, plan: &Plan<'p>, trip: &Trip) -> bool {
     let Ok(actions) = m.next_actions() else {
         return false;
     };
@@ -262,7 +262,6 @@ fn uniform<'p>(m: &Machine<'p>, g: &Recorder<'p>, trip: &Trip) -> bool {
     let read = |e: &'p Expr, env: &Env<'p>| {
         uses.scoped(e, env).is_pure() && rules.changes(e, &rules.scope(env)).is_some()
     };
-    let plan = &g.plan;
     actions.iter().all(|a| {
         let (pred, env) = a.predicate();
         fixed(pred, env)

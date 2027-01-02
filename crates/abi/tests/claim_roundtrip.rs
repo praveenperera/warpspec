@@ -462,6 +462,7 @@ fn cycle() -> Lasso {
             })
             .collect(),
         close_to: 0,
+        views: None,
         acceptance: Acceptance::Sets {
             witnesses: vec![0, 2],
         },
@@ -516,6 +517,38 @@ fn lasso_uses_real_transitions_and_not_product_node_count() {
     l.history.rows.truncate(1);
     l.status = TemporalStatus::Partial;
     reject(Search::Bfs, exit(l));
+}
+
+/// A walk of views holds whole turns through the same tableau nodes, and the state its last step
+/// reaches, which a listed step must name
+#[test]
+fn a_walk_of_views_gives_whole_turns_and_its_arrival() {
+    let claimed = |edit: &dyn Fn(&mut Lasso, &mut ViewTurns)| {
+        let mut h = chain();
+        h.rows.push(row(3, vec![emit(0, seen(0))]));
+        let mut lasso = cycle();
+        for (i, n) in lasso.nodes.iter_mut().enumerate() {
+            n.tableau = i as u32 % 2;
+        }
+        let mut views = ViewTurns {
+            nodes: 2,
+            arrival: vec![0],
+        };
+        edit(&mut lasso, &mut views);
+        lasso.views = Some(views);
+        SearchExit::Bfs(BfsExit::Lasso(LassoExit {
+            history: h,
+            lasso,
+            status: TemporalStatus::Complete,
+        }))
+    };
+    assert_eq!(round(Search::Bfs, claimed(&|_, _| ())), bfs(1, 5, 4, 0, 4));
+    for turn in [0, 3, 5] {
+        reject(Search::Bfs, claimed(&|_, v| v.nodes = turn));
+    }
+    reject(Search::Bfs, claimed(&|l, _| l.nodes[2].tableau = 1));
+    reject(Search::Bfs, claimed(&|_, v| v.arrival = vec![1]));
+    reject(Search::Bfs, claimed(&|_, v| v.arrival = vec![0, 0]));
 }
 
 fn walks(selected_walk: Option<u64>) -> Search {

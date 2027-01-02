@@ -16,8 +16,8 @@ use warpspec_abi::wire::claim::{
 
 use super::bitmap;
 use super::evidence::{
-    damaged, emissions_all_visited, finite_path, finite_path_from_lineage, full, lasso_claim, lasso_from_lineage,
-    later_successors, raised_step, raised_step_on, refused, stop_path, stopped,
+    damaged, emissions_all_visited, finite_path, finite_path_from_lineage, followed_lasso, full, lasso_claim, lasso_from_lineage,
+    later_successors, raised_step, raised_step_on, refused, root_of, stop_path, stopped,
 };
 use super::frontier::Discovered;
 use super::lineage::{self, Lineage};
@@ -496,9 +496,16 @@ impl<P: Spec> Search<'_, P> {
             self.seen.liveness = Some(stats);
             if let Some(cycle) = cycle {
                 if self.rows.listed {
-                    let states = cycle.nodes.iter().map(|&(id, _)| self.seen.states.words(id as usize)).collect::<Result<Vec<_>>>()?;
-                    let lasso = lasso_claim(&self.history, meta.live.checks[cycle.check].0, &cycle, &states)
-                        .ok_or_else(|| eyre!("a temporal counterexample leaves the search"))?;
+                    let property = meta.live.checks[cycle.check].0;
+                    let leaves = || eyre!("a temporal counterexample leaves the search");
+                    let lasso = if let Some(followed) = &cycle.followed {
+                        let first = cycle.nodes.first().ok_or_else(leaves)?.0;
+                        let initial = root_of(&self.history, first as usize).ok_or_else(leaves)?;
+                        followed_lasso::<P>(property, &cycle, followed, initial)?
+                    } else {
+                        let states = cycle.nodes.iter().map(|&(id, _)| self.seen.states.words(id as usize)).collect::<Result<Vec<_>>>()?;
+                        lasso_claim(&self.history, property, &cycle, &states).ok_or_else(leaves)?
+                    };
                     return Ok(SearchExit::Bfs(BfsExit::Lasso(LassoExit {
                         history: self.history,
                         lasso,

@@ -257,7 +257,8 @@ impl MatchedClaim {
 
 impl WireReplay {
     /// Every complete state `claim` carries that a replay reads, each once: the history's roots
-    /// and emissions, Init's checked states, a lasso's nodes and a complete partial state
+    /// and emissions, Init's checked states, a lasso's nodes and arrival and a complete partial
+    /// state
     pub(crate) fn claim_states(claim: &claim::ExitClaim) -> R<Vec<Vec<u64>>> {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
@@ -343,6 +344,9 @@ impl WireReplay {
                 source_states(source, &mut add);
                 for node in &lasso.nodes {
                     add(&node.state);
+                }
+                if let Some(views) = &lasso.views {
+                    add(&views.arrival);
                 }
             }
         }

@@ -553,13 +553,20 @@ Settles == {settles}
     let growing = spec("GrowingLogs", "TRUE", "n", level, view);
     let even = "<>[](logs[1] = logs[2] /\\ n = Len(logs[2]))";
     let counted = spec("CountedLogs", "TRUE", "(n + 1)", even, view);
-    for ((tla, cfg), backend, extra, second) in [
-        (&growing, "interp", &[][..], "0"),
-        (&growing, "interp", &["--no-trace"], "0"),
-        (&growing, AUTO_COLD, &[], "0"),
-        (&counted, "interp", &[], "1"),
-        (&counted, AUTO_COLD, &[], "1"),
-    ] {
+    let spill = dir.path().join("spill");
+    let spill = ["--spill", arg(&spill)];
+    let runs = [
+        ("interp", &[][..]),
+        ("interp", &["--no-trace"]),
+        ("jit", &[]),
+        ("jit", &["--no-trace"]),
+        ("jit", &spill),
+        (AUTO_COLD, &[]),
+    ];
+    let asks = [(&growing, "0"), (&counted, "1")];
+    for (((tla, cfg), second), (backend, extra)) in
+        asks.into_iter().flat_map(|ask| runs.map(|run| (ask, run)))
+    {
         let at = format!("{} {backend} {extra:?}", tla.display());
         let (code, v) = check_untimed(tla, cfg, backend, extra);
         assert_eq!(code, Some(13), "{at}: {v}");
@@ -593,10 +600,7 @@ Settles == {settles}
         let (code, v) = check_untimed(&few.0, &few.1, backend, &[]);
         assert_eq!(code, Some(0), "{backend}: {v}");
         assert_eq!(counts(&v), (11, 11, 11), "{backend}: {v}");
-        // the interpreter owns the proof, and the compiled backends widen an open log for long
-        // before they refuse
-        let open: &[_] = if backend == "interp" { &[&asked] } else { &[] };
-        for (tla, cfg) in [&capped, &pruned].into_iter().chain(open.iter().copied()) {
+        for (tla, cfg) in [&capped, &pruned, &asked] {
             let (code, v) = check_untimed(tla, cfg, backend, &[]);
             let at = format!("{} {backend}", tla.display());
             assert_eq!(code, Some(1), "{at}: {v}");
@@ -644,6 +648,14 @@ Settles == {settles}
     };
     let (view, rest) = ("VIEW V\n", "<>[](x = 0)");
     let (one, two) = ("n + 1", "m + 2");
+    let spill = dir.path().join("spill");
+    let spill = ["--spill", arg(&spill)];
+    let runs = [
+        ("interp", &[][..]),
+        ("jit", &[]),
+        ("jit", &spill),
+        (AUTO_COLD, &[]),
+    ];
     for (name, guard, n, m, settles, moved) in [
         ("Count", "TRUE", one, "m", rest, [1, 0]),
         ("CountBack", "TRUE", "n - 3", "m", rest, [-3, 0]),
@@ -674,9 +686,9 @@ Settles == {settles}
         ),
     ] {
         let (tla, cfg) = spec(name, guard, n, m, settles, view);
-        for backend in ["interp", AUTO_COLD] {
-            let (code, v) = check_untimed(&tla, &cfg, backend, &[]);
-            let at = format!("{name} {backend}");
+        for (backend, extra) in runs {
+            let (code, v) = check_untimed(&tla, &cfg, backend, extra);
+            let at = format!("{name} {backend} {extra:?}");
             assert_eq!(code, Some(13), "{at}: {v}");
             assert_eq!(v["violation"]["property"], "Settles", "{at}: {v}");
             assert_eq!(counts(&v), (2, 3, 2), "{at}: {v}");
@@ -712,9 +724,9 @@ Settles == {settles}
         ("CrossedCounts", "TRUE", two, "<>[](m > n + 200)"),
     ] {
         let (tla, cfg) = spec(name, guard, one, m, settles, view);
-        for backend in ["interp", AUTO_COLD] {
-            let (code, v) = check_untimed(&tla, &cfg, backend, &[]);
-            let at = format!("{name} {backend}");
+        for (backend, extra) in runs {
+            let (code, v) = check_untimed(&tla, &cfg, backend, extra);
+            let at = format!("{name} {backend} {extra:?}");
             assert_eq!(code, Some(1), "{at}: {v}");
             assert_eq!(v["result"], "stopped", "{at}: {v}");
             assert_eq!(v["error"]["reason"], "unsupported", "{at}: {v}");
@@ -792,8 +804,8 @@ fn xy_states_of(trace: &Value, at: &str) -> Vec<(u64, u64)> {
 ///
 /// A log that empties after length 127 returns to its first state on the 64th trip, so there
 /// the property fails and tier 0's lasso holds all 128 states: TLC exits 13 without the VIEW
-/// too, 129 generated, 128 distinct, depth 128. The compiled backends report no lasso through
-/// a state other than the one its view stands for, so they do not answer that spec
+/// too, 129 generated, 128 distinct, depth 128. Every backend reports the walk it made, not the
+/// two states kept for its views
 #[test]
 fn a_walk_that_outgrows_the_replay_is_no_lasso() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -852,6 +864,10 @@ P == <>[](Len(log) = 200)
     for (backend, mode) in [
         ("interp", &[][..]),
         ("interp", &["--no-trace"]),
+        ("jit", &[]),
+        ("jit", &["--no-trace"]),
+        ("jit", &["--spill", arg(&dir.path().join("spill"))]),
+        ("rustc", &[]),
         (AUTO_COLD, &[]),
     ] {
         let at = format!("{backend} {mode:?}");
@@ -908,7 +924,9 @@ fn xy_states(v: &Value, at: &str) -> Vec<(Value, Value, Value)> {
 /// (view_pruned_init-w1.log), whose ACTION_CONSTRAINT prunes nothing
 /// (view_pruned_init_act-w1.log). The compiled pipeline's model generates the kept states
 /// alone, and once its search pruned one it refuses the counterexample rather than print a
-/// trace through the kept states, as it once did; tier 0 replays the pruned states as TLC does
+/// trace through the kept states, as it once did; tier 0 replays the pruned states as TLC does.
+/// Where nothing was pruned each engine follows the walk through the states it reaches, not
+/// the ones kept for their views, until the cycle returns to one
 #[test]
 fn a_view_lasso_replays_through_states_the_constraints_prune() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -931,9 +949,7 @@ fn a_view_lasso_replays_through_states_the_constraints_prune() {
                 let (code, v) = check(spec, cfg, backend, &mode);
                 let at = format!("{cfg} {backend} {mode:?}");
                 let compiled = matches!(backend, "jit" | "rustc") || mode.contains(&"--spill");
-                if compiled {
-                    // even with no pruned state a compiled loop must return to its
-                    // concrete representative, not merely to a state with the same view
+                if compiled && pruned {
                     assert_eq!(code, Some(1), "{at}: {v}");
                     assert_eq!(v["result"], "stopped", "{at}: {v}");
                     assert_eq!(v["error"]["reason"], "unsupported", "{at}: {v}");
@@ -943,8 +959,7 @@ fn a_view_lasso_replays_through_states_the_constraints_prune() {
                     );
                     let message = v["error"]["message"].as_str().unwrap_or_default();
                     assert!(
-                        message.contains("VIEW")
-                            && message.contains(if pruned { "CONSTRAINT" } else { "replay" }),
+                        message.contains("VIEW") && message.contains("CONSTRAINT"),
                         "{at}: {v}"
                     );
                     continue;

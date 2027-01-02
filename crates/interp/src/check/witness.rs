@@ -261,6 +261,10 @@ pub(crate) enum WitnessMismatch {
     InvalidCycleClose {
         close_to: u64,
     },
+    CycleWithoutViewTurns,
+    CycleTurnLeavesView {
+        step: usize,
+    },
     CycleDistinctOverflow {
         nodes: usize,
         distinct: u64,
@@ -681,6 +685,15 @@ impl fmt::Display for WitnessMismatch {
             }
             Self::InvalidCycleClose { close_to } => {
                 write!(f, "cycle close index {close_to} out of index range")
+            }
+            Self::CycleWithoutViewTurns => {
+                write!(
+                    f,
+                    "a cycle claim must give its turns under a VIEW, and only there"
+                )
+            }
+            Self::CycleTurnLeavesView { step } => {
+                write!(f, "a turn of the cycle ends in another view at step {step}")
             }
             Self::CycleDistinctOverflow { nodes, distinct } => write!(
                 f,

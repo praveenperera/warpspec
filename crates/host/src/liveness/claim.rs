@@ -15,11 +15,11 @@ use warpspec_tableau::product::ViewAgreement;
 
 use super::product::Pair;
 use super::store::{Column, Mem};
-use super::{LiveSpill, Rec, SafetyCheckers, observe_alias, pack, product, replay_view, view_error};
+use super::{LiveSpill, Rec, SafetyCheckers, follow_views, observe_alias, pack, product, view_error};
 use crate::check_order::{AtomOn, AtomRaised, NextStateOutcome, state_key, walk_next_state_solutions};
 use crate::generated::{AtomAt, FpKey, Spec, SpecMeta};
 
-type ReplayCycleFn = fn(&super::Graph, usize, &[Pair], &[Pair], Generated) -> Result<()>;
+type ReplayCycleFn = fn(&super::Graph, usize, &[Pair], &[Pair], Generated) -> Result<Followed>;
 
 /// Non-generic core of a claimed search's liveness graph
 struct RecorderCore {
@@ -273,6 +273,19 @@ pub(crate) struct Cycle {
     pub close: usize,
     /// For each acceptance set, a node of the cycle in it
     pub witnesses: Vec<usize>,
+    /// The concrete states of the walk under a VIEW
+    pub followed: Option<Followed>,
+}
+
+/// A walk of the product followed through the concrete states of its views, as TLC's replay
+/// does. Whether its turns go on for ever is for the interpreter to prove
+pub(crate) struct Followed {
+    /// The tableau node and the state's words at each node, the stem followed by each turn
+    pub nodes: Vec<(u32, Vec<u64>)>,
+    /// Nodes of one turn of the cycle
+    pub turn: usize,
+    /// The words of the state the last step reaches
+    pub arrival: Vec<u64>,
 }
 
 /// How many successors the search generated, for a VIEW whose counterexample TLC replays
@@ -403,10 +416,8 @@ impl RecorderCore {
             let outcome = outcome?;
             product_nodes = product_nodes.max(outcome.nodes as u64);
             if let Some((stem, cycle)) = outcome.lasso {
-                if meta.view {
-                    replay(&graph, check, &stem, &cycle, generated)?;
-                }
-                found = Some(witness(meta, check, stem, cycle)?);
+                let followed = meta.view.then(|| replay(&graph, check, &stem, &cycle, generated)).transpose()?;
+                found = Some(witness(meta, check, stem, cycle, followed)?);
                 break;
             }
         }
@@ -602,9 +613,9 @@ fn stats(meta: &'static SpecMeta, mem: &Mem, states: usize, edges: usize, checke
     }
 }
 
-/// Requires TLC's replay of a VIEW's counterexample from the states its views stand for, and
-/// every step of the walk to reach such a state itself, as the claim names concrete states
-fn replays<P: Spec>(graph: &super::Graph, check: usize, stem: &[Pair], cycle: &[Pair], generated: Generated) -> Result<()> {
+/// TLC's replay of a VIEW's counterexample from the states its views stand for, or why it has
+/// not one whole turn
+fn replays<P: Spec>(graph: &super::Graph, check: usize, stem: &[Pair], cycle: &[Pair], generated: Generated) -> Result<Followed> {
     let property = P::meta().live.checks[check].0;
     // TLC's replay walks Init and Next with no CONSTRAINT or ACTION_CONSTRAINT, so it may step
     // to a state they prune ahead of a kept one in its view
@@ -615,23 +626,55 @@ fn replays<P: Spec>(graph: &super::Graph, check: usize, stem: &[Pair], cycle: &[
         .into());
     }
     let states = |walk: &[Pair]| walk.iter().map(|p| p.state).collect();
-    replay_view::<P>(graph, states(stem), states(cycle))?;
-    let view = graph.view(P::meta());
-    let back = cycle.first().map(|p| p.state);
-    let walk: Vec<u32> = stem.iter().chain(cycle).map(|p| p.state).chain(back).collect();
-    for step in walk.windows(2) {
-        if step[0] != step[1] && !view.edges(step[0]).any(|e| view.dst[e] == step[1] && view.reaches_own(e, step[1])) {
-            return Err(crate::HostStop::unsupported(format!(
-                "liveness under VIEW: replay of the counterexample to {property} reaches a state other than the one its view stands for"
-            ))
-            .into());
+    let path: Vec<P::St> = match follow_views::<P>(graph, states(stem), states(cycle)) {
+        Ok(closed) => {
+            let back = closed.back.map(|_| closed.path[closed.first].0);
+            closed.path.into_iter().map(|(s, _)| s).chain(back).collect()
+        }
+        Err(open) if open.path.len() > open.first => open.path.into_iter().map(|(s, _)| s).collect(),
+        Err(open) => return Err(open.why),
+    };
+    let (nodes, arrival) = spread(stem, cycle, path.len());
+    if arrival + 1 != path.len() {
+        bail!("checker error: the replay of the counterexample to {property} is not its walk");
+    }
+    let words = |at: usize| path[at].as_ref()[..P::words()].to_vec();
+    Ok(Followed {
+        nodes: nodes.into_iter().map(|(tableau, at)| (tableau, words(at))).collect(),
+        turn: cycle.len(),
+        arrival: words(arrival),
+    })
+}
+
+/// The tableau node and the state of each node of a walk, the stem and then whole turns of the
+/// cycle, and the state it arrives at. A state is an index into a path of `len` states, which
+/// has one for consecutive nodes of one view
+fn spread(stem: &[Pair], cycle: &[Pair], len: usize) -> (Vec<(u32, usize)>, usize) {
+    let (mut at, mut view) = (0, None);
+    let mut enter = |p: &Pair| {
+        if view.replace(p.state).is_some_and(|last| last != p.state) {
+            at += 1;
+        }
+        at
+    };
+    let mut nodes: Vec<_> = stem.iter().map(|p| (p.tableau, enter(p))).collect();
+    loop {
+        nodes.extend(cycle.iter().map(|p| (p.tableau, enter(p))));
+        let arrival = enter(&cycle[0]);
+        if arrival + 1 >= len {
+            return (nodes, arrival);
         }
     }
-    Ok(())
 }
 
 /// The walk with a node of the cycle in each acceptance set of the check's tableau
-fn witness(meta: &'static SpecMeta, check: usize, stem: Vec<Pair>, cycle: Vec<Pair>) -> Result<Cycle> {
+fn witness(
+    meta: &'static SpecMeta,
+    check: usize,
+    stem: Vec<Pair>,
+    cycle: Vec<Pair>,
+    followed: Option<Followed>,
+) -> Result<Cycle> {
     let (property, _, accept) = meta.live.checks[check];
     let close = stem.len();
     let witnesses = accept
@@ -640,12 +683,26 @@ fn witness(meta: &'static SpecMeta, check: usize, stem: Vec<Pair>, cycle: Vec<Pa
         .collect::<Option<Vec<_>>>()
         .ok_or_else(|| eyre!("checker error: the cycle violating {property} misses an acceptance set"))?;
     let nodes = stem.into_iter().chain(cycle).map(|p| (p.state, p.tableau)).collect();
-    Ok(Cycle { check, nodes, close, witnesses })
+    Ok(Cycle { check, nodes, close, witnesses, followed })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_walk_shares_a_path_state_among_consecutive_nodes_of_a_view() {
+        let pairs = |walk: &[(u32, u32)]| walk.iter().map(|&(state, tableau)| Pair { state, tableau }).collect::<Vec<_>>();
+        // two whole turns through three views, the stem ending and the cycle closing in the
+        // view the cycle starts in
+        let (stem, cycle) = (pairs(&[(4, 0), (5, 1)]), pairs(&[(5, 2), (6, 3), (6, 4), (5, 5)]));
+        let turn = |at| [(2, at), (3, at + 1), (4, at + 1), (5, at + 2)];
+        let nodes: Vec<_> = [(0, 0), (1, 1)].into_iter().chain(turn(1)).chain(turn(3)).collect();
+        assert_eq!(spread(&stem, &cycle, 6), (nodes, 5));
+        // a cycle in one view stutters
+        let cycle = pairs(&[(5, 2), (5, 3)]);
+        assert_eq!(spread(&stem, &cycle, 2), (vec![(0, 0), (1, 1), (2, 1), (3, 1)], 1));
+    }
 
     #[test]
     fn single_word_labels_are_distinct_per_destination_and_row() {
