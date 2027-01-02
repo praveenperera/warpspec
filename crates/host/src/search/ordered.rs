@@ -10,7 +10,7 @@ use warpspec_abi::search_counts::{BfsFrontier, ExpansionDelta, InitPrefix, Visit
 use warpspec_abi::wire::claim::{
     self, BfsExit, Checkpoint, ContinueExit, DfidExit, EngineStop, Expansion, ExpansionExit,
     ExpansionFault, ExpansionStop, FatalEvent, FiniteTemporalExit, FiniteTemporalStop, FinishedCounts, History,
-    LassoExit, LassoStop, Passed, Progress, Request, SearchExit, Stop, StopPath, StoppedStep, SuccessorCheck,
+    LassoExit, LassoStop, OrbitsRaised, Passed, Progress, Request, SearchExit, Stop, StopPath, StoppedStep, SuccessorCheck,
     TemporalNextExit, TemporalNextStop, TemporalStatus, Visit,
 };
 
@@ -25,11 +25,12 @@ use super::orbits::finite::{Finite, LastStep, ends_badly, finite};
 use super::orbits::{self, Before, OrbitSteps};
 use super::pool::Pool;
 use super::route::{Quiet, Route};
-use super::row::{RowLog, RowStop, Rows, Visitor, liveness_step, named_check, ordered_row};
+use super::row::{RowLog, RowStop, Rows, Visitor, liveness_step, named_check, ordered_row, raised_atom};
 use super::span::{self, Checks, End, Sizes, Spans};
 use super::unreduced;
 use super::visited::{Numbering, Visited};
 use super::{Discoveries, Tally};
+use crate::check_order::AtomRaised;
 use crate::checkpoint::{Boundary, Loaded};
 use crate::dfid::Iterations;
 use crate::generated::{
@@ -250,6 +251,23 @@ impl<St: Copy + Send + Sync> Ahead<St> {
     /// Hands on the builds of the next row, which [`Self::prepare`] built
     fn walk(&mut self, visit: Visitor<'_, St>) -> OrderedWalk {
         self.chunks.front_mut().map_or(OrderedWalk::Missing, |chunk| chunk.walk(visit))
+    }
+}
+
+/// What TLC's liveness step on a search by orbits met beside the states the search kept
+enum Met<St> {
+    Nothing,
+    /// A temporal atom raised on a state the SYMMETRY merges, which TLC's step may reach
+    Atom(AtomRaised<St>),
+    /// The finite counterexample to this temporal check through these discoveries
+    Violation { check: usize, path: Vec<u32> },
+}
+
+/// The exit of a search under SYMMETRY whose temporal PROPERTIES raised on a state it did not keep
+fn orbits_raised<P: Spec>(seen: &mut Discoveries<P>, raised: &AtomRaised<P::St>) -> Result<SearchExit> {
+    match raised_atom::<P>(raised) {
+        Ok((atom, fault)) => Ok(SearchExit::Bfs(BfsExit::OrbitsRaised(OrbitsRaised { atom, fault }))),
+        Err(stop) => stopped(seen, stop, Progress::Unavailable),
     }
 }
 
@@ -541,9 +559,10 @@ impl<P: Spec> Search<'_, P> {
                         self.seen.liveness = self.live.as_ref().map(Recorder::stats);
                         // a later solution's error comes after the earlier ones stepped from here
                         let stepped = usize::from(meta.live.solutions.len() > 1);
-                        match self.orbit_violation(&last, index + stepped) {
-                            Ok(None) => {}
-                            Ok(Some(_)) => return refused(orbits::unsettled(&Before::Violated)),
+                        match self.orbits_met(&last, index + stepped) {
+                            Ok(Met::Nothing) => {}
+                            Ok(Met::Atom(raised)) => return orbits_raised(self.seen, &raised),
+                            Ok(Met::Violation { .. }) => return refused(orbits::unsettled::<()>(&Before::Violated)),
                             Err(e) => return refused(e),
                         }
                         if self.rows.listed {
@@ -653,6 +672,7 @@ impl<P: Spec> Search<'_, P> {
             };
             match outcome {
                 unreduced::Outcome::Full(stop) => return full(stop),
+                unreduced::Outcome::Raised(raised) => return orbits_raised(self.seen, &raised),
                 unreduced::Outcome::Passed { stats } => {
                     self.seen.liveness = Some(stats);
                 }
@@ -781,9 +801,12 @@ impl<P: Spec> Search<'_, P> {
             Err(e) => return refused(e).map(ControlFlow::Break),
         };
         self.seen.liveness = self.live.as_ref().map(Recorder::stats);
-        let next = match self.orbit_violation(last, index + 1) {
-            Ok(Some((check, path))) if ends_badly::<P>(&self.seen.states, &self.lineage, check, &path)? => Next::Safety { check, path },
-            Ok(_) => next,
+        let next = match self.orbits_met(last, index + 1) {
+            Ok(Met::Violation { check, path }) if ends_badly::<P>(&self.seen.states, &self.lineage, check, &path)? => {
+                Next::Safety { check, path }
+            }
+            Ok(Met::Atom(raised)) => return orbits_raised(self.seen, &raised).map(ControlFlow::Break),
+            Ok(Met::Nothing | Met::Violation { .. }) => next,
             Err(e) => return refused(e).map(ControlFlow::Break),
         };
         let step = match next {
@@ -813,23 +836,25 @@ impl<P: Spec> Search<'_, P> {
         Ok(ControlFlow::Continue(Some(step)))
     }
 
-    /// The check and path of the finite counterexample through orbits that TLC's liveness step
-    /// on `last` met first, where the search is one by orbits. Refuses what TLC may have met
-    /// before, as it expanded one of the first `rows` discoveries again
-    fn orbit_violation(&self, last: &LastStep<'_, P>, rows: usize) -> Result<Option<(usize, Vec<u32>)>> {
+    /// What TLC's liveness step on `last` met first beside the kept states, where the search is
+    /// one by orbits, or may have met before, as it expanded one of the first `rows` discoveries
+    /// again
+    fn orbits_met(&self, last: &LastStep<'_, P>, rows: usize) -> Result<Met<P::St>> {
         if !self.orbits.is_some_and(OrbitSteps::revisits::<P>) {
-            return Ok(None);
+            return Ok(Met::Nothing);
         }
-        if let Some(before) = orbits::before::<P>(&self.seen.states, self.table, rows)? {
-            return Err(orbits::unsettled(&before));
+        match orbits::before::<P>(&self.seen.states, self.table, rows)? {
+            None => {}
+            Some(Before::Atom(raised)) => return Ok(Met::Atom(raised)),
+            Some(before @ (Before::Failed | Before::Violated)) => return Err(orbits::unsettled(&before)),
         }
         let roots = usize::try_from(self.prefix.inserted)?;
         match finite::<P>(&self.seen.states, self.table, roots, last)? {
-            Finite::Never => Ok(None),
-            Finite::Earlier => Err(orbits::unsettled(&Before::Violated)),
+            Finite::Never => Ok(Met::Nothing),
+            Finite::Earlier => Err(orbits::unsettled::<()>(&Before::Violated)),
             // a depth-first search keeps no lineage to tell a behavior by
-            Finite::Last { .. } if self.rows.mode == CheckMode::Dfid => Err(orbits::unsettled(&Before::Violated)),
-            Finite::Last { check, path } => Ok(Some((check, path))),
+            Finite::Last { .. } if self.rows.mode == CheckMode::Dfid => Err(orbits::unsettled::<()>(&Before::Violated)),
+            Finite::Last { check, path } => Ok(Met::Violation { check, path }),
         }
     }
 

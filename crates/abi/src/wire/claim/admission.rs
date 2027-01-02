@@ -726,6 +726,13 @@ impl<'a> AdmissionContext<'a> {
         Ok(totals)
     }
 
+    fn orbits_raised(&mut self, exit: &'a OrbitsRaised) -> ResultOf<ClosingTotals> {
+        require(self.request.liveness)?;
+        self.name(List::Atom, &exit.atom)?;
+        exit.fault.admit(FaultContext::TemporalAction)?;
+        Ok(ClosingTotals::Unavailable)
+    }
+
     fn finite_stop(&mut self, exit: &'a FiniteTemporalStop) -> ResultOf<ClosingTotals> {
         require(self.request.liveness)?;
         let totals = self.stop_path(&exit.stop, None)?;
@@ -1163,6 +1170,7 @@ impl<'a> AdmissionContext<'a> {
                     BfsExit::TemporalNextStop(x) => self.temporal_next_stop(x),
                     BfsExit::Lasso(x) => self.cycle(x, &[]),
                     BfsExit::LassoStop(x) => self.cycle_stop(x),
+                    BfsExit::OrbitsRaised(x) => self.orbits_raised(x),
                     BfsExit::SafetyTemporal(x) => self.finite(x, &[]),
                     BfsExit::SafetyTemporalStop(x) => self.finite_stop(x),
                 }

@@ -43,7 +43,7 @@ use crate::value::Value;
 
 use warpspec_tableau::gba::Untested;
 use warpspec_tableau::product::{Literal, Site};
-use warpspec_tableau::tlc_graph::TlcGraph;
+use warpspec_tableau::tlc_graph::{Failed, TlcGraph};
 
 use super::ahead::{ReadAhead, ReadPlan, StepRow};
 use super::formula::{Atom, Plan};
@@ -719,22 +719,30 @@ impl<'p> Recorder<'p> {
                 row: &mut row,
                 pairs: 0,
             };
-            graph.add_next(&mut x, from, &succs, |ei, t1| {
-                holds[ei * particles + t1 as usize]
-            })
+            graph.add_next_any_order(
+                &mut x,
+                from,
+                &succs,
+                |ei, t1| holds[ei * particles + t1 as usize],
+                Stop::agrees,
+            )
         };
         let trace = match stepped {
             Ok(trace) => trace,
-            Err(Stop::Refuse(f)) => {
+            Err(Failed {
+                met: Stop::Refuse(f),
+                ..
+            }) => {
                 row.abandon(m);
                 return Err(f);
             }
-            Err(stop) => {
+            Err(Failed { met, every_order }) => {
+                let pure = row.pure(m);
                 row.abandon(m);
-                if !ordered {
+                if !(ordered || every_order && pure) {
                     return Err(OrderRefusal::Fault.fault());
                 }
-                return reported(stop);
+                return reported(met);
             }
         };
         if trace.is_some() && !ordered && !row.pure(m) {

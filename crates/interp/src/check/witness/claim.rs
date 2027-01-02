@@ -218,7 +218,8 @@ pub(crate) type GraphReports = (
 
 /// Where the coverage and the state dump of a claimed search come from
 pub(crate) enum GraphEvidence {
-    /// The search stopped in Init, which the confirming run repeats and records itself
+    /// The search stopped in Init or on an error on a state it did not keep for its orbit, which
+    /// the confirming run repeats and records itself
     /// ([`Evidence::feeds_graph`](crate::check::witness::Evidence::feeds_graph))
     Repeated,
     /// The log of its steps, which has to add up to `totals` and to end as `last` says
@@ -339,6 +340,11 @@ pub(crate) enum BoundEvidence {
         lookups: Box<Lookups>,
     },
     Witness(Box<WireReplay>),
+    /// A temporal predicate raised on a state a SYMMETRY merges, which the run's own search
+    /// places
+    OrbitsRaised {
+        dispatch: Option<claim::Dispatch>,
+    },
 }
 
 /// The candidate and the error have both matched before insertion

@@ -258,6 +258,10 @@ impl<'p> Expand for Revisits<'_, 'p> {
         self.row.end_pair(self.m, pair);
     }
 
+    fn reorder(&mut self) {
+        self.row.reorder();
+    }
+
     fn reached(&mut self, pair: u32, s: &Visit, root: bool) -> Result<(), Stop> {
         Ok(self.row.reached(pair, s.level, root)?)
     }
