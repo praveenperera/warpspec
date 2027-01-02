@@ -4,8 +4,9 @@
 #            the change can reach the product, then the models in specs/sentinel it affects,
 #            interpreter scaling, and fixed adversarial samples compared with TLC
 #
-# ci-required in ci.yml does not wait for this job, and ci.yml runs its tests again. A push to
-# master runs every sentinel model and saves the cache that pull requests restore.
+# ci-required in ci.yml does not wait for this job, and ci.yml runs its tests again without the
+# cache of our own crates. A push to master runs every sentinel model and saves the caches that
+# pull requests restore.
 # specs/sentinel/README.md has the limits
 
 name: PR fast feedback
@@ -38,6 +39,12 @@ jobs:
     env:
       # empty on master, where everything runs
       BASE: ${{ github.event.pull_request.base.sha }}
+      # without the other crates, which rust-cache keeps
+      OWN_CRATES: |
+        target/ci-mtimes.json
+        target/debug/build/warpspec*
+        xtask/target/debug/build/warpspec*
+        xtask/target/debug/build/xtask*
       # the TLC revision fuzztla-nightly.yml builds and xtask requires
       TLAPLUS_REV: faafd1753ce53f89ea378419a697cfd2c905f3b7
     steps:
@@ -62,6 +69,7 @@ jobs:
               || echo 1 > "$RUNNER_TEMP/corpus.exit"
           ) > "$RUNNER_TEMP/corpus.log" 2>&1 &
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        id: rust
         if: steps.plan.outputs.rust == 'true'
         with:
           toolchain: stable
@@ -71,8 +79,22 @@ jobs:
           workspaces: |
             . -> target
             xtask -> target
-          shared-key: pr-slice
+          # an entry is never saved again, so what this workflow builds is part of its name
+          shared-key: pr-slice-${{ hashFiles('.github/workflows/pr-fast-feedback.yml', 'scripts/ci_mtimes.py') }}
           save-if: ${{ github.ref == 'refs/heads/master' }}
+      # rust-cache saves once for each Cargo.lock, without our own crates, which change with
+      # every commit
+      - name: Restore our own crates
+        id: own
+        if: steps.plan.outputs.rust == 'true'
+        uses: actions/cache/restore@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
+        with:
+          path: ${{ env.OWN_CRATES }}
+          key: pr-own-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('Cargo.lock', 'xtask/Cargo.lock', '.github/workflows/pr-fast-feedback.yml', 'scripts/ci_mtimes.py') }}-${{ github.sha }}
+          restore-keys: pr-own-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('Cargo.lock', 'xtask/Cargo.lock', '.github/workflows/pr-fast-feedback.yml', 'scripts/ci_mtimes.py') }}-
+      - name: Keep the crates whose files have not changed
+        if: steps.plan.outputs.rust == 'true'
+        run: python3 scripts/ci_mtimes.py target/ci-mtimes.json
       # a setting of one package has no variable, and every build here has to share it
       - name: Optimize the interpreter
         if: steps.plan.outputs.rust == 'true'
@@ -97,6 +119,21 @@ jobs:
           cargo build --locked --manifest-path xtask/Cargo.toml
           mkdir bin
           cp target/debug/warpspec xtask/target/debug/xtask bin/
+      # each selection of packages gives some dependencies other features, and so its own builds
+      - name: Compile what pull requests start from
+        if: github.event_name == 'push'
+        run: |
+          cargo test --locked --no-run -p warpspec --test alias --test soundness_audit
+          for crate in gen interp tableau; do
+            cargo test --locked --no-run -p "warpspec-$crate" --lib
+          done
+          cargo test --locked --no-run --manifest-path xtask/Cargo.toml --lib --test completion_gate
+      - name: Save our own crates
+        if: github.event_name == 'push'
+        uses: actions/cache/save@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
+        with:
+          path: ${{ env.OWN_CRATES }}
+          key: ${{ steps.own.outputs.cache-primary-key }}
       # a filter applies to every target of one cargo test, so the suites run apart
       - name: Test the sentinel and its completion grades
         if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.plan.outputs.grader == 'true' }}
@@ -155,3 +192,21 @@ jobs:
           if [ -n "$BASE" ]; then scope=(--base "$BASE"); else scope=(--all); fi
           bin/xtask sentinel "${scope[@]}" --warpspec bin/warpspec --github-annotations \
             --with-fuzz --fuzz-only --fuzz-budget-secs 45
+
+  # every push saves our crates again, and the repository has one limit for all its caches
+  prune:
+    needs: slice
+    if: ${{ !cancelled() && github.event_name == 'push' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Delete all but the newest build of our own crates
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -o pipefail
+          gh cache list --key pr-own- --ref "$GITHUB_REF" --sort created_at --order desc --limit 100 \
+            --json id --jq '.[1:][].id' | while read -r id; do gh cache delete "$id"; done
