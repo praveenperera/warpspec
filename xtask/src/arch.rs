@@ -33,6 +33,12 @@
 //!   `env!("CARGO_BIN_EXE_..")`, which Cargo builds first. A test that looks for one at run
 //!   time ([`OptionalBinary`](rules::OptionalBinary)) passes without checking anything when it finds none, or checks a
 //!   stale build. Every file under `tests/` and `crates/*/tests/` is read, helpers included
+//! - test runs: a test under `crates/*/tests/` does not build or start the command line
+//!   ([`CLI`](rules::CLI)), whose tests are in `tests/`. A test that runs each backend of a list
+//!   naming `rustc` goes through [`TEST_HARNESS`](rules::TEST_HARNESS), which keeps `rustc` for
+//!   `WARPSPEC_TEST_RUSTC=1`. The rule follows a list written in the loop, or bound to a
+//!   constant, a variable, a struct field or a column of a table in the same file. It does not
+//!   follow one into a function's argument, and a test may name `rustc` for a single run
 //! - reachable rules ([`REACHABLE_CRATES`](rules::REACHABLE_CRATES)): every `pub fn` of a crate that states rules for the
 //!   others is reached from production code. One that only tests, proofs or other unreached
 //!   functions call is a second copy of a rule production decides elsewhere, and its tests
@@ -40,11 +46,13 @@
 //!
 //! [`rules`] holds every table. Each check beside it has one module: [`deps`] for crate edges,
 //! [`owners`] for retired modules and single owners, [`decisions`] for wildcard arms,
-//! [`citations`] for cited paths, [`backends`], [`generator`], [`reachable`] and [`binaries`].
+//! [`citations`] for cited paths, [`backends`], [`generator`], [`reachable`], [`binaries`] and
+//! [`test_runs`].
 //! They read sources through [`scan`] and report through [`report`]
 //!
 //! Source rules read Rust tokens and syntax trees, never raw text, so comments and doc
-//! comments never match, and only the slot-name and test-binary rules read string literals. A rule whose subject is missing (a crate that was renamed,
+//! comments never match, and only the slot-name,
+//! test-binary and test-run rules read string literals. A rule whose subject is missing (a crate that was renamed,
 //! a source root that is gone, a file that does not parse) is a violation, never a silent pass
 
 mod backends;
@@ -60,6 +68,7 @@ mod reachable;
 mod report;
 mod rules;
 pub(crate) mod scan;
+mod test_runs;
 #[cfg(test)]
 mod tests;
 
@@ -78,6 +87,7 @@ use policy::{check_env_owners, check_forbidden_defaults};
 use rayon::prelude::*;
 use reachable::check_reachable;
 use report::{ArchReport, Found};
+use test_runs::check_test_runs;
 
 /// Checks the checkout at `root`, whose dependency graph is `deps`, against every rule
 pub fn check_workspace(root: &Path, deps: &WorkspaceDeps) -> ArchReport {
@@ -97,6 +107,7 @@ fn check_sources(root: &Path, deps: &WorkspaceDeps, mut found: Found) -> ArchRep
         |root, _, out| check_single_owners(root, out),
         |root, _, out| check_reachable(root, out),
         |root, _, out| check_test_binaries(root, out),
+        |root, _, out| check_test_runs(root, out),
         |root, _, out| check_capabilities(root, out),
         |root, _, out| check_env_owners(root, out),
         |root, _, out| check_forbidden_defaults(root, out),

@@ -119,7 +119,9 @@ Classify every TLC difference before changing code or test expectations:
   tag, sets it, and `scripts/ci_tests.py validate` fails when a suite that reads the variable
   has no job there. The release collectors (`cargo xtask release-evidence --run audit-K` and
   `cargo xtask audit-shards`) set it too. Set it yourself for any other run that must cover
-  rustc.
+  rustc. Go through such a list with `harness::active_backends` or a `BackendList` from
+  `tests/support/harness.rs`, and put every test that starts the command line in `tests/`, not
+  in a crate's own tests. `cargo xtask check-arch` rejects both mistakes.
   A new soundness bug gets a case there on both CPU backends, with the required sound
   result: TLC's verdict confirmed with a TLC jar where available, or for a documented TLC
   soundness bug, the sound result plus a check that rejects TLC's wrong answer.

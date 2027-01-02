@@ -79,6 +79,10 @@ pub enum RuleKind {
     },
     /// An integration test can pass without the binary it is meant to run
     OptionalTestBinary(OptionalBinary),
+    /// A test of another package builds or starts [`CLI`]
+    CliRunOutsidePackage,
+    /// A test runs each backend of a list that names `rustc`, past [`TEST_HARNESS`]
+    UngatedRustcRun,
     /// A required product capability or mandatory regression suite is missing
     MissingCapability {
         /// The capability or suite name
