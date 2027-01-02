@@ -414,6 +414,11 @@ fn a_walk_tests_a_lazy_filter_as_tlc_does() {
         ),
     ];
     for (name, rhs, exit, distinct, generated) in &cases {
+        let kind = if *exit == 14 {
+            "assert"
+        } else {
+            "next_evaluation"
+        };
         let tla = format!(
             "---- MODULE M ----\nEXTENDS Integers, TLC\nVARIABLES t\n\
              Init == t = <<0, 0>>\nNext == t = <<0, 0>> /\\ t' \\in {rhs}\n====\n"
@@ -429,7 +434,7 @@ fn a_walk_tests_a_lazy_filter_as_tlc_does() {
                 let at = format!("{name} on {b} {mode:?}: {v}");
                 assert_eq!(code, Some(*exit), "{at}");
                 assert_eq!(v["violation"], Value::Null, "{at}");
-                assert_eq!(v["error"]["kind"], "next_evaluation", "{at}");
+                assert_eq!(v["error"]["kind"], kind, "{at}");
                 let trace: Vec<&str> = v["trace"]
                     .as_array()
                     .unwrap_or_else(|| panic!("{at}: no trace"))

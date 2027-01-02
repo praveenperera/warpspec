@@ -14,6 +14,7 @@ mod effects;
 mod fold;
 mod injective;
 mod sequence;
+mod size;
 mod union;
 
 use sequence::is_sequence;
@@ -92,6 +93,11 @@ impl<'a> Spec<'a> {
         }
         if let (B::Java(JavaNative::IsInjective), [operand]) = (b, args) {
             return self.value_by(operand, env, st, Demand::Injectivity(e.id()));
+        }
+        if let (B::Cardinality, [set]) = (b, args)
+            && let Some(n) = self.counted(set, env, st, id)?
+        {
+            return Ok(n);
         }
         if let (B::Permutations, [set]) = (b, args) {
             return self.permutations(set, env, st, id);
@@ -239,10 +245,7 @@ impl<'a> Spec<'a> {
                 CoreVal::Static(s) => {
                     let n = ops::cardinality(self.tree, &s);
                     let n = self.op(n, id)?;
-                    let Ok(n) = i32::try_from(n) else {
-                        return unsupported("a cardinality past 32 bits");
-                    };
-                    Ok(CoreVal::Static(self.tree.int(n)))
+                    self.count(n as u64)
                 }
                 v @ CoreVal::Dynamic(_, Sort::Set(_) | Sort::Dynamic) => self.cardinality(v, id),
                 CoreVal::Dynamic(..) => unsupported("Cardinality of a value whose sort is no set"),

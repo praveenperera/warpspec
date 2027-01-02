@@ -19,10 +19,7 @@ fn a_part_whose_size_overflows_is_tlcs_error_before_any_shortcut() {
         assert_every_run(
             module,
             &["--tlc-ints"],
-            &Expect {
-                tier0: Tlc::Evaluation,
-                ..Expect::everywhere(Tlc::TooLarge)
-            },
+            &Expect::everywhere(Tlc::Evaluation),
         );
         let args = ["--cpu-backend", crate::harness::AUTO_COLD, "--tlc-ints"].map(String::from);
         let (code, v) = check_fixture_env(module, &args, &[("WARPSPEC_TIER0_MAX_STATES", "0")]);
@@ -34,6 +31,117 @@ fn a_part_whose_size_overflows_is_tlcs_error_before_any_shortcut() {
         &["--tlc-ints"],
         &Expect::everywhere(Tlc::Passed((1, 2, 1))),
     );
+}
+
+/// TLC counts an interval, a powerset and a set of functions, records or tuples from the sizes of
+/// its parts and lists none of them, so their size is no limit of its own
+#[test]
+fn a_set_larger_than_any_listed_is_counted_from_its_parts() {
+    let counts = r"/\ Cardinality(D) = 65536 + x
+        /\ Cardinality(D \X (1..3)) = 196608
+        /\ Cardinality([a : D, b : {7, 8}]) = 131072
+        /\ Cardinality([1..20 -> {0, 1}]) = 1048576
+        /\ Cardinality(SUBSET (1..30)) = 1073741824
+        /\ Cardinality([D -> {3}]) = 1
+        /\ Cardinality([{} -> D \X D]) = 1
+        /\ Cardinality(D \X {} \X D) = 0
+        /\ Cardinality(LET s == D \X {1} IN s) = 65536";
+    for integers in [&[][..], &["--tlc-ints"]] {
+        every_run_ends(
+            &format!("counts {integers:?}"),
+            (&sized("D == 1..65536", "x' = x", counts), CFG, integers),
+            Ends::Passes(1, 2, 1),
+            None,
+        );
+    }
+}
+
+const CFG: &str = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT Inv\n";
+
+fn sized(defs: &str, next: &str, inv: &str) -> String {
+    format!(
+        "---- MODULE M ----\nEXTENDS Integers, FiniteSets\nVARIABLE x\n{defs}\nInit == x = 0\n\
+         Next == {next}\nInv == {inv}\n====\n"
+    )
+}
+
+/// A count past 2^31 - 1 is TLC's error only where the integers are TLC's. With 64-bit integers
+/// the count is the number of members, which a compiled 32-bit integer cannot hold, and a count
+/// past those gives no answer
+#[test]
+fn a_count_past_32_bits_follows_the_integer_policy() {
+    let d = "D == 1..65536";
+    let many = [
+        (r"D \X D", "4294967296"),
+        ("[a : D, b : D]", "4294967296"),
+        ("[1..40 -> {0, 1}]", "1099511627776"),
+        ("SUBSET (1..40)", "1099511627776"),
+        ("(-2147483647)..3", "2147483651"),
+    ];
+    for (set, size) in many {
+        let wrong = format!("Cardinality({set}) = 0");
+        every_run_ends(
+            &format!("{set} with 32-bit integers"),
+            (&sized(d, "x' = x", &wrong), CFG, &["--tlc-ints"]),
+            Ends::Raises(1, 1, 1),
+            None,
+        );
+        let right = format!("Cardinality({set}) = {size}");
+        for (inv, want) in [(right, Ends::Passes(1, 2, 1)), (wrong, Ends::Violates)] {
+            every_run_ends(
+                &format!("{inv} with 64-bit integers"),
+                (&sized(d, "x' = x", &inv), CFG, &[]),
+                want,
+                Some("generation"),
+            );
+        }
+    }
+    let past = [
+        r"(1..3) \X (1..5) \X (1..17) \X (1..257) \X (1..641) \X (1..65537) \X (1..6700417)",
+        r"D \X D \X D \X (1..32768)",
+        "[1..63 -> {0, 1}]",
+        "SUBSET (1..63)",
+    ];
+    for set in past {
+        let inv = format!("Cardinality({set}) = -1");
+        let tla = sized(d, "x' = x", &inv);
+        let tlc = Ends::Raises(1, 1, 1);
+        let at = format!("{set} with 32-bit integers");
+        every_run_ends(&at, (&tla, CFG, &["--tlc-ints"]), tlc, None);
+        let at = format!("{set} with 64-bit integers");
+        every_run_ends(&at, (&tla, CFG, &[]), Ends::Stops, None);
+    }
+}
+
+/// The error keeps TLC's exit and counts wherever the count is taken
+#[test]
+fn a_count_past_32_bits_fails_where_tlc_reaches_it() {
+    let later = |code, kind, counts| Ends::Fails { code, kind, counts };
+    let cases = [
+        (
+            r"x < 2 /\ x' = x + 1",
+            r"x = 1 => Cardinality(D \X D) # 7",
+            later(76, "evaluation", (2, 2, 2)),
+        ),
+        (
+            r"x < 2 /\ x' = IF x = 1 THEN Cardinality(D \X D) ELSE x + 1",
+            "x >= 0",
+            later(75, "next_evaluation", (2, 2, 2)),
+        ),
+        (
+            r"x < 2 /\ x' = x + 1",
+            r"x = 1 => Cardinality(D \X 3) # 7",
+            later(76, "evaluation", (2, 2, 2)),
+        ),
+    ];
+    for (next, inv, want) in cases {
+        every_run_ends(
+            &format!("{next} {inv}"),
+            (&sized("D == 1..65536", next, inv), CFG, &["--tlc-ints"]),
+            want,
+            None,
+        );
+    }
 }
 
 /// `@@` lists the keys of both functions and `SelectSeq` what it keeps, each in a vector that

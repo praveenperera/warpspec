@@ -545,6 +545,8 @@ Compiled backends can stop with exit 1 when they cannot determine the order of t
 
 `Cardinality` sorts a set when it needs the size of that set. For example, `Cardinality(SUBSET {1, TRUE})` exits 75 during successor evaluation. But `Cardinality([{1, TRUE} -> {1}])` returns 1 because a function with a single possible output does not require a count of its inputs.
 
+`Cardinality` counts an interval, `SUBSET S` and a set of functions, records or tuples from the sizes of their parts, so the set can be too large to list. With TLC integers, a count past 2147483647 is an evaluation error, as in TLC. By default the count is the number of members, up to 2^63 - 1, and a larger one stops with exit 1. An explicit JIT or rustc selection stops on a count past 2147483647.
+
 Sequence operators print an invalid argument when they report an error. For example, `SubSeq(<<UNION {Nat}>>, 2, 2)` exits 75 during successor evaluation because the range error makes TLC print the sequence. An empty slice with the bounds 2 and 1 succeeds.
 
 Printing a rejected argument can require TLC to sort a set inside it. For example, `Len({1, TRUE})` exits 75 because the comparison fails. With `Len({1, 2})`, printing succeeds and TLC reports the sequence error with exit 255. Only members of the selected set affect the result.

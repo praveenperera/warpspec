@@ -92,15 +92,6 @@ fn an_interval_too_large_to_size_is_tlcs_error() {
             &["--tlc-ints"],
         );
         let message = v["error"]["message"].as_str().expect("a message");
-        // a forced compiled search lists no set this large, under either integer width
-        if matches!(b, "jit" | "rustc") {
-            assert_eq!(code, Some(1), "{b}: {v}");
-            assert_eq!(v["result"], "stopped", "{b}: {v}");
-            assert_eq!(v["error"]["kind"], "capacity", "{b}: {v}");
-            assert!(v["trace"].is_null() && v["stats"].is_null(), "{b}: {v}");
-            assert!(message.contains("an interval of 2147483648"), "{b}: {v}");
-            continue;
-        }
         assert_eq!(code, Some(75), "{b}: {v}");
         assert_eq!(v["error"]["kind"], "evaluation", "{b}: {v}");
         assert_eq!(v["error"]["invariant"], "Inv", "{b}: {v}");

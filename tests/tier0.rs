@@ -2119,7 +2119,7 @@ fn an_error_checking_an_initial_state_closes_with_tlcs_totals() {
     // TLC sizes a set product in 32 bits and stops the second pass there too, which only
     // `--tlc-ints` reproduces: 64-bit integers refuse a size past their own range
     let wrap = s("CardWrap");
-    for backend in ["interp", "auto"] {
+    for backend in ["interp", "auto", "jit"] {
         let run = |flags: &[&str]| {
             let args = ["check", &wrap, "--cpu", "--no-cache", "--json"];
             let out = tier0(&[&args[..], &["--cpu-backend", backend], flags].concat())
