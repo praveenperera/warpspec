@@ -168,7 +168,10 @@ impl<'a> Spec<'a> {
             });
         }
         let Some(entries) = self.merged_most(args, [&f, &g], id)? else {
-            return self.on_arena(ArenaOp::Merge, [f, g], id);
+            return match self.packed_merge([&f, &g], id)? {
+                Some(merged) => Ok(merged),
+                None => self.on_arena(ArenaOp::Merge, [f, g], id),
+            };
         };
         let max = self.int(usize::try_from(limit).unwrap_or(usize::MAX))?;
         let fits = self.compare(CoreBinOp::Le, entries, max, id)?;

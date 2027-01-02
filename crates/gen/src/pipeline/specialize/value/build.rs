@@ -463,7 +463,7 @@ impl<'a> Spec<'a> {
     }
 
     /// `f` with `v` at `key`, which it lacks and whose sort is `dom`
-    fn put(
+    pub(super) fn put(
         &mut self,
         f: CoreVal,
         key: CoreVal,

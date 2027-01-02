@@ -17,6 +17,7 @@ mod access;
 mod branch;
 mod build;
 mod compare;
+mod merge;
 mod names;
 mod quantify;
 mod update;

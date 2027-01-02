@@ -266,7 +266,10 @@ impl<'a> Spec<'a> {
             B::Append | B::Concat => self.extend(b == B::Append, arg(0), arg(1), id),
             B::AtAt => self.merge(args, [arg(0), arg(1)], id),
             B::ColonGt if all_static(&vals).is_none() => {
-                self.on_arena(ArenaOp::Single, [arg(0), arg(1)], id)
+                match self.packed_single(&arg(0), &arg(1), id)? {
+                    Some(f) => Ok(f),
+                    None => self.on_arena(ArenaOp::Single, [arg(0), arg(1)], id),
+                }
             }
             B::ColonGt => self.folded(&vals, "a function of one key", id, |s, v| {
                 ops::single::<_, OpError>(s.tree, &v[0], &v[1])
