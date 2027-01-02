@@ -77,6 +77,7 @@ Totals agree on every run. A user loses 10 to 40 % of search speed on a model al
 - `--cpu-backend rustc` and `rust` (any case) and `WARPSPEC_CPU_BACKEND=rustc` and `=rust` exit 1 before any work in `check`, `tlc` and `conform`, naming `jit`, `interp` and `auto`.
 - Runners, build directories and runtime trees 0.4.0 left in the cache are counted in the default limit and evicted first.
 - The fuzzer, `verify-conformance --backend rustc` and the TLC suite run the reference from beside `--warpspec`. `package-smoke` checks on the JIT.
+- `xtask select-audit`, which CI and `just pre-push` use, stopped on any change under `crates/reference` ("unmapped audit path"). It now maps that crate and `src/engine.rs` to the audits of the CPU runners.
 - Docs, schema descriptions, changelog, AGENTS.md, skill, npm README, install scripts and the workflows that are mine are updated.
 - The "check it with the rustc runner" hints now name `--cpu-backend interp` or the JIT.
 
@@ -129,19 +130,30 @@ Each restored process test was shown to fail with its behavior removed (six muta
 ## Checks
 | Check | Result |
 |---|---|
-| `cargo clippy --locked --workspace --all-targets -- -D warnings` | passed (to be repeated on the final commit) |
-| `cargo xtask check-internal-ids`, `package-check`, `scripts/ci_tests.py validate` | passed |
-| `cargo xtask check-arch` | passed once the scanner could follow a `#[path]` on an inline module (new test for it) |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings`, the same for `xtask` | passed (to be repeated on the final commit) |
+| `cargo xtask check-arch`, `check-internal-ids`, `package-check`, `scripts/ci_tests.py validate`, `scripts/test_*.py` | passed |
 | `warpspec` unit tests | 193 passed |
-| `removed_cpu_backend` 3, `cache_eviction` 14, `code_cache` 18, `cache_doctor` 3, `backend_contract` 19, `runner_wire` 17, `rustc_package` 16, `effect_grants` 4, `dispatch_faults` 3 | passed |
-| `xtask --lib` | 522 passed, 3 failed in `tlc_cache`, only because this machine sets `_JAVA_OPTIONS`; all 30 `tlc_cache` tests pass without it |
+| `check` | 226 tests: 219 passed at first, 3 more after I fixed my own edits to them, 4 fail (below) |
+| `removed_cpu_backend` 3, `cache_eviction` 14, `code_cache` 18, `cache_doctor` 3, `cli_surface` 44, `handles` 4, `schema` 26, `compiled_stop` 2, `action_plan_parity` 3, `backend_contract` 25, `baseline_wide_quant_lowering` 7, `compiler_growth` 2, `conform` 44, `runner_wire` 17, `rustc_package` 16, `effect_grants` 4, `dispatch_faults` 3 | passed |
+| `upgrade` | 20 of 21 passed, 1 fails (below) |
+| `single_binary` | 2 passed, one of them not on every run (below) |
+| `warpspec-lir` with `diff_fuzz`, `warpspec-gen --lib`, `warpspec-reference`, and the intern, value, abi, store, tableau, trace and modules crates | passed |
+| `warpspec-gen` `finite_domains` 13, `io_replay` 6 | passed |
+| `xtask --lib` | passed but for 3 `tlc_cache` tests, which fail only because this machine sets `_JAVA_OPTIONS`; all 30 pass without it |
 
-Running now: the `check` suite, then `handles`, `cli_surface`, `single_binary`, `upgrade`, `schema`.
+Tests that fail here:
+- `check::a_model_value_key_on_an_initial_tuple_is_tlcs_error` and `check::random_walks_check_several_temporal_properties`: the base stops on both inputs where v0.4.0 gives TLC's answer. `666dc3ab`, already on the branch, expects the answers so that these losses show. They have nothing to do with rustc; see Open points.
+- `check::dump_dot_and_coverage_match_tlc` and `check::interned_corpus_models_check_without_a_rust_toolchain`: they need `corpus/`, which `cargo fetch-corpus` takes from other repositories. My access is limited to this one, so they are **not verified**.
+- `upgrade::release_without_a_working_binary_is_refused`: `tar` on this machine unpacks a link to `/bin/true` as a plain file, so the test never gets its link. **Not verified** here; the code it tests is unchanged, and the unit test `non_file_archive_entries_are_refused` passes.
+- `single_binary::single_binary_without_cargo_or_path_checks_all_modes`: fails about one time in six on this loaded machine, when the JIT answers a four-state model before tier 0 does. Both answers are right. I am checking that the base does the same.
+
+Running now: the remaining root suites, the 62 `soundness_audit` modules `select-audit` names, the host crate, the changed `warpspec-gen` suites and the `xtask` integration tests.
 
 ## Left
-Binary size after, filtered `soundness_audit` modules, `cross_product`, `xtask` integration tests, lib tests of the changed crates, final clippy and fmt.
+Those results, binary size after, `cross_product`, final fmt, clippy and architecture check, last review of the diff.
 
 ## Open points
+- **Losses against v0.4.0 already in the base, for their owner:** `specs/regress/RuntimeTupleModelKey` (v0.4.0 and TLC: exit 75; base: stops, "a value whose source the interpreter does not track") and `--simulate` or `--generate` with several temporal properties (`LiveCounter` with `ReachesN InfOftenZero ZeroLeadsToN Steps`; v0.4.0: ok; base: stops, "needs TLC's joint violation report").
 - `check --frontier N` with the JIT and no `--cpu`: v0.4.0 ignored a small `N` on the CPU and passed a 10,000-state model with `--frontier 4`; the base stops with `frontier_full`. Not caused by this task and not changed here.
 - `xtask` unit tests did not compile with rustc 1.100.1 before this task (an uninferred closure argument in `xtask/src/sentinel.rs`); fixed in a commit of its own.
 - The container restarted twice and sat idle for about two hours each time. No data was lost.
