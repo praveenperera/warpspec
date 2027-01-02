@@ -401,7 +401,7 @@ Next == x < 3 /\ (Inc \cdot Inc)"
         ),
         "CHECK_DEADLOCK FALSE PROPERTY Prop",
     )
-    .declines(End::Pass, (3, 5, 3), Decline::Feature);
+    .compiles(End::Pass, (3, 5, 3));
 }
 
 #[test]
@@ -696,7 +696,7 @@ Next == s' = SortSeq(s, LAMBDA a, b : a < b)
 OK == s = <<8, 2, 5, 1, 7, 3, 4, 6>> \/ s = <<1, 2, 3, 4, 5, 6, 7, 8>>",
         "INVARIANT TypeOK\nINVARIANT OK",
     )
-    .declines(End::Pass, (2, 3, 2), Decline::Feature);
+    .compiles(End::Pass, (2, 3, 2));
     case(
         "SequenceCopy",
         r"EXTENDS Naturals, Sequences
@@ -1013,15 +1013,6 @@ Changes == [][x' # x]_x",
     let cases = [
         ("InternLive", Answer::Compiles(End::Pass, (4, 5, 4))),
         (
-            // `Next` reads the level, which the compiled search does not keep
-            "LiveInitPropOrder",
-            Answer::Declines(
-                End::PropertyViolated("First".into()),
-                (1, 1, 1),
-                Decline::Effect,
-            ),
-        ),
-        (
             "LiveSquareOrder",
             Answer::Compiles(End::LivenessError, (2, 2, 2)),
         ),
@@ -1032,6 +1023,10 @@ Changes == [][x' # x]_x",
         ),
     ];
     each_gives(cases.map(|(name, answer)| (Case::regress(name, name), answer)));
+    // Next reads the level, which these walks do not give a model
+    let ordered = Case::regress("LiveInitPropOrder", "LiveInitPropOrder").compile_only();
+    let properties = ordered.expect("LiveInitPropOrder compiles").properties();
+    assert!(properties.contains("First"), "{properties:?}");
 }
 
 #[test]
@@ -1266,7 +1261,7 @@ fn a_filter_over_subsets() {
     }
 }
 
-/// Operations that need a value from TLC's own run, which no compiled search keeps
+/// Operations that need a value from TLC's own run
 #[test]
 fn java_operators_that_read_the_run() {
     let main = |extends: &str, next: &str, inv: &str| {
@@ -1283,13 +1278,6 @@ fn java_operators_that_read_the_run() {
             "Trace # <<>>",
         ),
         (
-            "ReadsLevel",
-            Answer::Declines(End::Pass, (2, 3, 2), Decline::Effect),
-            "TLC",
-            "x' = 1 - x",
-            r#"TLCGet("level") < 9"#,
-        ),
-        (
             "WritesRegister",
             Answer::Compiles(End::Pass, (2, 3, 2)),
             "TLC",
@@ -1299,6 +1287,11 @@ fn java_operators_that_read_the_run() {
     ] {
         case(name, &main(extends, next, inv), "INVARIANT Inv").gives(answer);
     }
+    // the host that runs a search serves the level
+    let level = main("TLC", "x' = 1 - x", r#"TLCGet("level") < 9"#);
+    let model = case("ReadsLevel", &level, "INVARIANT Inv").compile_only();
+    let model = model.expect("a compiled model");
+    assert!(model.lir().meta.runtime && !model.lir().meta.one_worker);
 }
 
 #[test]
@@ -1316,18 +1309,12 @@ fn regression_specs() {
             "TraceWideSeq",
             Answer::Compiles(violated("Bad"), (35, 36, 4)),
         ),
-        (
-            "RuntimeRegisterIf",
-            Answer::Declines(End::Pass, (4, 4, 4), Decline::Effect),
-        ),
+        ("RuntimeRegisterIf", Answer::Compiles(End::Pass, (4, 4, 4))),
         (
             "RuntimePrintPrunedFamily",
             Answer::Compiles(violated("Inv"), (2, 5, 2)),
         ),
-        (
-            "InternLoopEffects",
-            Answer::Declines(End::Pass, (4, 4, 4), Decline::Effect),
-        ),
+        ("InternLoopEffects", Answer::Compiles(End::Pass, (4, 4, 4))),
         ("InternLazyProduct", Answer::Compiles(End::Pass, (2, 2, 2))),
         ("InternShapes", Answer::Compiles(End::Pass, (107, 152, 9))),
         ("FamilyLoops", Answer::Compiles(End::Pass, (42, 1476, 11))),
@@ -1736,7 +1723,7 @@ Init == x = 0
 Next == (x = 0 /\ SetViaLet(1) /\ x' = 1) \/ (x = 1 /\ x' = TLCGet(1))",
         "CHECK_DEADLOCK FALSE",
     )
-    .declines(End::Pass, (2, 3, 2), Decline::Effect);
+    .compiles(End::Pass, (2, 3, 2));
 }
 
 /// Negative divisors use floor division for `\div` and never form inverted spans for `%`

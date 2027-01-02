@@ -10,8 +10,7 @@ use std::process::Command;
 
 use serde_json::{Value, json};
 
-use crate::evaluation_order::{Decline as CompiledDecline, assert_declined};
-use crate::gen_error_class::{Answer, Decline, EVERY_BACKEND, forced};
+use crate::gen_error_class::{Answer, EVERY_BACKEND};
 use crate::harness::{SelectCpu, cache_dir, json, run, stdout};
 use crate::support::{BACKENDS, arg, write_spec};
 
@@ -594,15 +593,6 @@ fn an_ordered_search_reports_tlcs_totals_at_the_failure() {
                 let out = run(&args);
                 let v = json(&out);
                 let at = format!("{name} {b} {extra:?}: {v}");
-                if forced(b) || storage {
-                    let why = if name == "CdotConstraintLevel" {
-                        CompiledDecline::Generation("effects during action composition")
-                    } else {
-                        CompiledDecline::Effects
-                    };
-                    assert_declined(&at, out.status.code(), &v, why);
-                    continue;
-                }
                 assert_eq!(out.status.code(), Some(12), "{at}");
                 assert_eq!(v["violation"]["property"], "Inv", "{at}");
                 assert_eq!(stopped(&v), totals, "{at}");
@@ -634,7 +624,10 @@ fn an_ordered_search_reports_tlcs_totals_at_the_failure() {
             let out = run(&args);
             let v = json(&out);
             let at = format!("SafeFirst {b} {extra:?}: {v}");
-            assert_declined(&at, out.status.code(), &v, CompiledDecline::Effects);
+            assert_eq!(out.status.code(), Some(12), "{at}");
+            assert_eq!(v["violation"]["property"], "Inv", "{at}");
+            assert_eq!(stopped(&v), (3, 3, 1, 2), "{at}");
+            assert_eq!(v["prints"], json!([]), "{at}");
         }
     }
 }
@@ -690,10 +683,6 @@ fn a_register_writing_step_recounts_the_branch_it_took() {
             ]);
             let v = json(&out);
             let at = format!("{name} {b}: {v}");
-            if forced(b) {
-                Decline::Effects.assert(&at, out.status.code(), &v);
-                continue;
-            }
             let (generated, distinct, _, depth) = totals;
             let answer = Answer::new(exit, (distinct, generated, depth)).trace(trace);
             answer.assert(&at, out.status.code(), &v);

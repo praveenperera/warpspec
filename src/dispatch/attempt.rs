@@ -1,4 +1,5 @@
 //! A CPU attempt owns its live interpreter until an engine commits to an answer.
+use super::effects::{proposed, searched};
 use super::plan::tlc_flag;
 use super::policy::{
     AfterDecline, Policy, claim_decline, initial_only, interpret, interpret_only, lower_decline,
@@ -19,16 +20,16 @@ use crate::{
 use interp::{BoundInput, CompilerInput, StartupSnapshot};
 use report::{Decline, Fallback, FallbackKind, Route};
 use std::{sync::Arc, time::Instant};
-use warpspec_abi::wire::claim::{BfsExit, DfidExit, ExitClaim, SearchExit};
+use warpspec_abi::CapacityKind;
+use warpspec_abi::wire::claim::{BfsExit, ExitClaim, SearchExit};
 use warpspec_gen::pipeline::{
     CompileOptions, DeclineReason,
     control::{ControlledError, Halt},
 };
-use warpspec_host::{HostExit, Registers, SeenStates};
+use warpspec_host::{HostExit, SeenStates};
 use warpspec_interp::{
-    self as interp, CompiledRegisters, CompiledSeenStates, LiveEffects, PackedModel, ReadyRun, Stop,
+    self as interp, CompiledSeenStates, LiveEffects, PackedModel, ReadyRun, Stop,
 };
-use warpspec_lir::ir::InitReplay;
 
 type Outcome = Result<report::Completion, Stop>;
 
@@ -105,13 +106,13 @@ impl<'a, 'run> Attempt<'a, 'run> {
         if self.ready.continue_needs_interpreter() {
             return self.decline(Fallback::new(
                 FallbackKind::Routed(Route::Continue),
-                "continued checks with properties or runtime effects require the interpreter"
+                "continued checks with properties, host reads, random draws or an ALIAS that writes registers require the interpreter"
                     .into(),
             ));
         }
         let tlc = self.output.tlc.is_some()
             && self.plan.options.depth.is_none()
-            && self.ready.needs_tlc_runtime();
+            && self.ready.transcript_needs_interpreter();
         let snap = match self.ready.snapshot() {
             Ok(s) => s.clone(),
             Err(e) => {
@@ -121,7 +122,7 @@ impl<'a, 'run> Attempt<'a, 'run> {
         };
         if tlc {
             return self.decline(Fallback::new(FallbackKind::Routed(Route::TlcRuntime),
-                "TLC's output for temporal properties, prints, registers, host reads and random draws requires the interpreter".into()));
+                "TLC's output for temporal properties, host reads and random draws requires the interpreter".into()));
         }
         match snap.compiler_input(CPU_REQUEST) {
             Ok(input) => self.generate(&snap, &input),
@@ -338,12 +339,12 @@ impl<'a, 'run> Attempt<'a, 'run> {
 
     fn accept(self, mut search: Search<'run, '_>, mut exit: HostExit) -> Outcome {
         if matches!(exit.claim().outcome(), SearchExit::Bfs(BfsExit::Paused(_))) {
-            return match exit.checkpoint() {
-                Some(saved) if self.plan.options.storage.checkpoint.active() => {
-                    Ok(report::Completion::Paused(saved.clone()))
-                }
-                Some(_) | None => Err(Stop::Fault("missing checkpoint evidence".into())),
-            };
+            return self.paused(exit);
+        }
+        if let SearchExit::Stopped(stop) = exit.claim().outcome()
+            && let ClaimStop::Capacity { limit } = stop.reason
+        {
+            return self.ran_out(limit, search.fixed_slots, exit);
         }
         let arena = exit.take_arena();
         let claim = exit.claim();
@@ -358,6 +359,29 @@ impl<'a, 'run> Attempt<'a, 'run> {
             return self.overflow(search, claim, overflow, arena.as_deref());
         }
         self.verify(search, exit)
+    }
+
+    fn paused(self, exit: HostExit) -> Outcome {
+        let saved = match exit.checkpoint() {
+            Some(saved) if self.plan.options.storage.checkpoint.active() => saved.clone(),
+            Some(_) | None => return Err(Stop::Fault("missing checkpoint evidence".into())),
+        };
+        let (_, registers, _) = exit.into_parts();
+        let effects = proposed(registers, self.engine())?;
+        Ok(report::Completion::Paused {
+            saved,
+            prints: self.ready.pause(effects.prints)?,
+        })
+    }
+
+    fn ran_out(self, limit: CapacityKind, fixed_slots: bool, exit: HostExit) -> Outcome {
+        if fixed_slots {
+            self.output.hint = Some("Increase --slots or use a growing table");
+        }
+        let (_, registers, _) = exit.into_parts();
+        let effects = proposed(registers, self.engine())?;
+        let Self { ready, output, .. } = self;
+        Err(output.capacity_stop(limit, || ready.full_table(effects.prints)))
     }
 
     fn stopped(
@@ -384,9 +408,6 @@ impl<'a, 'run> Attempt<'a, 'run> {
                     }
                 };
             }
-        }
-        if search.fixed_slots && matches!(reason, ClaimStop::Capacity { .. }) {
-            self.output.hint = Some("Increase --slots or use a growing table");
         }
         let reason = claim_decline(self.engine(), reason, self.output)?;
         let reason = name_symmetry(&self.ready, reason);
@@ -463,31 +484,9 @@ impl<'a, 'run> Attempt<'a, 'run> {
         if let Some((_, why)) = before_decode(ready, exec_model, self.policy.may_interpret()) {
             return self.decline(why);
         }
-        let registers = match (registers, ready.prove_unused()) {
-            (Registers::Unchanged {}, Some(proof)) => CompiledRegisters::Unused(proof),
-            (Registers::Unchanged {}, None) => {
-                // the search runs with no effects, so the registers are startup's
-                let Ok(entries) = input
-                    .startup
-                    .registers
-                    .iter()
-                    .map(|(k, v)| v.clone().map(|v| (k.clone(), v)))
-                    .collect::<Result<Vec<_>, _>>()
-                else {
-                    let why = Fallback::new(
-                        FallbackKind::Unsupported,
-                        "noncanonical startup register".into(),
-                    );
-                    return self.decline(why);
-                };
-                CompiledRegisters::Supplied(entries)
-            }
-            (other, _) => {
-                return Err(Stop::Fault(format!(
-                    "the {} runner changed registers it may not: {other:?}",
-                    engine.name()
-                )));
-            }
+        let (registers, effects) = match searched(ready, input, registers, engine)? {
+            Ok(searched) => searched,
+            Err(why) => return self.decline(why),
         };
         let tree = &input.startup.tree;
         let seen = match (ready.prove_unused(), seen_states) {
@@ -506,15 +505,6 @@ impl<'a, 'run> Attempt<'a, 'run> {
                 )));
             }
         };
-        // a pass supplies totals directly. verification of a witness repeats Init
-        // with effects deferred, so it cannot read even a register fixed at startup.
-        // bind first so malformed claims never turn into interpreter retries
-        let needs_registers = exec_model.init_replay() == InitReplay::LiveRegisters
-            && !matches!(
-                claim.outcome(),
-                SearchExit::Bfs(BfsExit::Finished { .. } | BfsExit::Recorded(_))
-                    | SearchExit::Dfid(DfidExit::Finished { .. })
-            );
         let cold = Cold {
             ready,
             input,
@@ -527,13 +517,8 @@ impl<'a, 'run> Attempt<'a, 'run> {
             },
         };
         let warm = Candidate::of(&cold, &claim, self.output);
-        let bound = ready.bind_packed_claim(&search.bound, exec_model, claim, registers, seen)?;
-        if needs_registers {
-            return self.decline(Fallback::new(
-                FallbackKind::Unsupported,
-                "verifying this witness requires a TLC register read in Init".into(),
-            ));
-        }
+        let bound =
+            ready.bind_packed_claim(&search.bound, exec_model, claim, registers, seen, effects)?;
         let (run, verified) = self.ready.accept_claim(bound)?;
         let finished = run.finish(verified)?;
         if let (Some(warm), Some(store)) = (warm, self.engines.cache) {

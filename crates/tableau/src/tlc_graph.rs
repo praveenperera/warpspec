@@ -222,13 +222,23 @@ fn number<X: Expand>(x: &mut X, at: usize) -> Result<u32, X::Err> {
 impl TlcGraph {
     /// The graph of `solution`, empty
     pub fn of(solution: &Solution) -> Self {
+        Self::new(
+            solution.particles.clone(),
+            solution.init_particles,
+            !solution.safety_checks.is_empty(),
+        )
+    }
+
+    /// The empty graph of a solution with `particles`, the first `init` of them initial, where
+    /// `safety` says that reaching an accepting one violates a check
+    pub fn new(particles: Vec<Particle>, init: usize, safety: bool) -> Self {
         TlcGraph {
-            particles: solution.particles.clone(),
-            init: solution.init_particles,
+            particles,
+            init,
             pairs: Vec::new(),
             latest: Vec::new(),
             done: Vec::new(),
-            safety: (!solution.safety_checks.is_empty()).then(SafetyPaths::default),
+            safety: safety.then(SafetyPaths::default),
         }
     }
 

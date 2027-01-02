@@ -31,6 +31,9 @@ mod cbor;
 #[path = "soundness_audit/runtime_effects.rs"]
 mod runtime_effects;
 
+#[path = "soundness_audit/compiled_effects.rs"]
+mod compiled_effects;
+
 #[path = "soundness_audit/local_instance.rs"]
 mod local_instance;
 

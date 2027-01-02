@@ -161,6 +161,48 @@ impl CompiledArena {
         gm::is_a_bag(self.get(), x)
     }
 
+    /// `ToString(x)`
+    pub fn text(&self, x: u32) -> (u32, bool) {
+        gm::text(self.get(), x)
+    }
+
+    /// The bytes in what TLC writes `x` as, which fails past TLC's integers
+    pub fn text_len(&self, x: u32) -> (i64, bool) {
+        match self.written(x, |text| i32::try_from(text.len())) {
+            Some(Ok(n)) => (n.into(), true),
+            Some(Err(_)) | None => (0, false),
+        }
+    }
+
+    /// Bytes `8 * i` up to `8 * i + 8` of what TLC writes `x` as, zero past its end
+    pub fn text_word(&self, x: u32, i: u64) -> u64 {
+        self.written(x, |text| {
+            let at = usize::try_from(i).ok().and_then(|i| i.checked_mul(8));
+            let rest = at.and_then(|at| text.as_bytes().get(at..)).unwrap_or(&[]);
+            let mut word = [0; 8];
+            let n = rest.len().min(8);
+            word[..n].copy_from_slice(&rest[..n]);
+            u64::from_le_bytes(word)
+        })
+        .unwrap_or(0)
+    }
+
+    /// `f` on what TLC writes `x` as, kept for the calls that read it a word at a time
+    fn written<T>(&self, x: u32, f: impl FnOnce(&str) -> T) -> Option<T> {
+        let arena = std::ptr::from_ref(self) as usize;
+        WRITTEN.with_borrow_mut(|held| {
+            if !matches!(held, Some(w) if (w.arena, w.value) == (arena, x)) {
+                let text = gm::written(self.get(), x)?;
+                *held = Some(Written {
+                    arena,
+                    value: x,
+                    text,
+                });
+            }
+            held.as_ref().map(|w| f(&w.text))
+        })
+    }
+
     pub fn eq(&self, x: u32, y: u32) -> (bool, bool) {
         gm::eq(self.get(), x, y)
     }
@@ -428,7 +470,15 @@ struct Bufs {
     free: Vec<usize>,
 }
 
+/// What TLC writes the value the calling thread last asked about as
+struct Written {
+    arena: usize,
+    value: u32,
+    text: String,
+}
+
 thread_local! {
+    static WRITTEN: RefCell<Option<Written>> = const { RefCell::new(None) };
     static BUFS: RefCell<Bufs> = RefCell::new(Bufs::default());
 }
 

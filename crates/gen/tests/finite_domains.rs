@@ -97,7 +97,7 @@ INIT Init
 NEXT Next
 INVARIANT Inv",
         )
-        .declines(invariant_error("Inv"), (1, 1, 1), Decline::Feature);
+        .compiles(invariant_error("Inv"), (1, 1, 1));
     });
 }
 

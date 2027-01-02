@@ -3,92 +3,32 @@
 //! Passing walks run through a lean allocation-free first pass over reused per-worker buffers.
 //! Only the first walk that hits a violation, deadlock, fault, or refusal is replayed from its
 //! exact seed and trace ID through the ordered path to construct the verified claim evidence
+//!
+//! A model that calls TLC's runtime walks on one thread. The first pass is lent the registers, and a
+//! walk that prints or writes one is walked again through the ordered path, which has the effects.
+//! [`Pace`] skips the first pass where that happens often
+
+mod step;
 
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
+use self::step::{Draws, Tried, step};
 use super::CheckMode;
 use crate::generated::{BuildOutcome, GenSink, OrderedWalk, Spec, claim_refusal, claim_unsettled};
+use crate::rt::{self, Readings};
+use crate::search::pace::Pace;
 use crate::search::pool::Pool;
-use crate::search::row::{EncodingOrigin, RowStop, failed_build, invariant_check, pruned_failure, violations};
+use crate::search::row::RowStop;
 use color_eyre::eyre::{Result, bail, eyre};
-use warpspec_abi::check_order::Fate;
 use warpspec_abi::search_counts::WalkStats;
-use warpspec_abi::FaultKind;
-use warpspec_abi::walk::{EmissionCounter, Rng, StepRule, visiting_order};
+use warpspec_abi::walk::Rng;
+use warpspec_abi::wire::RowInputs;
 use warpspec_abi::wire::claim::{
-    ConstraintKind, ExpansionFault, Initial, Path, Predicate, Progress, SearchExit, SimulationExit, Step,
-    Stop, SuccessorCheck, TrapStage, WalkEnd, WalkRequest,
+    ExpansionFault, Initial, Path, Predicate, Progress, SearchExit, SimulationExit, Stop, SuccessorCheck,
+    TrapStage, WalkEnd, WalkRequest,
 };
-
-struct Candidate<St> {
-    state: St,
-    step: Step,
-    outcome: BuildOutcome,
-}
-
-fn builds<P: Spec>(cur: &P::St) -> Result<Vec<Candidate<P::St>>> {
-    let mut replay = EmissionCounter::default();
-    let mut candidates = Vec::new();
-    let mut built = 0u32;
-    let mut damaged = false;
-    let result = P::ordered_builds(cur, &mut |b| {
-        let Some(&action) = P::meta().tlc_action_ids.get(b.slot as usize) else {
-            damaged = true;
-            return true;
-        };
-        if b.copies == 0 || action == warpspec_abi::NO_SLOT {
-            damaged = true;
-            return true;
-        }
-        built = built.saturating_add(b.copies);
-        if b.outcome == BuildOutcome::Intermediate { return false; }
-        for copy in 0..b.copies {
-            let Some(occurrence) = replay.next(action, b.slot, b.cursor, copy) else {
-                damaged = true;
-                return true;
-            };
-            let step = Step {
-                occurrence,
-                state: b.state.as_ref()[..P::words()].to_vec(),
-            };
-            candidates.push(Candidate {
-                state: *b.state,
-                step,
-                outcome: b.outcome,
-            });
-        }
-        false
-    });
-    if damaged
-        || !matches!(result, OrderedWalk::Walked(n) if n != u32::MAX && n == built)
-    {
-        bail!("invalid simulation build evidence");
-    }
-    Ok(candidates)
-}
-
-/// Whether a draw over `candidates` could differ from the replay's: some of the state's successors
-/// may be missing, or it is unknown whether the constraints keep one
-fn undrawable<St>(candidates: &[Candidate<St>]) -> bool {
-    candidates.iter().enumerate().any(|(i, c)| {
-        let fault = match c.outcome {
-            BuildOutcome::Intermediate | BuildOutcome::Kept | BuildOutcome::Pruned { .. } => return false,
-            BuildOutcome::Fork => return true,
-            BuildOutcome::Failed { fault, .. } => FaultKind::from_code(fault),
-        };
-        match fault.filter(|kind| kind.raised().is_some()) {
-            None => true,
-            // the slot's walk ends here, but TLC still draws from the successors past it
-            Some(kind) if ConstraintKind::of(kind.stage()).is_some() => true,
-            // the replay ends the action here, but the action's later slots were still walked
-            Some(_) => candidates[i + 1..]
-                .iter()
-                .any(|later| later.step.occurrence.action == c.step.occurrence.action),
-        }
-    })
-}
 
 enum End {
     Done { depth: u64 },
@@ -105,9 +45,8 @@ fn behavior<P: Spec>(
     mode: CheckMode,
     deadlock: bool,
 ) -> Result<(u64, End)> {
-    let mut rng = Rng::for_trace(w.seed, id);
-    let mut retries = Rng::retries(w.seed, id);
-    let ordinal = rng.below(P::init().len() as u64);
+    let mut draws = Draws { rng: Rng::for_trace(w.seed, id), retries: Rng::retries(w.seed, id) };
+    let ordinal = draws.rng.below(P::init().len() as u64);
     let mut cur = P::init()[ordinal as usize];
     let mut path = Path {
         initial: Initial {
@@ -117,133 +56,48 @@ fn behavior<P: Spec>(
         steps: Vec::new(),
     };
     let mut generated = 0u64;
-    for _ in 0..w.depth.get() {
-        let candidates = builds::<P>(&cur)?;
-        let mut kept = Vec::new();
-        let mut successors = Vec::new();
-        let rule = if mode == CheckMode::Generate {
-            // a drawn copy alone cannot prove the preceding emissions of its build
-            if candidates.iter().any(|c| c.step.occurrence.copy != 0) {
-                return Ok((
-                    generated,
-                    End::Declined("generation with repeated build copies"),
-                ));
-            }
-            if undrawable(&candidates) {
-                return Ok((
-                    generated,
-                    End::Declined("generation where a failed build leaves the choices incomplete"),
-                ));
-            }
-            StepRule::Successor
-        } else {
-            // ordered_builds stops on the first failing slot, so a multi-action fault
-            // cannot establish whether an earlier randomly chosen action would have kept a state
-            if w.actions > 1
-                && candidates
-                    .iter()
-                    .any(|c| matches!(c.outcome, BuildOutcome::Failed { .. } | BuildOutcome::Fork))
-            {
-                return Ok((
-                    generated,
-                    End::Declined("multi-action simulation fault requires per-action evaluation"),
-                ));
-            }
-            StepRule::Action { actions: w.actions }
-        };
-        let Some(batches) = visiting_order(
-            rule,
-            candidates,
-            |c| c.step.occurrence.action,
-            |c| matches!(c.outcome, BuildOutcome::Kept),
-            &mut rng,
-            &mut retries,
-        ) else {
-            bail!("invalid simulation action id");
-        };
-        for batch in batches {
-            for c in batch {
-                let stop = match c.outcome {
-                    BuildOutcome::Intermediate => unreachable!("no candidate"),
-                    BuildOutcome::Kept => {
-                        let checks = match violations::<P>(mode, false, &c.state) {
-                            Ok(checks) => checks,
-                            Err(RowStop::Trap(reason)) => {
-                                return Ok((generated, End::Trap(reason)));
-                            }
-                            Err(RowStop::Refusal(why)) => {
-                                return Ok((generated, End::Declined(why)));
-                            }
-                            Err(RowStop::Damaged(why)) => bail!(why),
-                            Err(RowStop::Storage(_) | RowStop::Fault(_) | RowStop::Encoding { .. } | RowStop::Unchecked) => {
-                                return Ok((
-                                    generated,
-                                    End::Declined("missing walk invariant evidence"),
-                                ));
-                            }
-                        };
-                        successors.push(c.step.clone());
-                        kept.push(c);
-                        checks.into_iter().next().map(|(which, predicate)| {
-                            RowStop::Fault(ExpansionFault::Check(invariant_check(which, Fate::Kept, predicate)))
-                        })
-                    }
-                    BuildOutcome::Pruned { code } => {
-                        successors.push(c.step);
-                        (code != 0).then(|| pruned_failure::<P>(mode, code))
-                    }
-                    BuildOutcome::Failed { fault, site } => {
-                        Some(failed_build(fault, site, c.step.occurrence))
-                    }
-                    BuildOutcome::Fork => {
-                        Some(RowStop::encoding(warpspec_abi::FORK_SITE, EncodingOrigin::Next, None))
-                    }
-                };
-                if let Some(stop) = stop {
-                    let end = match stop {
-                        RowStop::Fault(ExpansionFault::Check(SuccessorCheck::Invariant {
-                            predicate: Predicate::EncodingOverflow { reason: Some(trap) },
-                            ..
-                        })) => End::Trap(Stop::from_trap_at(
-                            std::num::NonZeroU64::new(warpspec_abi::NO_SITE).unwrap(),
-                            Some(trap), Some(TrapStage::Invariant),
-                        )),
-                        RowStop::Encoding { site, reason: Some(trap), stage } => {
-                            End::Trap(Stop::from_trap_at(site, Some(trap), Some(stage)))
-                        }
-                        RowStop::Fault(ExpansionFault::Check(SuccessorCheck::Invariant {
-                            predicate: Predicate::EncodingOverflow { reason: None }, ..
-                        })) | RowStop::Encoding { reason: None, .. } => End::Declined("walk exceeds the compiled encoding"),
-                        RowStop::Fault(failure) => {
-                            // TLC counts the successor a constraint raised on
-                            let raised = u64::from(matches!(failure, ExpansionFault::Constraint { .. }));
-                            generated = generated
-                                .checked_add(successors.len() as u64 + raised)
-                                .ok_or_else(|| eyre!("simulation count overflow"))?;
-                            match failure {
-                                ExpansionFault::Check(SuccessorCheck::Unclassified { which, .. }) => {
-                                    End::InvariantError(which)
-                                }
-                                failure => End::Failed(WalkEnd::Failure { path, successors, failure }),
-                            }
-                        }
-                        RowStop::Refusal(why) => End::Declined(why),
-                        RowStop::Trap(reason) => End::Trap(reason),
-                        RowStop::Damaged(why) => bail!(why),
-                        RowStop::Storage(_) | RowStop::Unchecked => {
-                            bail!("unexpected simulation stop")
-                        }
-                    };
-                    return Ok((generated, end));
+    for depth in 0..w.depth.get() {
+        let Tried { successors, mut kept, stop } = step::<P>(&cur, depth + 1, w, mode, &mut draws)?;
+        let tried = successors.len() as u64;
+        if let Some(stop) = stop {
+            let end = match stop {
+                RowStop::Fault(ExpansionFault::Check(SuccessorCheck::Invariant {
+                    predicate: Predicate::EncodingOverflow { reason: Some(trap) },
+                    ..
+                })) => End::Trap(Stop::from_trap_at(
+                    std::num::NonZeroU64::new(warpspec_abi::NO_SITE).unwrap(),
+                    Some(trap), Some(TrapStage::Invariant),
+                )),
+                RowStop::Encoding { site, reason: Some(trap), stage } => {
+                    End::Trap(Stop::from_trap_at(site, Some(trap), Some(stage)))
                 }
-            }
-            // TLC stops trying remaining actions once one supplies a kept successor
-            if !kept.is_empty() {
-                break;
-            }
+                RowStop::Fault(ExpansionFault::Check(SuccessorCheck::Invariant {
+                    predicate: Predicate::EncodingOverflow { reason: None }, ..
+                })) | RowStop::Encoding { reason: None, .. } => End::Declined("walk exceeds the compiled encoding"),
+                RowStop::Fault(failure) => {
+                    // TLC counts the successor a constraint raised on
+                    let raised = u64::from(matches!(failure, ExpansionFault::Constraint { .. }));
+                    generated = generated
+                        .checked_add(tried + raised)
+                        .ok_or_else(|| eyre!("simulation count overflow"))?;
+                    match failure {
+                        ExpansionFault::Check(SuccessorCheck::Unclassified { which, .. }) => {
+                            End::InvariantError(which)
+                        }
+                        failure => End::Failed(WalkEnd::Failure { path, successors, failure }),
+                    }
+                }
+                RowStop::Refusal(why) => End::Declined(why),
+                RowStop::Trap(reason) => End::Trap(reason),
+                RowStop::Damaged(why) => bail!(why),
+                RowStop::Storage(_) | RowStop::Unchecked => {
+                    bail!("unexpected simulation stop")
+                }
+            };
+            return Ok((generated, end));
         }
         generated = generated
-            .checked_add(successors.len() as u64)
+            .checked_add(tried)
             .ok_or_else(|| eyre!("simulation count overflow"))?;
         if kept.is_empty() {
             if deadlock {
@@ -258,7 +112,7 @@ fn behavior<P: Spec>(
             }
             break;
         }
-        let next = kept.swap_remove(rng.pick(kept.len()));
+        let next = kept.swap_remove(draws.rng.pick(kept.len()));
         cur = next.state;
         path.steps.push(next.step);
     }
@@ -378,6 +232,24 @@ impl<St: Copy> GenSink<St> for SingleActionSink<'_, St> {
     }
 }
 
+/// Starts the expansion of a state of `level` in a first pass that is lent the registers
+fn lent_step(level: u64) {
+    rt::set_level(level);
+    rt::expand_begin();
+}
+
+/// [`behavior_lean`], lent the registers as they are now where the model calls TLC's runtime. A
+/// walk that asked for more than they give did nothing that counts
+fn first_pass<P: Spec>(id: u64, w: &WalkRequest, mode: CheckMode, deadlock: bool, scratch: &mut WorkerScratch<P::St>) -> LeanEnd {
+    if P::meta().runtime.is_none() {
+        return behavior_lean::<P>(id, w, mode, deadlock, scratch);
+    }
+    Readings::at(1).lend(|| {
+        let end = behavior_lean::<P>(id, w, mode, deadlock, scratch);
+        if rt::refused() { LeanEnd::Replay } else { end }
+    })
+}
+
 /// Allocation-free first pass for walk `id`. Preserves the exact RNG draw sequence, deadlock,
 /// invariant, constraint, fault, and `Generate` refusal checks of [`behavior`]; returns
 /// [`LeanEnd::Replay`] on any stop so [`behavior`] builds the full claim evidence
@@ -393,6 +265,7 @@ fn behavior_lean<P: Spec>(
     let tlc_actions = meta.tlc_action_ids;
     let has_invariants = !meta.invariant_names.is_empty();
     let generate = mode == CheckMode::Generate;
+    let runtime = meta.runtime.is_some();
     let actions = w.actions as usize;
     let single_action_fast = !generate
         && actions == 1
@@ -412,6 +285,9 @@ fn behavior_lean<P: Spec>(
 
     if single_action_fast {
         for depth in 0..max_depth {
+            if runtime {
+                lent_step(depth + 1);
+            }
             scratch.kept.clear();
             let mut sink = SingleActionSink { kept: &mut scratch.kept, generated: 0, suspect: false };
             P::successors(&cur, true, &mut sink);
@@ -445,6 +321,9 @@ fn behavior_lean<P: Spec>(
     if mono_actions {
         let mut stack_order = [0usize; 8];
         for depth in 0..max_depth {
+            if runtime {
+                lent_step(depth + 1);
+            }
             let order: &mut [usize] = if actions <= stack_order.len() {
                 let s = &mut stack_order[..actions];
                 for (i, slot) in s.iter_mut().enumerate() {
@@ -596,6 +475,9 @@ fn behavior_lean<P: Spec>(
     }
 
     for depth in 0..max_depth {
+        if runtime {
+            lent_step(depth + 1);
+        }
         scratch.candidates.clear();
         let mut first_action = u32::MAX;
         if !generate {
@@ -791,6 +673,7 @@ fn replay<P: Spec>(
     stats: &mut WalkStats,
     fault: &mut Option<crate::WalkFault>,
 ) -> Result<Option<SearchExit>> {
+    let registers = P::meta().runtime.map(|_| rt::snapshot());
     let (count, end) = behavior::<P>(id, w, mode, deadlock)?;
     stats.generated = stats.generated.checked_add(count).ok_or_else(|| eyre!("simulation count overflow"))?;
     Ok(Some(match end {
@@ -800,7 +683,12 @@ fn replay<P: Spec>(
             stats.total_depth = stats.total_depth.checked_add(depth).ok_or_else(|| eyre!("simulation depth overflow"))?;
             return Ok(None);
         }
-        End::Failed(end) => SearchExit::Simulate(SimulationExit { stats: *stats, end }),
+        End::Failed(end) => {
+            if let Some(registers) = registers {
+                rt::propose_path(vec![RowInputs { registers: registers.into_iter().collect(), earlier: Vec::new() }]);
+            }
+            SearchExit::Simulate(SimulationExit { stats: *stats, end })
+        }
         End::InvariantError(which) => {
             *fault = Some(crate::WalkFault { which, behavior: id, generated: stats.generated });
             claim_unsettled("walk invariant requires evaluation on the original model", Progress::Unavailable)
@@ -828,7 +716,8 @@ pub(crate) fn search<P: Spec>(
     let mut start = w.selected_walk.unwrap_or(0);
     let end = w.selected_walk.map_or(w.requested.get(), |id| id + 1);
     // an unbounded later walk must never hold an earlier failure open
-    let workers = if w.depth.get() >= i32::MAX as u64 {
+    let effects = P::meta().runtime.is_some();
+    let workers = if effects || w.depth.get() >= i32::MAX as u64 {
         1
     } else {
         (w.workers.get() as usize).min(std::thread::available_parallelism().map_or(1, usize::from))
@@ -839,9 +728,12 @@ pub(crate) fn search<P: Spec>(
         let mut scratch = WorkerScratch::<P::St>::new(actions);
         let mut since_progress = 0u64;
         let mut before = (stats.generated, stats.completed_walks);
+        let mut pace = Pace::default();
         for id in start..end {
-            match behavior_lean::<P>(id, w, mode, deadlock, &mut scratch) {
+            let first = if pace.together() { first_pass::<P>(id, w, mode, deadlock, &mut scratch) } else { LeanEnd::Replay };
+            match first {
                 LeanEnd::Done { generated, depth } => {
+                    pace.settled(1);
                     stats.generated = stats
                         .generated
                         .checked_add(generated)
@@ -860,9 +752,11 @@ pub(crate) fn search<P: Spec>(
                     }
                 }
                 LeanEnd::Replay => {
+                    let done = effects.then(rt::effects);
                     if let Some(exit) = replay::<P>(id, w, mode, deadlock, &mut stats, fault)? {
                         return Ok(exit);
                     }
+                    pace.walked(done.is_some_and(|done| rt::effects() != done));
                 }
             }
         }

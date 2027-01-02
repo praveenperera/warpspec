@@ -135,7 +135,14 @@ fn confirm(
             );
             let seen = CompiledSeenStates::Unused(ready.prove_unused().expect("no seen reads"));
             let exit = match &model {
-                Some(model) => ready.bind_packed_claim(&bound, model, claim, registers, seen)?,
+                Some(model) => ready.bind_packed_claim(
+                    &bound,
+                    model,
+                    claim,
+                    registers,
+                    seen,
+                    Default::default(),
+                )?,
                 None => ready.bind_claim(&bound, claim, registers, seen)?,
             };
             let (searched, verified) = ready.accept_claim(exit)?;

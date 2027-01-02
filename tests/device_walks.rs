@@ -233,7 +233,7 @@ fn with_case(
         let init_generated = package.lir().unwrap().meta.init_generated;
         Ok(Some(
             ready
-                .accept_walk(&bound, &package, init_generated, claim)
+                .accept_walk(&bound, &package, init_generated, claim, None)
                 .map(|done| {
                     let stats = done.simulation.expect("walks").stats;
                     (done.report.verdict, stats.states_generated)

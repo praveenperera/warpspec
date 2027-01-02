@@ -609,10 +609,6 @@ Inv == {inv}
             let (code, v) = check_in(dir.path(), "Retry", backend, &[]);
             let at = format!("{tla} on {backend}: {v}");
             assert_eq!(std::fs::read(csv).unwrap(), b"1\n", "{at}");
-            if crate::gen_error_class::forced(backend) && inv == show {
-                crate::gen_error_class::Decline::ToString.assert(&at, code, &v);
-                continue;
-            }
             assert_eq!(code, Some(0), "{at}");
             assert_eq!(counts(&v), (66, 132, 1), "{at}");
             assert!(v["trace"].is_null(), "{at}");

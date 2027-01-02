@@ -3,13 +3,13 @@
 
 use warpspec_abi::SiteRef;
 use warpspec_abi::finalization::SearchCounts;
-use warpspec_abi::wire::claim::{self, Admission};
+use warpspec_abi::wire::claim::{self, Admission, Unchecked};
 
 use crate::error::{Fault, R, TlcError};
 use crate::eval::{Effects, Machine};
 use crate::fingerprint::State;
 use crate::list::List;
-use crate::live::{AtomFault, Expansion, Plan};
+use crate::live::{AtomFault, Expansion, Plan, Violation, WalkedStates};
 use crate::startup::{Invariant, Ordinal};
 use crate::value::Value;
 
@@ -18,12 +18,15 @@ use crate::check::initial::InitAtomError;
 use crate::check::judge::{Breach, Checks};
 use crate::check::limits::Progress;
 use crate::check::liveness_step::Unrecorded;
+use crate::check::recovery::view::StateReplay;
 use crate::check::report::{InitCount, Stats};
-use crate::check::search::{Explored, Search};
+use crate::check::search::{Explored, LassoShown, Search};
 use crate::check::verdict::{CheckRaised, NextCause, Pruner, Verdict};
 use crate::check::witness::claim::{AdmissionFault, Terminal, WireReplay};
+use crate::check::witness::path::ClaimedLasso;
 use crate::check::witness::{
-    ContinueStep, Evidence, RowPlan, RowStanding, Take, VerifiedFailure, WitnessMismatch, check,
+    CUT_ACTION, ContinueStep, Evidence, RowPlan, RowStanding, Take, VerifiedFailure,
+    WitnessMismatch, check, mismatch,
 };
 
 /// The global count never comes from a local node index, even after path-only replay
@@ -105,6 +108,14 @@ pub(in crate::check) enum ReplayDepth {
 pub(crate) struct ClaimTotals(Stats);
 
 impl WireReplay {
+    /// What the failing action gave after the successor it failed on
+    fn left_unchecked(&self) -> R<Unchecked> {
+        match self.last_row()?.visit {
+            claim::Visit::Iteration { unchecked, .. } => Ok(unchecked),
+            claim::Visit::Dequeue => Err(mismatch()),
+        }
+    }
+
     pub(super) fn totals(&self) -> ClaimTotals {
         ClaimTotals(self.expected.clone())
     }
@@ -219,23 +230,38 @@ impl<'m, 'p> Search<'m, 'p, Claimed> {
             // representatives, so safety checks do not run on them during replay
             self.checks = Checks::Temporal;
         }
-        let (verdict, states) = match (&self.live, &self.unrecorded) {
-            (Some(g), _) => {
-                let plan = &g.plan;
-                self.evidence
-                    .0
-                    .cycle(self, plan, source, lasso, status, false)?
-            }
-            (None, Some(Unrecorded::Symmetry(plan))) => {
-                let plan = plan.as_ref();
-                self.evidence
-                    .0
-                    .cycle(self, plan, source, lasso, status, true)?
-            }
+        let plan = match (&self.live, &self.unrecorded) {
+            (Some(g), _) => &g.plan,
+            (None, Some(Unrecorded::Symmetry(plan))) => plan.as_ref(),
             _ => return Err(WitnessMismatch::MissingLivenessPlan.into_fault()),
         };
+        let ClaimedLasso { violation, states } =
+            self.evidence
+                .0
+                .cycle(self, plan, source, lasso, status, full_states)?;
         self.m.set_effects(Effects::Run);
-        Ok(Explored::Lasso(verdict, states))
+        let shown = if violation.walk.is_some() {
+            let walked = WalkedStates {
+                plan,
+                states: &states,
+            };
+            let replay = StateReplay {
+                search: self,
+                states: &states,
+            };
+            let finalizers = self.finalizing.as_ref().map(|f| &f.finalizers);
+            let counts = self.stop_counts();
+            LassoShown::Recovered(violation.print(self.m, walked, &replay, finalizers, counts)?)
+        } else {
+            LassoShown::Unprinted(violation.states)
+        };
+        let Violation {
+            property, lasso, ..
+        } = violation;
+        Ok(Explored::Lasso(
+            Verdict::LivenessViolated { property, lasso },
+            shown,
+        ))
     }
 }
 
@@ -289,6 +315,26 @@ impl Evidence for Claimed {
         self.0.candidate(b, state, split, admission)
     }
 
+    fn dropped(&mut self, split: u64) -> R<()> {
+        self.0.cursor.advance(split).map(drop)
+    }
+
+    fn cut(&self) -> R<bool> {
+        Ok(matches!(self.0.left_unchecked()?, Unchecked::AtLeast(_)))
+    }
+
+    fn unchecked(&mut self, count: u64, observable: bool) -> R<()> {
+        let claimed = self.0.left_unchecked()?;
+        let missed = claimed
+            .missed(count)
+            .ok_or_else(|| WitnessMismatch::UncheckedCount { claimed, count }.into_fault())?;
+        if missed > 0 && observable {
+            return Err(Fault::unsupported(CUT_ACTION));
+        }
+        self.0.expected.generated += missed;
+        Ok(())
+    }
+
     fn generated(&mut self, split: Option<u64>) -> R<()> {
         // the VIEW's error already agreed with the claim, on the state it was computed for
         if matches!(self.0.admission_fault, Some(AdmissionFault::View(_))) {
@@ -325,7 +371,7 @@ impl Evidence for Claimed {
         let (constraints, _) = m.constraints().project(&m.prog.written_constraints);
         check(
             which.index as usize == index
-                && constraints.get(index).and_then(|c| c.name) == Some(which.name.as_str())
+                && constraints.get(index).map(|c| c.name) == Some(which.name.as_str())
                 && raised.may_be_claimed(fault.raised),
             mismatch,
         )?;
@@ -721,8 +767,10 @@ impl WireReplay {
             (Failure::Next(b), _, Some(X::SuccessorUnassigned { state, .. })) => {
                 b.cause == NextCause::Incomplete
                     && b.successor.as_ref().is_some_and(|(values, _)| {
-                        self.partial_matches(s.m.budget(), values, state)
-                            .unwrap_or(false)
+                        state.as_ref().is_none_or(|state| {
+                            self.partial_matches(s.m.budget(), values, state)
+                                .unwrap_or(false)
+                        })
                     })
             }
             (Failure::Next(b), _, Some(X::Check(S::View { fault }))) => {

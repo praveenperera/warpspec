@@ -160,9 +160,10 @@ fn finish(mut hash: Sha256, compiler: &str) -> Key {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dispatch::CPU_REQUEST;
     use std::fs;
-    use warpspec_gen::pipeline::{self, CompileRequest, CompileTarget};
-    use warpspec_interp::{EffectGrant, RunConfig, StartupOutcome, Stop, startup};
+    use warpspec_gen::pipeline;
+    use warpspec_interp::{RunConfig, StartupOutcome, Stop, startup};
 
     /// The sources a startup of `spec` and `cfg` loads
     fn sources(spec: &Path, cfg: &Path) -> Result<Sources, Stop> {
@@ -237,11 +238,7 @@ mod tests {
                         panic!("expected search");
                     };
                     let snap = ready.snapshot().unwrap().clone();
-                    let input = snap
-                        .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
-                            EffectGrant::Denied,
-                        )))
-                        .unwrap();
+                    let input = snap.compiler_input(CPU_REQUEST).unwrap();
                     let package = pipeline::compile(&input, CompileOptions::default()).unwrap();
                     Ok((
                         package_key(&code_a, &package),
@@ -326,11 +323,7 @@ mod tests {
                                 panic!("expected search");
                             };
                             let snap = ready.snapshot().unwrap().clone();
-                            let input = snap
-                                .compiler_input(CompileRequest::verdict(CompileTarget::Cpu(
-                                    EffectGrant::Denied,
-                                )))
-                                .unwrap();
+                            let input = snap.compiler_input(CPU_REQUEST).unwrap();
                             let buffered =
                                 sources.input_key(&input, CompilePlan::default()).unwrap();
                             let streaming = sources
@@ -377,5 +370,14 @@ mod tests {
             worker_keys[1].bytes(),
             "specs that observe TLCGet(\"config\").worker at startup must keep distinct cache keys"
         );
+
+        let compiled = "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = TLCGet(\"config\").worker\nNext == x' = x\n====\n";
+        let compiled_keys = keys_for(compiled, &[(1, false), (8, false), (8, false)]);
+        assert_ne!(
+            compiled_keys[0].bytes(),
+            compiled_keys[1].bytes(),
+            "code that holds TLCGet(\"config\").worker must keep distinct cache keys"
+        );
+        assert_eq!(compiled_keys[1].bytes(), compiled_keys[2].bytes());
     }
 }

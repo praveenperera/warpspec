@@ -1,6 +1,7 @@
 //! The members of a set expression in the order TLC lists them, repeats kept where it keeps them
 
-use crate::pipeline::DeclineRule;
+use std::rc::Rc;
+
 use warpspec_sema::evaluation::{Entry, Startup};
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind, OpId};
 use warpspec_value::canon::CanonValue;
@@ -20,17 +21,50 @@ use crate::pipeline::types::DeclineReason;
 pub(super) const UNSIZED_ROOM: u32 = 64;
 
 /// The members `x' \in S` assigns, in TLC's order
-pub(in crate::pipeline::specialize) enum Stream {
+pub(in crate::pipeline::specialize) enum Stream<'a> {
+    Walked(Members),
+    /// A lazy `\cap`, `\` or filter tests each member as the walk reaches it, in this order,
+    /// after the step has gone on from the member before it
+    Tested(Members, Vec<Test<'a>>),
+    /// A lazy union enumerates its two streams without deduplicating their overlap
+    Concat(Box<[Stream<'a>; 2]>),
+}
+
+/// A member test the walk of a lazy set runs, at the set's expression
+#[derive(Clone)]
+pub(in crate::pipeline::specialize) struct Test<'a> {
+    pub(in crate::pipeline::specialize) keep: Rc<Keep<'a>>,
+    pub(in crate::pipeline::specialize) site: ExprId,
+}
+
+/// The members a walk visits, in TLC's order
+pub(in crate::pipeline::specialize) enum Members {
     /// Known at compile time, repeats included
     Static(Vec<CanonValue>),
-    /// A set known only at run time, whose members a loop visits in TLC's order
+    /// A set known only at run time, whose members a loop visits
     Dynamic(CoreVal),
-    /// A lazy union enumerates its two streams without deduplicating their overlap
-    Concat(Box<[Stream; 2]>),
+}
+
+impl<'a> Stream<'a> {
+    pub(super) fn listed(ms: Vec<CanonValue>) -> Self {
+        Self::Walked(Members::Static(ms))
+    }
+
+    /// The members `test` admits too, each after the tests it already has
+    fn tested(self, test: &Test<'a>) -> Self {
+        match self {
+            Self::Walked(ms) => Self::Tested(ms, vec![test.clone()]),
+            Self::Tested(ms, mut tests) => {
+                tests.push(test.clone());
+                Self::Tested(ms, tests)
+            }
+            Self::Concat(parts) => Self::Concat(Box::new(parts.map(|s| s.tested(test)))),
+        }
+    }
 }
 
 /// What a lazy `\cap`, `\` or filter keeps of the members of the set it enumerates
-pub(super) enum Keep<'a> {
+pub(in crate::pipeline::specialize) enum Keep<'a> {
     /// The members of this set
     In(SetVal<'a>),
     /// The members outside this set
@@ -46,7 +80,7 @@ impl<'a> Spec<'a> {
         e: &'a Expr,
         env: &Env<'a>,
         st: &St<'a>,
-    ) -> R<Stream> {
+    ) -> R<Stream<'a>> {
         self.charge(1)?;
         if st.mode == super::super::Mode::Witness
             && let Some(v) = self.target(e, env, st)?
@@ -65,14 +99,14 @@ impl<'a> Spec<'a> {
             let source = &union.source;
             let before = &union.before;
             // only reuse a pure source. Replaying an effect would run it twice
-            if self.facts.effects.at(source.expr.id()).any() {
+            if self.effects_of(source.expr, &source.env).any() {
                 return unsupported(
                     DeclineRule::EffectPlacement,
                     "enumerating a previously assigned union with effects",
                 );
             }
             if let Some(body) = private_union(self.input, source.expr)
-                && !self.facts.effects.at(body.id()).any()
+                && !self.effects_of(body, &None).any()
             {
                 return self.stream(body, &None, before);
             }
@@ -130,7 +164,8 @@ impl<'a> Spec<'a> {
         if let ExprKind::Builtin(op @ (BuiltinId::Intersect | BuiltinId::SetMinus), args) = &e.kind
             && let [a, b] = args.as_slice()
         {
-            if !self.narrows_lazily(st, e, a, class, env)? {
+            let interleaves = self.effects_of(a, env).any() && class.reduces() == Some(false);
+            if !interleaves && !self.narrows_lazily(st, e, a, class, env)? {
                 return self.whole_stream(e, env, st);
             }
             let base = self.stream(a, env, st)?;
@@ -140,36 +175,36 @@ impl<'a> Spec<'a> {
             } else {
                 Keep::In(s)
             };
-            return self.kept_stream(base, &keep, st, id);
+            return self.kept_stream(base, keep, st, e.id());
         }
         if let ExprKind::SetFilter(b, p) = &e.kind {
             if st.mode == super::super::Mode::Init
-                && !self.facts.effects.at(e.id()).any()
+                && !self.effects_of(e, env).any()
                 && let Some(rows) = self.product_filter(b, p, env, st)?
             {
-                return Ok(Stream::Static(rows));
+                return Ok(Stream::listed(rows));
             }
-            if !self.narrows_lazily(st, e, &b.set, class, env)? {
+            let interleaves = self.effects_of(e, env).any() && class.reduces() == Some(false);
+            if !interleaves && !self.narrows_lazily(st, e, &b.set, class, env)? {
                 return self.whole_stream(e, env, st);
             }
             let base = self.stream(&b.set, env, st)?;
-            if !matches!(&base, Stream::Static(xs) if xs.is_empty())
-                && self.facts.effects.at(p.id()).any()
-            {
-                return unsupported(
-                    DeclineRule::EffectPlacement,
-                    "a filter with effects TLC runs as it enumerates a lazy set",
-                );
-            }
             self.binds_tuples(st, std::slice::from_ref(b), env)?;
-            return self.kept_stream(base, &Keep::Pred(b, p, env.clone()), st, id);
+            let keep = Keep::Pred(b, p, env.clone());
+            return match self.effects_under(p, 1, env).any() {
+                true => Ok(base.tested(&Test {
+                    keep: Rc::new(keep),
+                    site: e.id(),
+                })),
+                false => self.kept_stream(base, keep, st, e.id()),
+            };
         }
         self.whole_stream(e, env, st)
     }
 
     /// A conditional can select different kinds of set on each iteration. Distinct
     /// enumeration is sufficient in both arms, even when their classes disagree.
-    fn distinct_component(&self, st: &St, e: &'a Expr, env: &Env<'a>, fuel: u8) -> bool {
+    fn distinct_component(&self, st: &St<'a>, e: &'a Expr, env: &Env<'a>, fuel: u8) -> bool {
         let Some(next) = fuel.checked_sub(1) else {
             return false;
         };
@@ -205,9 +240,8 @@ impl<'a> Spec<'a> {
         env: &Env<'a>,
         st: &St<'a>,
         id: Option<ExprId>,
-    ) -> R<Option<Stream>> {
-        if !self.form(st, inner, env).lists_canonically() || self.facts.effects.at(inner.id()).any()
-        {
+    ) -> R<Option<Stream<'a>>> {
+        if !self.form(st, inner, env).lists_canonically() || self.effects_of(inner, env).any() {
             return Ok(None);
         }
         let Some((src, src_env)) = self.unwrap_set_tracked(st, inner, env) else {
@@ -252,7 +286,7 @@ impl<'a> Spec<'a> {
             out.extend_from_slice(ms);
         }
         self.lists(Some(out.len() as u64), id)?;
-        Ok(Some(Stream::Static(out)))
+        Ok(Some(Stream::listed(out)))
     }
 
     /// `a \cup b`: TLC evaluates the left operand before the right, then asks the first side
@@ -265,7 +299,7 @@ impl<'a> Spec<'a> {
         class: SetClass,
         env: &Env<'a>,
         st: &St<'a>,
-    ) -> R<Stream> {
+    ) -> R<Stream<'a>> {
         let id = Some(e.id());
         let identity = |why: &str| {
             Err(Halt::from(DeclineReason::IdentitySensitive {
@@ -289,15 +323,7 @@ impl<'a> Spec<'a> {
             self.form(st, b, env).reduces(),
         ) {
             (Some(true) | Some(false), Some(false)) => false,
-            (Some(false), Some(true)) => {
-                if self.facts.effects.at(a.id()).any() {
-                    return identity(
-                        "an assignment from a union whose lazy left operand has effects that \
-                         may interleave with enumerating the right operand",
-                    );
-                }
-                true
-            }
+            (Some(false), Some(true)) => true,
             (None, Some(true) | Some(false) | None)
             | (Some(true) | Some(false), None)
             | (Some(true), Some(true)) => {
@@ -310,12 +336,12 @@ impl<'a> Spec<'a> {
         let x = self.stream(a, env, st)?;
         let y = self.stream(b, env, st)?;
         match if swapped { (y, x) } else { (x, y) } {
-            (Stream::Static(mut p), Stream::Static(q)) => {
+            (Stream::Walked(Members::Static(mut p)), Stream::Walked(Members::Static(q))) => {
                 p.extend(q);
                 if p.len() > MAX_UNROLL {
                     return too_large("a union", Some(p.len()), id);
                 }
-                Ok(Stream::Static(p))
+                Ok(Stream::listed(p))
             }
             (first, second) => Ok(Stream::Concat(Box::new([first, second]))),
         }
@@ -326,7 +352,7 @@ impl<'a> Spec<'a> {
     /// enumerates distinct members, or TLC computes `e`, it enumerates normalized either way
     fn narrows_lazily(
         &mut self,
-        st: &St,
+        st: &St<'a>,
         e: &'a Expr,
         base: &'a Expr,
         class: SetClass,
@@ -347,62 +373,58 @@ impl<'a> Spec<'a> {
         }
     }
 
-    /// The members of `base` that `keep` admits, in `base`'s order, repeats included. Each
-    /// test runs as TLC runs it while it enumerates the lazy set, so only a test this pass
-    /// decides with no statement left to run is admitted
+    /// The members of `base` that `keep`, which has no effect, admits in `base`'s order,
+    /// repeats included. Members the test of each is known for leave no test to the walk
     fn kept_stream(
         &mut self,
-        base: Stream,
+        base: Stream<'a>,
+        keep: Keep<'a>,
+        st: &St<'a>,
+        site: ExprId,
+    ) -> R<Stream<'a>> {
+        if let Stream::Walked(Members::Static(ms)) = &base
+            && let Some(kept) = self.kept_members(ms, &keep, st, Some(site))?
+        {
+            return Ok(Stream::listed(kept));
+        }
+        let keep = Rc::new(keep);
+        Ok(base.tested(&Test { keep, site }))
+    }
+
+    /// The members of `ms` that `keep` admits, none where a test fails or runs in the search
+    fn kept_members(
+        &mut self,
+        ms: &[CanonValue],
         keep: &Keep<'a>,
         st: &St<'a>,
         id: Option<ExprId>,
-    ) -> R<Stream> {
-        let Stream::Static(ms) = base else {
-            return unsupported(
-                DeclineRule::LazyValue,
-                "a lazy set narrowed as it enumerates members known at run time",
-            );
-        };
+    ) -> R<Option<Vec<CanonValue>>> {
         let mut out = Vec::with_capacity(ms.len());
         for m in ms {
             self.open();
-            let r = self.keeps(&m, keep, st, id);
+            let r = self.keeps(CoreVal::Static(m.clone()), keep, st, id);
             let stmts = self.close();
             match r {
                 Ok(v) => match static_bool(&v) {
-                    Some(kept) if stmts.is_empty() => {
-                        if kept {
-                            out.push(m);
-                        }
-                    }
-                    Some(_) | None => {
-                        return unsupported(
-                            DeclineRule::LazyValue,
-                            "a lazy set whose member test runs as it enumerates, known only at \
-                             run time",
-                        );
-                    }
+                    Some(true) if stmts.is_empty() => out.push(m.clone()),
+                    Some(false) if stmts.is_empty() => {}
+                    Some(_) | None => return Ok(None),
                 },
-                Err(Halt::Fails(_)) => {
-                    return unsupported(
-                        DeclineRule::LazyValue,
-                        "a lazy set whose member test fails as it enumerates",
-                    );
-                }
+                Err(Halt::Fails(_)) => return Ok(None),
                 Err(h @ (Halt::Decline(_) | Halt::Halted(_))) => return Err(h),
             }
         }
-        Ok(Stream::Static(out))
+        Ok(Some(out))
     }
 
-    fn keeps(
+    /// Whether `keep` admits the member `x`
+    pub(in crate::pipeline::specialize) fn keeps(
         &mut self,
-        m: &CanonValue,
+        x: CoreVal,
         keep: &Keep<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
-        let x = CoreVal::Static(m.clone());
         match keep {
             Keep::In(s) => self.member(x, s, FuncKind::Unknown, st, id),
             Keep::Out(s) => {
@@ -410,8 +432,7 @@ impl<'a> Spec<'a> {
                 Ok(self.not(v))
             }
             Keep::Pred(b, p, env) => {
-                let benv =
-                    self.bind_context(std::slice::from_ref(*b), std::slice::from_ref(m), env, id)?;
+                let benv = self.bind_members(std::slice::from_ref(*b), vec![x], env, id)?;
                 self.raising(self.raising.caught(), |s| {
                     s.truth(p, &benv, st, "a set filter's predicate")
                 })
@@ -420,7 +441,7 @@ impl<'a> Spec<'a> {
     }
 
     /// The members of the set `e` evaluates to, in the order TLC enumerates a normalized set
-    fn whole_stream(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<Stream> {
+    fn whole_stream(&mut self, e: &'a Expr, env: &Env<'a>, st: &St<'a>) -> R<Stream<'a>> {
         let id = Some(e.id());
         // a set taken out of another value, such as a field or a chosen member, is walked as
         // its operation left it, a lazy union's repeats included
@@ -439,9 +460,9 @@ impl<'a> Spec<'a> {
         match self.enumerable(v, id)? {
             CoreVal::Static(c) => {
                 let ms = self.set_members(&c, id)?;
-                Ok(Stream::Static(ms.to_vec()))
+                Ok(Stream::listed(ms.to_vec()))
             }
-            v @ CoreVal::Dynamic(..) => Ok(Stream::Dynamic(v)),
+            v @ CoreVal::Dynamic(..) => Ok(Stream::Walked(Members::Dynamic(v))),
         }
     }
 
@@ -453,7 +474,7 @@ impl<'a> Spec<'a> {
     /// use, so no use builds another's value
     fn shared_repeats(
         &mut self,
-        st: &St,
+        st: &St<'a>,
         e: &'a Expr,
         env: &Env<'a>,
         depth: usize,

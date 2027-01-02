@@ -486,18 +486,19 @@ fn initial_states_sharing_a_view_cost_one_state_without_temporal_properties() {
 #[test]
 fn a_model_that_writes_registers_is_never_searched_out_of_order() {
     // one state's 1,024 successors, and a level's last state's 4,096: a compiled search moves
-    // them to a table or a spill tier that checks them later than Next made them, where the
-    // registers have changed, so it is granted no effects and declines the model
+    // them to a table or a spill tier, and must still check each where TLC does, before the
+    // next one changes the registers
     for (spec, want) in [
         ("tests/specs/RegisterFan.tla", (1_025, 2_049, 2)),
         ("tests/specs/LevelEndFan.tla", (4_099, 8_196, 3)),
     ] {
-        declined_then_answered(
-            spec,
-            ("generation", "the compilation is granted no effects"),
-            0,
-            want,
-        );
+        for backend in crate::harness::active_backends(&["jit", "rustc", "auto"]) {
+            let out = run(&["check", spec, "--cpu", "--cpu-backend", backend, "--json"]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(0), "{spec} {backend}: {v}");
+            assert_eq!(counts(&v), want, "{spec} {backend}: {v}");
+            assert_eq!(v["prints"], serde_json::json!([]), "{spec} {backend}: {v}");
+        }
     }
 }
 
@@ -563,13 +564,24 @@ fn a_view_run_spills_with_tlcs_counts() {
 fn a_printing_model_is_never_spilled_out_of_order() {
     // spilling expands a batch before checking its new states' invariants, which would print
     // Next's PrintT calls ahead of Inv's PrintT calls
-    let v = declined_then_answered(
-        "tests/specs/SpillPrint.tla",
-        ("generation", "unsupported effect: "),
-        0,
-        (5, 5, 3),
-    );
-    assert_eq!(v["prints"].as_array().map(Vec::len), Some(7), "{v}");
+    for backend in crate::harness::active_backends(&["interp", "jit", "rustc", "auto"]) {
+        let spec = "tests/specs/SpillPrint.tla";
+        let out = run(&["check", spec, "--cpu", "--cpu-backend", backend, "--json"]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+        assert_eq!(counts(&v), (5, 5, 3), "{backend}: {v}");
+        let printed = [
+            ("check", 0),
+            ("check", 1),
+            ("check", 2),
+            ("expand", 1),
+            ("check", 3),
+            ("expand", 2),
+            ("check", 4),
+        ]
+        .map(|(at, x)| format!("<<\"{at}\", {x}>>"));
+        assert_eq!(v["prints"], serde_json::json!(printed), "{backend}: {v}");
+    }
 }
 
 #[test]
@@ -704,14 +716,29 @@ fn continued_search_keeps_a_pruned_assertion_failure() {
 fn a_register_writers_successor_is_checked_as_next_generates_it() {
     // x = 17 sets the register Inv reads on x = 16, so Inv is false only where x = 16 is
     // checked before Next goes on, which TLC does and a table with no room for it would not
-    let v = declined_then_answered(
-        "tests/specs/RegisterRoom.tla",
-        ("generation", "unsupported effect: "),
-        12,
-        (17, 17, 2),
-    );
-    assert_eq!(v["violation"]["property"], "Inv", "{v}");
-    assert_eq!(v["trace"][1]["vars"]["x"], 16, "{v}");
+    let check = |backend: &str, extra: &[&str]| {
+        let spec = "tests/specs/RegisterRoom.tla";
+        let out = run(&[
+            &["check", spec, "--cpu", "--cpu-backend", backend, "--json"],
+            extra,
+        ]
+        .concat());
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(12), "{backend} {extra:?}: {v}");
+        v
+    };
+    for backend in crate::harness::active_backends(&["interp", "jit", "rustc", "auto"]) {
+        let v = check(backend, &[]);
+        assert_eq!(counts(&v), (17, 17, 2), "{backend}: {v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{backend}: {v}");
+        assert_eq!(v["trace"][1]["vars"]["x"], 16, "{backend}: {v}");
+
+        // TLC -continue finds the same state and goes on through Next's other successors
+        let v = check(backend, &["--continue"]);
+        assert_eq!(counts(&v), (21, 21, 2), "{backend}: {v}");
+        assert_eq!(v["violations"][0]["name"], "Inv", "{backend}: {v}");
+        assert_eq!(v["trace"][1]["vars"]["x"], 16, "{backend}: {v}");
+    }
 }
 
 #[test]
@@ -3949,6 +3976,31 @@ fn spec_parts_action_properties_cdot_and_primes_match_tlc() {
         // the first action reads x' as x's current value, so x' = x holds there
         case("CdotState", "CdotStatePrior", 12, None, None),
         case("CdotState", "CdotStateEnabled", 0, Some((2, 5, 2)), None),
+        case(
+            "CdotState",
+            "CdotStatePartialEnabled",
+            0,
+            Some((2, 5, 2)),
+            None,
+        ),
+        case(
+            "CdotState",
+            "CdotStatePartialRead",
+            75,
+            None,
+            Some(Message(
+                "the identifier y is either undefined or not an operator",
+            )),
+        ),
+        case(
+            "CdotState",
+            "CdotStatePartialUnchanged",
+            75,
+            None,
+            Some(Message(
+                "the identifier y is either undefined or not an operator",
+            )),
+        ),
         // each step holds only where each action and conjunct reads TLC's level
         case("CdotState", "CdotStateLevel", 0, Some((3, 5, 3)), None),
         // TLC exits 255 for an error evaluating a [][A]_v property
@@ -4144,34 +4196,8 @@ fn spec_parts_action_properties_cdot_and_primes_match_tlc() {
     let interpreted = [
         "SpecPartsInitOnly",
         "SpecPartsInitOnlyStarts",
-        "CdotStateEnabled",
-        "CdotStateLevel",
-        "CdotAFailProp",
-        "CdotAFailEnabled",
-        "LiveFirst",
-        "CdotConstraint",
-        "CdotPruned",
-        "CdotPrunedBad",
-        "LiveRuntimeReturn",
-        "LiveRuntimeInit",
-        "LiveInitProp",
-        "LiveChunkShared",
-        "LiveActionStops",
-        "CdotConstraintLevel",
         "SpecLevelsEnabled",
         "PropIgnoreArg",
-        "CdotPrimeLateEnabled",
-        "LevelLive",
-        "LevelLiveViolated",
-        "CdotAssigned",
-        "LiveCdotFair",
-        "LiveCdotFairOn",
-        "LiveCdotFairOnBad",
-        "LiveInitPropOrder",
-        "LivePrunedOrder",
-        "LiveInitPrint",
-        "CdotNested",
-        "CdotNestedConstraint",
         "ActionFnOrder",
     ];
     // the totals of a finished search, or those where a failure stopped it
@@ -9583,7 +9609,6 @@ fn interned_specs_check_on_cranelift_without_a_rust_toolchain() {
         ("InternLazyDomain", unsupported),
         ("InternNewNames", unsupported),
         ("InternSkippedNames", unsupported),
-        ("InternLoopEffects", ("generation", "unsupported effect: ")),
         (
             "SetMapCard",
             (
@@ -14434,8 +14459,8 @@ fn a_pruned_sequence_of_maps_prints_in_its_trace() {
 mod runtime_builtins {
     use super::*;
 
-    /// The backends that run a spec's effects, in TLC's order. The compiled ones decline them
-    const ORDERED: [&str; 2] = ["interp", AUTO_COLD];
+    /// The backends that run a spec's effects in TLC's order
+    const ORDERED: [&str; 4] = ["interp", AUTO_COLD, "jit", "rustc"];
 
     /// A fixture, its distinct, generated and depth counts, and what it prints
     type Case = (&'static str, (u64, u64, u64), &'static [&'static str]);
@@ -14447,19 +14472,33 @@ mod runtime_builtins {
         (out, v)
     }
 
-    /// Checks a fixture as the default backend does cold, which answers as TLC does
-    fn auto(spec: &str, extra: &[&str]) -> (Output, Value) {
-        check(
-            spec,
-            &[&["--cpu", "--cpu-backend", AUTO_COLD][..], extra].concat(),
-        )
+    /// The answer every backend gives a fixture, which is the same to the last printed line
+    fn answer(spec: &str, extra: &[&str]) -> (Output, Value) {
+        agreed(&[&[format!("specs/regress/{spec}.tla").as_str()][..], extra].concat())
     }
 
-    /// Asserts that the compiled search asked for by name declines a fixture that prints
-    /// nothing at startup
-    fn declines(spec: &str, extra: &[&str], why: Decline) {
-        let path = format!("specs/regress/{spec}.tla");
-        assert_compiled_declines(&[&[path.as_str()][..], extra].concat(), why, &[]);
+    /// The answer every backend gives a check, which is the same to the last printed line
+    fn agreed(args: &[&str]) -> (Output, Value) {
+        let mut answers = ORDERED.map(|backend| {
+            let out = run(&[
+                &["check", "--cpu", "--cpu-backend", backend, "--json"][..],
+                args,
+            ]
+            .concat());
+            let v = json(&out);
+            (backend, out, v)
+        });
+        answers.rotate_left(1);
+        let [others @ .., (_, out, v)] = answers;
+        for (backend, other, theirs) in others {
+            let at = format!("{args:?} {backend}");
+            assert_eq!(other.status.code(), out.status.code(), "{at}: {theirs}");
+            for part in ["result", "violation", "trace", "prints"] {
+                assert_eq!(theirs[part], v[part], "{part} of {at}");
+            }
+            assert_eq!(counts(&theirs), counts(&v), "{at}: {theirs}");
+        }
+        (out, v)
     }
 
     fn prints(v: &Value) -> Vec<&str> {
@@ -14507,26 +14546,23 @@ mod runtime_builtins {
         ];
         let print = runtime_print_tlc();
         let registers = ["<<0, 10>>", "<<1, 11>>", "<<2, 13>>"];
-        let (out, v) = auto("RuntimeLevel", &["--threads", "1"]);
+        let (out, v) = answer("RuntimeLevel", &["--threads", "1"]);
         assert_eq!(out.status.code(), Some(0), "{v}");
         assert_eq!(counts(&v), (3, 4, 3), "{v}");
         assert_eq!(prints(&v), level, "{v}");
-        declines("RuntimeLevel", &[], Decline::Effect);
 
-        let (out, v) = auto("RuntimePrint", &["--threads", "1"]);
+        let (out, v) = answer("RuntimePrint", &["--threads", "1"]);
         assert_eq!(out.status.code(), Some(0), "{v}");
         assert_eq!(counts(&v), (3, 3, 3), "{v}");
         assert_eq!(prints(&v), print, "{v}");
-        declines("RuntimePrint", &[], Decline::Effect);
 
         // TLCSet keeps TLC's one-worker order however many threads the check is given
         for threads in ["1", "4"] {
-            let (out, v) = auto("RuntimeRegisters", &["--threads", threads]);
+            let (out, v) = answer("RuntimeRegisters", &["--threads", threads]);
             assert_eq!(out.status.code(), Some(0), "{threads}: {v}");
             assert_eq!(counts(&v), (4, 4, 4), "{threads}: {v}");
             assert_eq!(prints(&v), registers, "{threads}: {v}");
         }
-        declines("RuntimeRegisters", &[], Decline::Effect);
     }
 
     /// A successor is checked against the registers as Next leaves them when it generates it:
@@ -14537,13 +14573,7 @@ mod runtime_builtins {
     fn a_successor_is_checked_with_the_registers_it_was_generated_under() {
         let spec = "tests/specs/RuntimeChunks.tla";
         for sizing in [&[][..], &["--slots", "1048576"][..]] {
-            let args = [
-                &["check", spec, "--cpu", "--cpu-backend", AUTO_COLD, "--json"][..],
-                sizing,
-            ]
-            .concat();
-            let out = run(&args);
-            let v = json(&out);
+            let (out, v) = agreed(&[&[spec][..], sizing].concat());
             assert_eq!(out.status.code(), Some(12), "{sizing:?}: {v}");
             assert_eq!(v["violation"]["property"], "Inv", "{sizing:?}: {v}");
             assert_eq!(counts(&v), (4397, 4397, 2), "{sizing:?}: {v}");
@@ -14565,7 +14595,6 @@ mod runtime_builtins {
                 ],
                 "{sizing:?}: {v}"
             );
-            assert_compiled_declines(&[&[spec][..], sizing].concat(), Decline::Effect, &[]);
         }
     }
 
@@ -14590,11 +14619,10 @@ mod runtime_builtins {
             "<<\"A\", 2>>",
             "<<\"B\", 2>>",
         ];
-        let (out, v) = auto("RuntimePrintOrder", &["--threads", "1"]);
+        let (out, v) = answer("RuntimePrintOrder", &["--threads", "1"]);
         assert_eq!(out.status.code(), Some(0), "{v}");
         assert_eq!(counts(&v), (3, 5, 2), "{v}");
         assert_eq!(prints(&v), tlc, "{v}");
-        declines("RuntimePrintOrder", &[], Decline::Effect);
     }
 
     /// A runtime interval's bounds are evaluated once per membership test, so `Print` in a
@@ -14602,21 +14630,20 @@ mod runtime_builtins {
     #[test]
     fn interval_bounds_print_once_as_tlcs_do() {
         let tlc = ["\"lower\"  0", "\"lower\"  1", "\"lower\"  2"];
-        for backend in ORDERED {
+        for backend in harness::active_backends(&ORDERED) {
             let one = ["--cpu", "--cpu-backend", backend, "--threads", "1"];
             let (_, v) = check("RuntimeIntervalPrint", &one);
             assert_eq!(v["result"], "ok", "{backend}: {v}");
             assert_eq!(counts(&v), (3, 3, 3), "{backend}: {v}");
             assert_eq!(prints(&v), tlc, "{backend}");
         }
-        declines("RuntimeIntervalPrint", &[], Decline::Effect);
     }
 
     /// EWD998ChanID's bound, `TLCGet("level") < 8`, fails at the 8th state of the behavior as
     /// an INVARIANT, with TLC's trace, and bounds the search as a CONSTRAINT
     #[test]
     fn a_level_bound_fails_or_prunes_where_tlcs_does() {
-        let (out, v) = auto("RuntimeLevelBound", &[]);
+        let (out, v) = answer("RuntimeLevelBound", &[]);
         assert_eq!(out.status.code(), Some(12), "{v}");
         assert_eq!(v["violation"]["property"], "Inv", "{v}");
         let trace = v["trace"].as_array().expect("trace");
@@ -14629,13 +14656,11 @@ mod runtime_builtins {
         // TLC 2026.11.28 stops at 8 generated, 8 distinct, 0 queued, depth 8
         assert_eq!(counts(&v), (8, 8, 8), "{v}");
         assert_eq!(closing(&v)["queue"], 0, "{v}");
-        declines("RuntimeLevelBound", &[], Decline::Effect);
 
         let cfg = ["specs/regress/RuntimeLevelBoundCon.cfg"];
-        let (out, v) = auto("RuntimeLevelBound", &cfg);
+        let (out, v) = answer("RuntimeLevelBound", &cfg);
         assert_eq!(out.status.code(), Some(0), "{v}");
         assert_eq!(counts(&v), (7, 8, 7), "{v}");
-        declines("RuntimeLevelBound", &cfg, Decline::Effect);
     }
 
     /// Registers and the level read as TLC reads them: an IF whose THEN arm writes the register
@@ -14669,11 +14694,10 @@ mod runtime_builtins {
             ),
         ];
         for (spec, want, printed) in cases {
-            let (out, v) = auto(spec, &[]);
+            let (out, v) = answer(spec, &[]);
             assert_eq!(out.status.code(), Some(0), "{spec}: {v}");
             assert_eq!(counts(&v), want, "{spec}: {v}");
             assert_eq!(prints(&v), printed, "{spec}: {v}");
-            declines(spec, &[], Decline::Effect);
         }
     }
 
@@ -14681,7 +14705,7 @@ mod runtime_builtins {
     /// the third expansion, and the trace, rebuilt by exploring again, leads to that state
     #[test]
     fn a_register_failure_traces_to_the_state_tlc_fails() {
-        let (out, v) = auto("RuntimeRegisterTrace", &[]);
+        let (out, v) = answer("RuntimeRegisterTrace", &[]);
         assert_eq!(out.status.code(), Some(12), "{v}");
         assert_eq!(v["violation"]["property"], "Inv", "{v}");
         assert_eq!(counts(&v), (5, 7, 3), "{v}");
@@ -14690,34 +14714,40 @@ mod runtime_builtins {
             [("Initial predicate", 0), ("B", 2), ("B", 4)],
             "{v}"
         );
-        declines("RuntimeRegisterTrace", &[], Decline::Effect);
     }
 
-    /// A model only whose Init calls TLCSet still writes the registers: the generator keeps it
-    /// off the GPU, the searches that would check it out of TLC's order, or resume it without
-    /// its registers, refuse it, and it runs on one worker, which the report says
+    /// A model only whose Init calls TLCSet still writes the registers: a search that would
+    /// resume it without its registers refuses it, and so does `--dfid`, whose Init TLC cannot
+    /// evaluate. Any other runs on one worker, which the report says
     #[test]
     fn an_init_only_tlcset_still_marks_a_register_writer() {
         let dir = tempfile::tempdir().expect("temp dir");
         let ck = dir.path().join("ck");
         let ck = ck.to_str().expect("utf-8 path");
-        for (extra, want) in [
-            (&["--compact", "4096"][..], "unsupported effect: "),
-            (
-                &["--dfid", "10"][..],
-                "TLC cannot access worker registers before the DFID worker starts",
-            ),
-            (&["--recover", ck][..], "unsupported effect: "),
-        ] {
-            let (out, v) = check("RuntimeInitSet", &[&["--cpu"][..], extra].concat());
-            assert_stopped(&format!("{extra:?}"), &out, &v, ("generation", want));
-            assert_eq!(v["error"]["reason"], "unsupported", "{extra:?}: {v}");
-        }
+        // TLC's -dfid has no worker to hold the register while it checks Init
+        let (out, v) = check("RuntimeInitSet", &["--cpu", "--dfid", "10"]);
+        let why = "TLC cannot access worker registers before the DFID worker starts";
+        assert_stopped("--dfid", &out, &v, ("runner", why));
+        assert_eq!(v["error"]["reason"], "unsupported", "{v}");
 
-        let (out, v) = check("RuntimeInitSet", &["--cpu", "--threads", "4"]);
-        assert_eq!(out.status.code(), Some(0), "{v}");
-        assert_eq!(counts(&v), (3, 3, 3), "{v}");
-        assert_eq!(v["threads"], 1, "{v}");
+        let save = ["check", "specs/regress/RuntimeInitSet.tla", "--cpu"];
+        let save = [&save[..], &["--checkpoint", ck, "--json"]].concat();
+        let paused = warpspec(&save)
+            .env("TLAGPU_PAUSE_AT_DEPTH", "2")
+            .output()
+            .expect("run warpspec");
+        assert_eq!(paused.status.code(), Some(3), "{}", json(&paused));
+        let (out, v) = check("RuntimeInitSet", &["--cpu", "--recover", ck]);
+        let why = "a checkpoint does not save TLC's registers";
+        assert_stopped("--recover", &out, &v, ("runner", why));
+        assert_eq!(v["error"]["reason"], "unsupported", "{v}");
+
+        for extra in [&["--threads", "4"][..], &["--compact", "4096"]] {
+            let (out, v) = check("RuntimeInitSet", &[&["--cpu"], extra].concat());
+            assert_eq!(out.status.code(), Some(0), "{extra:?}: {v}");
+            assert_eq!(counts(&v), (3, 3, 3), "{extra:?}: {v}");
+            assert_eq!(v["workers_ran"], 1, "{extra:?}: {v}");
+        }
     }
 
     /// A register that only Init sets keeps the model off the GPU: the finalizers need it, and
@@ -14761,31 +14791,25 @@ mod runtime_builtins {
     /// A register an ASSUME sets is where Init and the search start from
     #[test]
     fn an_assume_seeds_the_registers_the_search_reads() {
-        let (out, v) = auto("RuntimeAssumeRegister", &[]);
+        let (out, v) = answer("RuntimeAssumeRegister", &[]);
         assert_eq!(out.status.code(), Some(0), "{v}");
         assert_eq!(counts(&v), (3, 3, 3), "{v}");
         assert_eq!(prints(&v), ["<<5, 5>>", "<<6, 5>>"], "{v}");
-        declines("RuntimeAssumeRegister", &[], Decline::Effect);
     }
 
     /// A definition at constant level prints once, when TLC computes it at startup, though
     /// an invariant, a constraint and Next read it on every state. Startup runs before a
-    /// backend is chosen, so a compiled search that declines keeps its prints
+    /// backend is chosen, so a compiled search repeats none of them
     #[test]
     fn a_constant_definition_prints_once_at_startup() {
         let startup = ["\"c\"  2", "\"p\"", "<<\"inv\", 2>>", "\"con\""];
-        let (out, v) = auto("RuntimeConstPrint", &[]);
+        let (out, v) = answer("RuntimeConstPrint", &[]);
         assert_eq!(out.status.code(), Some(0), "{v}");
         assert_eq!(counts(&v), (3, 3, 3), "{v}");
         assert_eq!(
             prints(&v),
             [&startup[..], &["<<\"d\", 0>>  0", "<<\"d\", 1>>  1"]].concat(),
             "{v}"
-        );
-        assert_compiled_declines(
-            &["specs/regress/RuntimeConstPrint.tla"],
-            Decline::Effect,
-            &startup,
         );
     }
 
@@ -14828,11 +14852,10 @@ mod runtime_builtins {
             ("RuntimeInitFalseWrite", (3, 4, 3), &[]),
         ];
         for (spec, want, printed) in cases {
-            let (out, v) = auto(spec, &[]);
+            let (out, v) = answer(spec, &[]);
             assert_eq!(out.status.code(), Some(0), "{spec}: {v}");
             assert_eq!(counts(&v), want, "{spec}: {v}");
             assert_eq!(prints(&v), printed, "{spec}: {v}");
-            declines(spec, &[], Decline::Effect);
         }
 
         // the register is read only after a conjunct no state passes, so the compiled search
@@ -14853,7 +14876,7 @@ mod runtime_builtins {
     /// step a sibling's register write enables is named as TLC names it
     #[test]
     fn a_failure_prints_and_traces_as_tlcs_does() {
-        for backend in ORDERED {
+        for backend in harness::active_backends(&ORDERED) {
             let args = ["--cpu", "--cpu-backend", backend, "--threads", "1"];
             let (out, v) = check("RuntimeStopAtViolation", &args);
             assert_eq!(out.status.code(), Some(12), "{backend}: {v}");
@@ -14920,17 +14943,6 @@ mod runtime_builtins {
             assert_eq!(out.status.code(), Some(255), "{backend}: {v}");
             assert_eq!(steps(&v), [("Initial predicate", 0)], "{backend}: {v}");
         }
-        for (spec, why) in [
-            ("RuntimeStopAtViolation", Decline::Effect),
-            ("RuntimeFirstViolation", Decline::Effect),
-            ("RuntimeViolationFirst", Decline::Effect),
-            ("RuntimeErrorPrint", Decline::Effect),
-            ("RuntimeErrorLevel", Decline::EffectReached),
-            ("RuntimeTraceSibling", Decline::Effect),
-            ("RuntimeRegisterNegative", Decline::EffectReached),
-        ] {
-            declines(spec, &[], why);
-        }
     }
 
     /// TLC checks each initial state before Init finds the next, checks the invariants on a
@@ -14991,16 +15003,7 @@ mod runtime_builtins {
             case("RuntimeActionConstraintSet", 0, None, Some((1, 2, 1)), &[]),
         ] {
             let Case { spec, .. } = case;
-            let path = format!("tests/specs/{spec}.tla");
-            let out = run(&[
-                "check",
-                &path,
-                "--cpu",
-                "--cpu-backend",
-                AUTO_COLD,
-                "--json",
-            ]);
-            let v = json(&out);
+            let (out, v) = agreed(&[&format!("tests/specs/{spec}.tla")]);
             assert_eq!(out.status.code(), Some(case.code), "{spec}: {v}");
             assert_eq!(prints(&v), case.prints, "{spec}: {v}");
             if let Some(want) = case.counts {
@@ -15019,19 +15022,6 @@ mod runtime_builtins {
                 .collect();
             assert_eq!(xs, states, "{spec}: {v}");
         }
-
-        // no compiled search fixes the order the registers are read in, so one asked for by
-        // name declines
-        for (spec, why) in [
-            ("RuntimeInitInvRegister", Decline::Effect),
-            ("RuntimeInitConRegister", Decline::Effect),
-            ("RuntimeInitPruned", Decline::Effect),
-            ("RuntimeInitKeptInvSet", Decline::CheckWrite),
-            ("RuntimeActionConstraintSet", Decline::Effect),
-        ] {
-            let path = format!("tests/specs/{spec}.tla");
-            assert_compiled_declines(&[&path], why, &[]);
-        }
     }
 
     /// Next reaches `x = 1`, which breaks Safe, only through the register an invariant wrote on
@@ -15041,10 +15031,7 @@ mod runtime_builtins {
     #[test]
     fn a_register_written_in_an_invariant_does_not_publish_a_partial_trace() {
         let spec = "tests/specs/RuntimeBoundInvariantSet.tla";
-        assert_compiled_declines(&[spec], Decline::Effect, &[]);
-
-        let out = run(&["check", spec, "--cpu", "--cpu-backend", AUTO_COLD, "--json"]);
-        let v = json(&out);
+        let (out, v) = agreed(&[spec]);
         match out.status.code() {
             Some(12) => {
                 assert_eq!(v["violation"]["property"], "Safe", "{v}");
@@ -15103,24 +15090,12 @@ mod runtime_builtins {
         ];
         // a CONSTRAINT that writes a register prunes x = 1, where TLC still checks Safe
         let written = "tests/specs/RuntimeConstraintPrunedCheck.tla";
-        assert_compiled_declines(&[written], Decline::Effect, &[]);
-        for backend in ORDERED {
-            let out = run(&[
-                "check",
-                written,
-                "--cpu",
-                "--cpu-backend",
-                backend,
-                "--json",
-            ]);
-            let v = json(&out);
-            assert_eq!(out.status.code(), Some(12), "{backend}: {v}");
-            assert_eq!(v["violation"]["property"], "Safe", "{backend}: {v}");
-            assert_eq!(v["trace"][1]["tla"]["x"], "1", "{backend}: {v}");
-        }
+        let (out, v) = agreed(&[written]);
+        assert_eq!(out.status.code(), Some(12), "{v}");
+        assert_eq!(v["violation"]["property"], "Safe", "{v}");
+        assert_eq!(v["trace"][1]["tla"]["x"], "1", "{v}");
         for (spec, printed, last) in cases {
-            declines(spec, &[], Decline::Effect);
-            for backend in ORDERED {
+            for backend in harness::active_backends(&ORDERED) {
                 let (out, v) = check(spec, &["--cpu", "--cpu-backend", backend]);
                 assert_eq!(out.status.code(), Some(12), "{spec} {backend}: {v}");
                 assert_eq!(v["violation"]["property"], "Inv", "{spec} {backend}: {v}");
@@ -15141,7 +15116,7 @@ mod runtime_builtins {
     #[test]
     fn a_failing_assert_eq_prints_as_tlcs_does() {
         let failure = ["\"Assertion failed\"", "<<2>>", "<<0>>"];
-        let (out, v) = auto("RuntimeAssertEq", &[]);
+        let (out, v) = answer("RuntimeAssertEq", &[]);
         assert_eq!(out.status.code(), Some(12), "{v}");
         assert_eq!(v["violation"]["property"], "Inv", "{v}");
         assert_eq!(counts(&v), (3, 3, 3), "{v}");
@@ -15151,10 +15126,9 @@ mod runtime_builtins {
             "{v}"
         );
         assert_eq!(prints(&v), failure, "{v}");
-        declines("RuntimeAssertEq", &[], Decline::Effect);
 
         // TLC's -continue checks on, and the summary keeps what each failure printed
-        let (out, v) = auto("RuntimeAssertEq", &["--continue"]);
+        let (out, v) = answer("RuntimeAssertEq", &["--continue"]);
         assert_eq!(out.status.code(), Some(12), "{v}");
         assert_eq!(
             prints(&v),
@@ -15163,7 +15137,7 @@ mod runtime_builtins {
         );
 
         // a simulated failure's trace names its steps without printing again
-        let (out, v) = auto("RuntimeAssertEq", &["--simulate", "--threads", "1"]);
+        let (out, v) = answer("RuntimeAssertEq", &["--simulate", "--threads", "1"]);
         assert_eq!(out.status.code(), Some(12), "{v}");
         assert_eq!(prints(&v), failure, "{v}");
     }
@@ -15217,15 +15191,12 @@ mod runtime_builtins {
         );
     }
 
-    /// TLC's counters depend on the order it explores states in. The interpreter searches in
-    /// that order and answers as TLC does, and a compiled search asked for by name declines
+    /// TLC's counters depend on the order it explores states in, which every search keeps
     #[test]
     fn tlcs_counters_read_in_tlcs_order() {
-        let (out, v) = auto("RuntimeCounter", &[]);
+        let (out, v) = answer("RuntimeCounter", &[]);
         assert_eq!(out.status.code(), Some(0), "{v}");
         assert_eq!(counts(&v), (4, 4, 4), "{v}");
-
-        declines("RuntimeCounter", &[], Decline::Effect);
     }
 
     /// Models with runtime operators run --dump-dot and --coverage in TLC's order on one worker,
@@ -15235,7 +15206,7 @@ mod runtime_builtins {
     fn dump_dot_and_coverage_run_the_runtime_operators_in_order() {
         let want_prints = runtime_print_tlc();
         let dir = tempfile::tempdir().expect("temp dir");
-        for backend in ORDERED {
+        for backend in harness::active_backends(&ORDERED) {
             let dot = dir.path().join(format!("runtime-print-{backend}.dot"));
             let (out, v) = check(
                 "RuntimePrint",
@@ -15262,7 +15233,6 @@ mod runtime_builtins {
             let dot_text = std::fs::read_to_string(&dot).expect("dot output");
             assert!(dot_text.contains("digraph"), "{backend}: {dot_text}");
         }
-        declines("RuntimePrint", &["--coverage"], Decline::Effect);
 
         let tla = dir.path().join("RuntimePrintLive.tla");
         let cfg = dir.path().join("RuntimePrintLive.cfg");
@@ -15281,7 +15251,7 @@ mod runtime_builtins {
         std::fs::write(&cfg, "SPECIFICATION Spec\nPROPERTY Live\n").expect("write cfg");
         let tla_s = tla.to_str().expect("utf-8 path");
         let cfg_s = cfg.to_str().expect("utf-8 path");
-        for backend in ORDERED {
+        for backend in harness::active_backends(&ORDERED) {
             let out = run(&[
                 "check",
                 tla_s,
@@ -16468,10 +16438,6 @@ fn check_simulate_seed_reproduces_fixed_seed_random_element() {
 enum Decline {
     /// It prints, or reads or writes TLC's registers, level or statistics as the search runs
     Effect,
-    /// It calls TLCSet where a compiled search never evaluates one
-    CheckWrite,
-    /// It builds, and its runner stops at the effect it reaches
-    EffectReached,
     /// It calls an operator TLC computes in Java, with no known order for its operands
     JavaMethod,
     /// It builds a set whose members TLC cannot all compare
@@ -16483,11 +16449,6 @@ impl Decline {
     fn refusal(self) -> (&'static str, &'static str) {
         match self {
             Self::Effect => ("generation", "unsupported effect: "),
-            Self::CheckWrite => (
-                "generation",
-                "TLCSet in an invariant, a PROPERTY or the VIEW",
-            ),
-            Self::EffectReached => ("runner", "unsupported construct in compiled model"),
             Self::JavaMethod => ("generation", "a Java method without a proven operand plan"),
             Self::MixedSet => (
                 "generation",

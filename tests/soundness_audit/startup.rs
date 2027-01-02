@@ -816,7 +816,7 @@ fn init_control_distinguishes_level_zero_from_the_initial_state() {
     use InitResult::{Pass, ViolatesAt};
 
     let prime = "unsupported feature: a primed expression outside an action";
-    let compose = EFFECTFUL_COMPOSITION;
+    let compose = INIT_COMPOSITION;
     let enabled = "unsupported feature: an ENABLED outside a predicate over a stored state";
     for (init, want, decline) in [
         (
@@ -866,7 +866,7 @@ fn init_control_distinguishes_level_zero_from_the_initial_state() {
         let tla = format!(
             "---- MODULE M ----\nEXTENDS TLC, Integers\nVARIABLE x\nInit == {init}\nNext == UNCHANGED x\nInv == x = 0\n====\n"
         );
-        check_init_control(&tla, want, decline);
+        check_init_control(&tla, want, Some(decline));
     }
 }
 
@@ -880,24 +880,19 @@ Init == x \in 1..3 /\ ENABLED (x' = x /\ L = 1)
 Next == UNCHANGED x
 Inv == x < 2
 ===="#;
-    check_init_control(
-        tla,
-        InitResult::ViolatesAt("2", 3),
-        "unsupported feature: an ENABLED outside a predicate over a stored state",
-    );
+    check_init_control(tla, InitResult::ViolatesAt("2", 3), Some(INIT_ENABLED));
 }
 
-const EFFECTFUL_ARGUMENT: &str =
-    "unsupported effect: an argument with effects, which TLC evaluates at each use";
-const EFFECTFUL_COMPOSITION: &str = "unsupported effect: effects during action composition";
+const INIT_COMPOSITION: &str = "unsupported feature: a composition tested outside a step";
+const INIT_ENABLED: &str =
+    "unsupported feature: an ENABLED outside a predicate over a stored state";
 const INTERPRETED_WALK: &str =
-    "this walk requires the interpreter for TLC runtime operations, properties or seeded draws";
+    "this walk requires the interpreter for random or host values, properties or seeded draws";
 
 #[test]
 fn init_arguments_share_cached_values_with_callbacks_and_composition() {
     use InitResult::{Pass, ViolatesAt, WorkerRegister};
 
-    let argument = EFFECTFUL_ARGUMENT;
     let level = r#"x = 0 \/ (x = 1 /\ P(TLCGet("level")))"#;
     let effect = r"P(l) == l /\ SelectSeq(<<1>>, LAMBDA e: l) = <<1>>";
     for (defs, init, inv, want, decline) in [
@@ -906,7 +901,7 @@ fn init_arguments_share_cached_values_with_callbacks_and_composition() {
             level,
             "x = 0",
             ViolatesAt("1", 2),
-            argument,
+            None,
         ),
         (
             r"ASSUME TLCSet(1, 0)
@@ -914,14 +909,14 @@ P(l) == l /\ SelectSeq(<<1>>, LAMBDA e: l) = <<1>>",
             r"x = 1 /\ P(TLCSet(1, TLCGet(1) + 1))",
             "TLCGet(1) = 1",
             WorkerRegister,
-            argument,
+            None,
         ),
         (
             effect,
             r#"x = 0 /\ P(PrintT("hit"))"#,
             "x = 0",
             Pass(&[r#""hit""#]),
-            argument,
+            None,
         ),
         // the assignment extends the state under which the argument was cached
         (
@@ -929,21 +924,21 @@ P(l) == l /\ SelectSeq(<<1>>, LAMBDA e: l) = <<1>>",
             r#"P(TLCGet("level")) \/ x = 1"#,
             "x = 1",
             ViolatesAt("0", 2),
-            argument,
+            None,
         ),
         (
             r"P(l) == l = 0 /\ ((l = 0 /\ x' = 2) \cdot (x = 2))",
             level,
             "x = 0",
             ViolatesAt("1", 2),
-            EFFECTFUL_COMPOSITION,
+            Some(INIT_COMPOSITION),
         ),
         (
             r"P(l) == l = 0 /\ ((l = 1 /\ x' = 2) \cdot (x = 2))",
             level,
             "x = 0",
             Pass(&[]),
-            EFFECTFUL_COMPOSITION,
+            Some(INIT_COMPOSITION),
         ),
         // an ENABLED witness cannot reuse the argument, and a fresh callback
         // read has no cached argument. Both see the initial state's level
@@ -952,14 +947,14 @@ P(l) == l /\ SelectSeq(<<1>>, LAMBDA e: l) = <<1>>",
             level,
             "x = 0",
             ViolatesAt("1", 2),
-            argument,
+            Some(INIT_ENABLED),
         ),
         (
             "",
             r#"x = 0 \/ (x = 1 /\ SelectSeq(<<1>>, LAMBDA e: TLCGet("level") = 1) = <<1>>)"#,
             "x = 0",
             ViolatesAt("1", 2),
-            r#"unsupported effect: the named TLC register "level""#,
+            None,
         ),
     ] {
         let tla = format!(
@@ -983,68 +978,63 @@ fn init_predicates_reuse_values_but_enabled_walks_the_body() {
             r"P(l) == SelectSeq(<<1>>, LAMBDA e: ~l) = <<1>> /\ l /\ x = 1",
             r#"x = 0 \/ P(TLCGet("level") = 0)"#,
             Pass(&[]),
-            EFFECTFUL_ARGUMENT,
+            None,
         ),
         (
             r"P(l) == l /\ ((l /\ x' = 2) \cdot (x = 2))",
             r#"x = 0 \/ (x = 1 /\ P(TLCGet("level") = 0))"#,
             ViolatesAt("1", 2),
-            EFFECTFUL_COMPOSITION,
+            Some(INIT_COMPOSITION),
         ),
         (
             r"P(l) == ~l /\ ((l /\ x' = 2) \cdot (x = 2))",
             r#"x = 0 \/ (x = 1 /\ P(TLCGet("level") = 1))"#,
             Pass(&[]),
-            EFFECTFUL_COMPOSITION,
+            Some(INIT_COMPOSITION),
         ),
         (
             r"P(l) == l /\ ((l /\ x' = 0) \cdot (x = 0))",
             r#"x = 0 /\ P(PrintT("hit"))"#,
             Pass(once),
-            EFFECTFUL_COMPOSITION,
+            Some(INIT_COMPOSITION),
         ),
         (
             r"P(l) == LET g == l IN g = TRUE /\ g /\ x = 0",
             hit,
             Pass(once),
-            EFFECTFUL_ARGUMENT,
+            None,
         ),
-        (
-            r"P(l) == l /\ l /\ x = 0",
-            hit,
-            Pass(twice),
-            EFFECTFUL_ARGUMENT,
-        ),
+        (r"P(l) == l /\ l /\ x = 0", hit, Pass(twice), None),
         (
             "",
             r#"LET g == PrintT("hit") IN g = TRUE /\ g /\ x = 0"#,
             Pass(twice),
-            "unsupported effect: the LET definition g has effects",
+            None,
         ),
         (
             r"Q(l) == l /\ x = 0
 P(l) == l = TRUE /\ Q(l)",
             hit,
             Pass(once),
-            EFFECTFUL_ARGUMENT,
+            None,
         ),
         (
             r"P(l) == ~l \/ (l /\ x = 0)",
             hit,
             Pass(once),
-            EFFECTFUL_ARGUMENT,
+            Some("unsupported feature: an action argument evaluated as a value on only some paths"),
         ),
         (
             r"P(l) == IF l THEN l /\ x = 0 ELSE FALSE",
             hit,
             Pass(once),
-            EFFECTFUL_ARGUMENT,
+            None,
         ),
         (
             r"P(l) == l = TRUE /\ l /\ x' = x",
             r#"x = 0 /\ ENABLED P(PrintT("hit"))"#,
             Pass(twice),
-            "unsupported feature: an ENABLED outside a predicate over a stored state",
+            Some(INIT_ENABLED),
         ),
     ] {
         let tla = format!(
@@ -1076,7 +1066,7 @@ Inv == x < 5",
             &[0, 1, 2, 3, 4, 5][..],
             (6, 6, 6),
             None,
-            "unsupported effect: the compilation is granted no effects",
+            None,
         ),
         (
             r#"P(l) == l = TRUE /\ ((x' = x) \cdot (l /\ x' = 1))
@@ -1086,7 +1076,7 @@ Inv == x < 1"#,
             &[0, 1][..],
             (2, 3, 2),
             Some((2, 2, 2)),
-            EFFECTFUL_COMPOSITION,
+            None,
         ),
     ] {
         let tla = format!("---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\n{body}\n====\n");
@@ -1100,12 +1090,12 @@ Inv == x < 1"#,
             for b in EVERY_BACKEND.into_iter().chain(["auto"]) {
                 let (code, v) = crate::support::check(&spec, &conf, b, &extra);
                 let at = format!("{body} {b} {args:?}");
-                if forced(b) {
-                    let why = if args == simulation {
-                        INTERPRETED_WALK
-                    } else {
-                        decline
-                    };
+                let declined = if args == simulation {
+                    Some(INTERPRETED_WALK)
+                } else {
+                    decline
+                };
+                if let Some(why) = declined.filter(|_| forced(b)) {
                     audit::assert_declined(&at, code, &v, Stop::Generation(why));
                 } else if args == simulation {
                     assert_eq!(code, Some(12), "{at}: {v}");
@@ -1124,12 +1114,7 @@ Inv == x < 1"#,
                         // composition instead counts only its final successor
                         let Some(counts) = dfid else {
                             let reason = "DFID Init replay: TLC cannot access worker registers before the DFID worker starts";
-                            let why = if b == "interp" {
-                                Stop::Runner(reason)
-                            } else {
-                                Stop::Generation(reason)
-                            };
-                            audit::assert_declined(&at, code, &v, why);
+                            audit::assert_declined(&at, code, &v, Stop::Runner(reason));
                             continue;
                         };
                         counts
@@ -1281,7 +1266,7 @@ fn init_evaluates_action_operators_as_guards() {
         let tla = format!(
             "---- MODULE M ----\nEXTENDS TLC, Integers\nVARIABLES {vars}\nInit == {init}\nNext == UNCHANGED <<{vars}>>\n====\n"
         );
-        check_init_modes(&tla, cfg, want, decline, decline);
+        check_init_modes(&tla, cfg, want, Some(decline), decline);
     }
     let compose = r"---- MODULE M ----
 EXTENDS TLC, Integers
@@ -1290,7 +1275,7 @@ Init == ((x' = 1) \cdot (x = 1)) /\ x = 0
 Next == UNCHANGED x
 ====";
     let decline = "unsupported feature: no state the search generates gives variable x a value";
-    check_init_modes(compose, cfg, Pass(&[]), decline, decline);
+    check_init_modes(compose, cfg, Pass(&[]), Some(decline), decline);
 }
 
 /// A value read under ENABLED keeps Enabled when primed. The witness
@@ -1312,7 +1297,13 @@ fn enabled_distinguishes_an_unchanged_guard_from_a_witness_step() {
         let tla = format!(
             "---- MODULE M ----\nEXTENDS TLC, Integers\nVARIABLE x\nInit == x = 0 /\\ ENABLED ({action})\nNext == UNCHANGED x\n====\n"
         );
-        check_init_modes(&tla, cfg, InitResult::Error(message), decline, decline);
+        check_init_modes(
+            &tla,
+            cfg,
+            InitResult::Error(message),
+            Some(decline),
+            decline,
+        );
     }
 }
 
@@ -1338,7 +1329,7 @@ Init == UNCHANGED <<TLCSet(1, TLCGet(1) + 1) /\ TLCGet(1) = 1, Assert(FALSE, "bo
         let tla = format!(
             "---- MODULE M ----\nEXTENDS TLC, Integers\nVARIABLE x\n{body}\nNext == UNCHANGED x\n====\n"
         );
-        check_init_modes(&tla, cfg, want, decline, INTERPRETED_WALK);
+        check_init_modes(&tla, cfg, want, Some(decline), INTERPRETED_WALK);
     }
 }
 
@@ -1354,7 +1345,9 @@ enum InitResult {
     WorkerError(&'static str),
 }
 
-fn check_init_control(tla: &str, want: InitResult, decline: &'static str) {
+/// Asserts `want` of every backend, and of a compiled one asked for by name either that or
+/// `decline`, why it refuses the spec
+fn check_init_control(tla: &str, want: InitResult, decline: Option<&'static str>) {
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
     check_init_modes(tla, cfg, want, decline, INTERPRETED_WALK);
 }
@@ -1363,7 +1356,7 @@ fn check_init_modes(
     tla: &str,
     cfg: &str,
     want: InitResult,
-    decline: &'static str,
+    decline: Option<&'static str>,
     simulation_decline: &'static str,
 ) {
     use InitResult::{Empty, Error, Pass, ViolatesAt, WorkerError, WorkerRegister};
@@ -1395,12 +1388,12 @@ fn check_init_modes(
                 }
                 continue;
             }
-            if forced(b) {
-                let why = if args == simulation {
-                    simulation_decline
-                } else {
-                    decline
-                };
+            let declined = if args == simulation {
+                Some(simulation_decline)
+            } else {
+                decline
+            };
+            if let Some(why) = declined.filter(|_| forced(b)) {
                 audit::assert_declined(&at, code, &v, Stop::Generation(why));
                 assert_eq!(v["error"]["message"], why, "{at}: {v}");
                 continue;
@@ -1921,9 +1914,7 @@ fn a_specification_temporal_conjunct_is_evaluated_only_with_a_tableau() {
 /// TLC computes a definition without parameters once at startup unless it reads the checker's
 /// state, as `TLCGet` does: then at each use. A declared constant named `Trace`, without
 /// TLCExt, is the cfg's value and no such operator. TLC 2026.11.28 prints once for the
-/// constant and once per distinct state for `TLCGet`. The constant prints once at startup, so
-/// every storage mode checks it, while the compiled searches fix no order for the level's reads
-/// and decline the `TLCGet` model
+/// constant and once per distinct state for `TLCGet`, in every storage mode
 #[test]
 fn a_constant_named_like_a_state_reading_operator_stays_constant() {
     let head = "---- MODULE M ----\nEXTENDS Integers, TLC\nVARIABLES x\n";
@@ -1943,19 +1934,9 @@ fn a_constant_named_like_a_state_reading_operator_stays_constant() {
             );
         }
         for (at, (code, v)) in check_modes(&level, cfg, &[], b) {
-            let at = format!("level {at}");
-            if forced(b) {
-                audit::assert_declined(
-                    &at,
-                    code,
-                    &v,
-                    Stop::Generation(r#"unsupported effect: the named TLC register "level""#),
-                );
-                continue;
-            }
             Answer::new(0, (3, 6, 1))
                 .prints(&["<<\"D\", 1>>", "<<\"D\", 1>>", "<<\"D\", 1>>"])
-                .assert(&at, code, &v);
+                .assert(&format!("level {at}"), code, &v);
         }
     }
 }

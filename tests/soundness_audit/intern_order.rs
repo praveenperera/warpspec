@@ -197,49 +197,38 @@ Inv == x # \"{\\\"alpha\\\":1,\\\"zeta\\\":2}\"
 ",
     );
     check_every_mode(dir.path(), "FreshJsonMiss", &miss, cfg, |at, code, v| {
-        if forced_run(at) {
-            Decline::JavaMethod("Json!ToJson").assert(at, code, v);
-            return;
-        }
         Answer::initial(12, &["x = \"{\\\"alpha\\\":1,\\\"zeta\\\":2}\""]).assert(at, code, v);
         assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
     });
     // each holds in TLC: 2 states generated, 1 distinct, depth 1
-    let json = Decline::JavaMethod("Json!ToJson");
-    for (name, why, init, expect) in [
+    for (name, init, expect) in [
         (
             "FreshJson",
-            json,
             "ToJson([alpha |-> 1, zeta |-> 2])",
             "\"{\\\"alpha\\\":1,\\\"zeta\\\":2}\"",
         ),
         (
             "FreshString",
-            Decline::ToString,
             "ToString([alpha |-> 1, zeta |-> 2])",
             "\"[alpha |-> 1, zeta |-> 2]\"",
         ),
         (
             "FreshObject",
-            Decline::JavaMethod("Json!ToJsonObject"),
             "ToJsonObject([alpha |-> 1, zeta |-> 2])",
             "\"{\\\"alpha\\\":1,\\\"zeta\\\":2}\"",
         ),
         (
             "NormalizedJson",
-            json,
             "ToJson(R)",
             "\"{\\\"zeta\\\":2,\\\"alpha\\\":1}\"",
         ),
         (
             "FreshOperator",
-            Decline::ToString,
             "ToString(Mk(1))",
             "\"[alpha |-> 1, zeta |-> 2]\"",
         ),
         (
             "FreshNested",
-            json,
             "ToJson(<<[alpha |-> 1, zeta |-> 2], R, [n |-> [alpha |-> 1, zeta |-> 2]]>>)",
             "\"[{\\\"alpha\\\":1,\\\"zeta\\\":2},{\\\"zeta\\\":2,\\\"alpha\\\":1},{\\\"n\\\":{\\\"alpha\\\":1,\\\"zeta\\\":2}}]\"",
         ),
@@ -249,10 +238,6 @@ Inv == x # \"{\\\"alpha\\\":1,\\\"zeta\\\":2}\"
             &format!("VARIABLE x\nInit == x = {init}\nNext == UNCHANGED x\nInv == x = {expect}\n"),
         );
         check_every_mode(dir.path(), name, &tla, cfg, |at, code, v| {
-            if forced_run(at) {
-                why.assert(at, code, v);
-                return;
-            }
             Answer::new(0, (1, 2, 1)).assert(at, code, v);
         });
     }
@@ -293,7 +278,7 @@ Inv == x = \"[alpha |-> 1, zeta |-> 2]\"
             // tier-0 interpreter preserves TLC's written record order and matches TLC directly
             Answer::new(0, (1, 2, 1)).assert(at, code, v);
         } else {
-            Decline::ToString.assert(at, code, v);
+            Decline::HeldRecord.assert(at, code, v);
         }
     });
 }
@@ -1024,14 +1009,9 @@ fn a_replaced_definition_computes_its_replacement_at_each_use() {
         let tla = format!("---- MODULE {name} ----\n{head}{f}\n{prints_of}{rest}====\n");
         let cfg = format!("CONSTANT F <- G\nINIT Init\nNEXT Next\n{cfg}CHECK_DEADLOCK FALSE\n");
         check_every_mode(dir.path(), name, &tla, &cfg, |at, code, v| {
-            if !forced_run(at) {
-                Answer::new(0, (distinct, generated, 1))
-                    .prints(printed)
-                    .assert(at, code, v);
-            } else {
-                // startup prints as it computes the definitions, before the search is compiled
-                Decline::Effects.assert_after(at, code, v, &["\"G\"", "\"H\""]);
-            }
+            Answer::new(0, (distinct, generated, 1))
+                .prints(printed)
+                .assert(at, code, v);
         });
     }
 }

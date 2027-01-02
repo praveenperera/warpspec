@@ -13,7 +13,7 @@ use warpspec_gen::pipeline::{
     lower::LowerError,
     types::{GenerationLimit, LimitSource},
 };
-use warpspec_interp::{LiveEffects, ReadyRun, Stop};
+use warpspec_interp::{LiveEffects, PrintLog, ReadyRun, Stop};
 
 type Outcome = Result<Completion, Stop>;
 
@@ -351,7 +351,9 @@ pub(super) fn claim_decline(
 ) -> Result<Fallback, Stop> {
     let (kind, why) = match reason {
         ClaimStop::Internal { message } => return Err(Stop::Fault(message.as_str().into())),
-        ClaimStop::Capacity { limit } => return Err(output.capacity_stop(*limit)),
+        ClaimStop::Capacity { limit } => {
+            return Err(output.capacity_stop(*limit, || Stop::TableFull(PrintLog::default())));
+        }
         ClaimStop::Refusal {
             reason,
             trap,

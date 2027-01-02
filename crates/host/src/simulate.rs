@@ -468,7 +468,7 @@ fn walk<P: Spec>(plan: Plan<'_>, id: u64, block: u64, stop: &AtomicU64, tally: &
         let cur = *path.last().expect("a behavior starts with its initial state");
         ex.expand(&cur);
         // TLC's level of `cur`, which Init's states start at 1
-        crate::rt::set_thread_level(Some(path.len() as u64));
+        crate::rt::set_level(path.len() as u64);
         if writes {
             regs.push(crate::rt::snapshot());
         }
@@ -972,7 +972,7 @@ fn run_with_mode<P: Spec>(args: &GenArgs, threads: usize, sim: &SimArgs, generat
     };
 
     let mode = if generate { CheckMode::Generate } else { CheckMode::Simulate };
-    crate::rt::set_thread_level(Some(0));
+    crate::rt::set_level(0);
     let item_end = |item: crate::init_order::Item| match item {
         crate::init_order::Item::Kept(i) => (vec![P::init()[i]], End::Kept),
         crate::init_order::Item::Pruned(j) => (Vec::new(), End::PrunedInit(j)),
@@ -1059,7 +1059,6 @@ fn ends_pruned_at<P: Spec>(mut path: trace::Path<P::St>, code: u32, ord: usize) 
     let writes = crate::generated::writes_registers::<P>();
     let was = crate::rt::mute(if writes { crate::rt::Mute::Prints } else { crate::rt::Mute::All });
     // the saved expansion records this level, which a stale thread level would replace
-    crate::rt::set_thread_level(None);
     crate::rt::set_level(path.states.len() as u64);
     crate::rt::expand_begin();
     P::traced_pruned(last, &mut |k, c, it| {

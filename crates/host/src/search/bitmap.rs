@@ -18,7 +18,6 @@ use warpspec_abi::search_counts::{BfsFrontier, ExpansionDelta, InitPrefix, Visit
 use warpspec_store::dense::{AtomicBitmap, Insert};
 
 use super::pool::Pool;
-use super::route::Quiet;
 use super::span::Checks;
 use crate::Storage;
 use crate::check_order::eval_action_props;
@@ -248,7 +247,6 @@ pub(super) fn run<P: Spec>(
     seeded_next_level: Vec<P::St>,
     mut fanout: usize,
     checks: Checks,
-    _: Quiet,
 ) -> Result<Option<FastTotals>> {
     let workers = pool.workers().get();
     let has_invariants = !P::meta().invariant_names.is_empty();

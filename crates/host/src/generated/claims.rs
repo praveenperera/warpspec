@@ -70,6 +70,7 @@ impl WithModel for ClaimSearch<'_> {
             bail!("request does not identify the installed model");
         }
         let mut seen = Discoveries::<P>::new(self.storage)?;
+        let _effects = crate::rt::Ending::guard();
         let outcome = match RouteRefusal::of::<P>() {
             Some(RouteRefusal(why)) => claim_refusal(why, Progress::BeforeInit),
             None => crate::search::run::<P>(&mut seen, request, self.storage)?,
@@ -108,23 +109,21 @@ impl WithModel for ClaimSearch<'_> {
         if let Some(dispatch) = seen.dispatch {
             claim = claim.with_dispatch(dispatch);
         }
-        if matches!(claim.outcome(), SearchExit::Stopped(_)) {
+        let stopped = matches!(claim.outcome(), SearchExit::Stopped(_));
+        if stopped && !claim.ran_out() {
             return HostExit::admit(claim, Registers::Unavailable {}, SeenStates::Unavailable {})?
                 .with_state(arena, None).with_walk_fault(seen.walk_fault);
         }
         // the search records the index it ended with wherever it opened a checkpoint
         let checkpoint = seen.checkpoint.as_ref().zip(seen.index).map(|(ck, index)| ck.summary(index));
-        if matches!(claim.outcome(), SearchExit::Bfs(BfsExit::Paused(_))) {
-            return Ok(HostExit::admit(claim, Registers::Unavailable {}, SeenStates::Unavailable {})?
+        let registers = match crate::rt::finish() {
+            Some(effects) if meta.runtime.is_some() => Registers::Recorded(effects),
+            Some(_) | None => Registers::Unchanged {},
+        };
+        if stopped || matches!(claim.outcome(), SearchExit::Bfs(BfsExit::Paused(_))) {
+            return Ok(HostExit::admit(claim, registers, SeenStates::Unavailable {})?
                 .with_state(arena, checkpoint));
         }
-        let registers = if meta.runtime.is_some() {
-            Registers::Recorded {
-                entries: crate::rt::snapshot().into_iter().collect(),
-            }
-        } else {
-            Registers::Unchanged {}
-        };
         let index = seen.index;
         let liveness = seen.liveness.take();
         let states = if matches!(claim.outcome(), SearchExit::Simulate(_)) {

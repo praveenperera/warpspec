@@ -45,6 +45,7 @@ use warpspec_tableau::gba::Untested;
 use warpspec_tableau::product::{Literal, Site};
 use warpspec_tableau::tlc_graph::TlcGraph;
 
+use super::WalkedStates;
 use super::ahead::{ReadAhead, ReadPlan, StepRow};
 use super::formula::{Atom, Plan};
 use super::labels::EdgeLabels;
@@ -206,9 +207,12 @@ impl<'p> Recorder<'p> {
         }
     }
 
-    /// TLC evaluates each implied temporal again to name the violated properties
-    pub(super) fn replay_properties(&self, m: &Machine<'p>, path: &[u32], cycle: usize) -> R<()> {
-        self.plan.attribute(m, &self.states, path, cycle)
+    /// The states a counterexample of this graph walks, by their numbers here
+    pub(crate) fn walked(&self) -> WalkedStates<'_, 'p> {
+        WalkedStates {
+            plan: &self.plan,
+            states: &self.states,
+        }
     }
 
     fn target(&self, ei: usize) -> &List<Value> {

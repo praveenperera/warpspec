@@ -3797,7 +3797,7 @@ fn tlc_on(backend: &str, dir: &Path, args: &[&str]) -> Output {
 fn assert_walk_declined(out: &Output, args: &[&str]) {
     let text = stdout(out);
     let reason =
-        "this walk requires the interpreter for TLC runtime operations, properties or seeded draws";
+        "this walk requires the interpreter for random or host values, properties or seeded draws";
     assert_eq!(out.status.code(), Some(1), "{text}");
     if args.contains(&"-tool") {
         let f = frames(&text);
@@ -5117,7 +5117,7 @@ fn dfid_starts_each_level_before_its_prints() {
     ] {
         for form in [&[][..], &["-tool"]] {
             let args = [&["-config", cfg, "-dfid", depth], form, &["Levels"]].concat();
-            for backend in ["interp", "auto"] {
+            for backend in BACKENDS.into_iter().chain(["interp", "auto"]) {
                 let out = tlc_on(backend, work.path(), &args);
                 let text = stdout(&out);
                 assert_eq!(
@@ -5126,16 +5126,6 @@ fn dfid_starts_each_level_before_its_prints() {
                     "{args:?} on {backend}: {text}"
                 );
                 assert_eq!(shown(&text), want, "{args:?} on {backend}: {text}");
-            }
-            for backend in BACKENDS {
-                let out = tlc_on(backend, work.path(), &args);
-                let text = stdout(&out);
-                assert_eq!(out.status.code(), Some(1), "{args:?} on {backend}: {text}");
-                assert!(
-                    text.contains("unsupported effect: the compilation is granted no effects"),
-                    "{args:?} on {backend}: {text}"
-                );
-                assert!(shown(&text).is_empty(), "{args:?} on {backend}: {text}");
             }
         }
     }
@@ -7374,7 +7364,9 @@ fn max_set_size_reaches_every_listing_and_leaves_intervals_walkable() {
         (
             "crates/interp/tests/specs/StringProductBound",
             75,
-            Some("unsupported feature: the operator ToString"),
+            Some(
+                "unsupported feature: a print of a set so large that TLC may write it as an expression",
+            ),
             invariant,
         ),
         // TLC fingerprints the product only after it has counted the initial state
@@ -7597,7 +7589,7 @@ fn the_install_path_is_not_known() {
         let (code, text) = one_worker(backend, "InstallPossible", &["-fp", "0", "-seed", "1"]);
         assert_eq!(code, Some(1), "{backend}: {text}");
         assert!(
-            text.contains("Error: TLCGet(\"config\").install, a field of the run's settings the interpreter does not report"),
+            text.contains("Error: TLCGet(\"config\").install, a field of the run's settings warpspec does not report"),
             "{backend}: {text}"
         );
     }

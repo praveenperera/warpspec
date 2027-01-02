@@ -34,6 +34,8 @@ pub(crate) enum Item<'a> {
     /// The start of a trace
     Behavior(Behavior),
     Row(TraceRow<'a>),
+    /// The states the search found where TLC's printer shows none
+    Unprinted(Vec<TraceRow<'a>>),
     Ending(TraceEnding<'a>),
     /// The initial states are done
     InitDone(InitCount),
@@ -100,6 +102,8 @@ pub(crate) enum Interruption<'a> {
     Raised(&'a TlcError),
     TooManyNextStates,
     MissingState,
+    /// Init did not give the counterexample's initial state again
+    MissingInitialState,
 }
 
 /// What a check says besides its prints, its trace and its counts
@@ -372,10 +376,14 @@ impl LiveTranscript {
         printed(self.rest(transcript))
     }
 
+    /// How many prints it showed, which are the ones startup made
+    pub(crate) fn prints(self) -> usize {
+        self.shown.map_or(0, |(_, prints)| prints)
+    }
+
     /// The prints of a stop still to show, whose first are the ones startup made
     pub(crate) fn rest_of_stop<'a>(self, stop: &StopTranscript<'a>) -> Vec<&'a Vec<String>> {
-        let shown = self.shown.map_or(0, |(_, prints)| prints);
-        stop.prints().skip(shown).collect()
+        stop.prints().skip(self.prints()).collect()
     }
 }
 
@@ -983,12 +991,26 @@ impl<'a> Builder<'a> {
                         {
                             Interruption::TooManyNextStates
                         }
+                        Some(r)
+                            if let TraceRecoveryOutcome::FailedLikeTlc(f) = r.decided.outcome()
+                                && f.kind() == RecoveryFailureKind::NoMatchingInitialState =>
+                        {
+                            Interruption::MissingInitialState
+                        }
                         _ => Interruption::MissingState,
                     };
                     self.message(Message::Unrecovered(met));
                     // TLC prints no state past the one it could not rebuild, though the trace the
                     // search found may hold more
-                    rows.by_ref().for_each(drop);
+                    let unprinted = rows.by_ref();
+                    match met {
+                        Interruption::MissingInitialState => {
+                            self.items.push(Item::Unprinted(unprinted.collect()));
+                        }
+                        Interruption::Raised(_)
+                        | Interruption::TooManyNextStates
+                        | Interruption::MissingState => unprinted.for_each(drop),
+                    }
                 }
                 OutputEvent::Checking => {
                     self.checks_at.get_or_insert(self.items.len());

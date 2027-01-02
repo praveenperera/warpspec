@@ -28,7 +28,7 @@ impl<'a> Spec<'a> {
         binds: &'a [Bind],
         body: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         e: &'a Expr,
     ) -> R<CoreVal> {
         let id = Some(e.id());
@@ -103,7 +103,7 @@ impl<'a> Spec<'a> {
         (binds, domains): (&'a [Bind], Vec<Domain>),
         body: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let (plan, members) = self.plan(domains);
@@ -125,7 +125,7 @@ impl<'a> Spec<'a> {
         b: &'a Bind,
         body: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         e: &'a Expr,
     ) -> R<CoreVal> {
         let id = Some(e.id());
@@ -136,7 +136,7 @@ impl<'a> Spec<'a> {
         // CHOOSE requests normalized enumeration. Unlike direct assignment it
         // forces a lazy product (or its filtered output) before the first test.
         let domain = if let ExprKind::SetFilter(bind, pred) = &b.set.kind
-            && !self.facts.effects.at(b.set.id()).any()
+            && !self.effects_of(&b.set, env).any()
             && let Some(rows) = self.product_filter(bind, pred, env, st)?
         {
             self.check_listed(rows.len() as u64, id)?;
@@ -217,7 +217,7 @@ impl<'a> Spec<'a> {
         b: &'a Bind,
         p: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         e: &'a Expr,
     ) -> R<CoreVal> {
         let computed = self.form(st, &b.set, env).reduces() == Some(true);

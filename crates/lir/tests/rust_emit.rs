@@ -610,7 +610,7 @@ fn emitted_rust_host_arena_visitor_and_features() {
             "tok",
             StagedVal::host(
                 HostFn::PrBegin,
-                vec![StagedVal::bool(true), StagedVal::u64(1)],
+                vec![StagedVal::bool(true), StagedVal::u64(1), StagedVal::u64(0)],
             )?,
         )?;
         let tok2 = b.let_val(
@@ -675,7 +675,7 @@ fn emitted_rust_host_arena_visitor_and_features() {
         r#"#![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unused_comparisons)]
 mod rt {{
     pub fn level() -> i64 {{ 7 }}
-    pub fn pr_begin(_on: bool, fx: u64) -> u64 {{ fx + 10 }}
+    pub fn pr_begin(_on: bool, fx: u64, at: u64) -> u64 {{ fx + at + 10 }}
     pub fn pr_int(tok: u64, _on: bool, v: i64) -> u64 {{ tok.wrapping_add(v as u64) }}
     pub fn pr_end(tok: u64, _on: bool) -> u64 {{ tok }}
 }}

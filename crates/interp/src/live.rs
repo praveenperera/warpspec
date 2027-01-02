@@ -42,9 +42,8 @@ use warpspec_tableau::Tf;
 pub(crate) use formula::{Atom, Plan, PlanError};
 pub(crate) use graph::{Recorder, settled};
 
-/// TLC's recovery of a counterexample's states under a VIEW, over the states it meets, each
-/// numbered once met
-pub(crate) trait Replay {
+/// TLC's recovery of a counterexample's states, one step at a time
+pub(crate) trait RecoverSteps {
     /// Recover the trace's state in node `to` as TLC does, running Init again where `from`
     /// is None, and otherwise Next from state `from` at depth `level`, the depth of the state
     /// it steps to less one
@@ -52,6 +51,11 @@ pub(crate) trait Replay {
     /// Recover the action on the final non-stuttering step after naming the properties, from
     /// the lasso's last state `from` at depth `level`
     fn close_cycle(&self, from: &List<Value>, to: u32, level: u64) -> R<()>;
+}
+
+/// TLC's recovery of a counterexample's states under a VIEW, over the states it meets, each
+/// numbered once met
+pub(crate) trait Replay: RecoverSteps {
     /// The number of state `s`, which it is given if it has none yet
     fn number(&self, s: &List<Value>) -> R<u32>;
     /// The state numbered `n`
@@ -73,18 +77,26 @@ pub(crate) struct Violation {
     pub(crate) states: LassoStates,
     /// The graph's states the lasso walks, stem first, where the graph keeps TLC's schedule
     /// and TLC's recovery of the lasso runs Init and Next again
-    walk: Option<Vec<u32>>,
+    pub(crate) walk: Option<Vec<u32>>,
+}
+
+/// The states a counterexample's walk names by their place, and the plan whose checks TLC
+/// evaluates on them
+#[derive(Clone, Copy)]
+pub(crate) struct WalkedStates<'a, 'p> {
+    pub(crate) plan: &'a Plan<'p>,
+    pub(crate) states: &'a [List<Value>],
 }
 
 impl Violation {
-    /// TLC's liveness printer over the lasso: its recovery through `replay` where the graph
-    /// `g` keeps TLC's schedule, the ALIAS rows and the POSTCONDITIONs of `finalizers` with
+    /// TLC's liveness printer over the lasso: its recovery through `replay` where the search of
+    /// `walked` keeps TLC's schedule, the ALIAS rows and the POSTCONDITIONs of `finalizers` with
     /// the search's `counts`, all in TLC's order. Nothing is finalized with no `finalizers`
     pub(crate) fn print<'p>(
         &self,
         m: &Machine<'p>,
-        g: &Recorder<'p>,
-        replay: &dyn Replay,
+        walked: WalkedStates<'_, 'p>,
+        replay: &dyn RecoverSteps,
         finalizers: Option<&Finalizers>,
         counts: SearchCounts,
     ) -> R<Option<Finalized>> {
@@ -104,11 +116,11 @@ impl Violation {
             reported: true,
             close: Some(&closing),
         };
-        let mut walked;
+        let mut again;
         let recovery: &mut dyn LivenessRecovery = match &self.walk {
             Some(walk) => {
-                walked = WalkReplay::lasso(m, g, replay, walk, *stem);
-                &mut walked
+                again = WalkReplay::lasso(m, walked, replay, walk, *stem);
+                &mut again
             }
             None => &mut Unreplayed,
         };
@@ -127,13 +139,13 @@ impl Violation {
     }
 }
 
-/// The recovery TLC's liveness printer runs over the graph's states `walk`: each state again
+/// The recovery TLC's liveness printer runs over the states `walk` names: each state again
 /// by Init or by Next from the one before it, then, over a lasso, the naming of the property
 /// and the closing step
 pub(crate) struct WalkReplay<'a, 'p> {
     m: &'a Machine<'p>,
-    g: &'a Recorder<'p>,
-    replay: &'a dyn Replay,
+    walked: WalkedStates<'a, 'p>,
+    replay: &'a dyn RecoverSteps,
     walk: &'a [u32],
     /// How many states come before the cycle, none for a safety-temporal violation's trace
     stem: Option<usize>,
@@ -144,14 +156,14 @@ impl<'a, 'p> WalkReplay<'a, 'p> {
     /// Over the lasso `walk`, whose first `stem` states come before the cycle
     fn lasso(
         m: &'a Machine<'p>,
-        g: &'a Recorder<'p>,
-        replay: &'a dyn Replay,
+        walked: WalkedStates<'a, 'p>,
+        replay: &'a dyn RecoverSteps,
         walk: &'a [u32],
         stem: usize,
     ) -> Self {
         WalkReplay {
             m,
-            g,
+            walked,
             replay,
             walk,
             stem: Some(stem),
@@ -164,13 +176,13 @@ impl<'a, 'p> WalkReplay<'a, 'p> {
     /// refuses a property that reaches a runtime operator there
     pub(crate) fn safety(
         m: &'a Machine<'p>,
-        g: &'a Recorder<'p>,
-        replay: &'a dyn Replay,
+        walked: WalkedStates<'a, 'p>,
+        replay: &'a dyn RecoverSteps,
         walk: &'a [u32],
     ) -> Self {
         WalkReplay {
             m,
-            g,
+            walked,
             replay,
             walk,
             stem: None,
@@ -205,7 +217,10 @@ impl LivenessRecovery for WalkReplay<'_, '_> {
 
     fn name(&mut self, safety_prefix: bool) -> R<()> {
         match (self.stem, safety_prefix) {
-            (Some(stem), false) => self.g.replay_properties(self.m, self.walk, stem),
+            (Some(stem), false) => {
+                let WalkedStates { plan, states } = self.walked;
+                plan.attribute(self.m, states, self.walk, stem)
+            }
             (None, true) => Ok(()),
             (Some(_), true) | (None, false) => Err(Fault::unsupported(
                 "naming a property over a trace of another shape",

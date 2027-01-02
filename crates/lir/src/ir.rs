@@ -398,13 +398,14 @@ impl Intrinsic {
 pub enum HostFn {
     /// `level() -> i64`: the TLC level of the state being expanded
     Level,
-    /// `reg_has(fx: u64, i: i64) -> bool`: whether register `i` is set, read once per expansion for a nonzero `fx`
+    /// `reg_has(fx: u64, at: u64, i: i64) -> bool`: whether register `i` is set, read once per
+    /// expansion for a nonzero `fx` and its place `at` in the loops around it
     RegHas,
-    /// `reg_get(fx: u64, i: i64) -> i64`
+    /// `reg_get(fx: u64, at: u64, i: i64) -> i64`
     RegGet,
-    /// `reg_set(on: bool, fx: u64, i: i64, v: i64) -> u64`
+    /// `reg_set(on: bool, fx: u64, at: u64, i: i64, v: i64) -> u64`
     RegSet,
-    /// `pr_begin(on: bool, fx: u64) -> u64`: starts a print, returning its token
+    /// `pr_begin(on: bool, fx: u64, at: u64) -> u64`: starts a print, returning its token
     PrBegin,
     /// `pr_text(tok: u64, on: bool, word: u64, n: u32) -> u64`: the first `n` bytes of `word`,
     /// little-endian
@@ -587,13 +588,20 @@ pub enum ArenaFn {
     FunOfVec,
     /// `is_a_bag(x: u32) -> (bool, bool)`
     IsABag,
+    /// `text(x: u32) -> (u32, bool)`: the string TLC writes `x` as
+    Text,
+    /// `text_len(x: u32) -> (i64, bool)`: the bytes in what TLC writes `x` as
+    TextLen,
+    /// `text_word(x: u32, i: u64) -> u64`: bytes `8 * i` up to `8 * i + 8` of what TLC writes
+    /// `x` as, the first the lowest, zero past its end
+    TextWord,
 }
 
 impl ArenaFn {
     /// Where a packed result holds its success flag
     pub const OK_BIT: u32 = 32;
 
-    pub const ALL: [ArenaFn; 44] = [
+    pub const ALL: [ArenaFn; 47] = [
         ArenaFn::Boolean,
         ArenaFn::Int,
         ArenaFn::Interval,
@@ -638,6 +646,9 @@ impl ArenaFn {
         ArenaFn::RecOfVec,
         ArenaFn::FunOfVec,
         ArenaFn::IsABag,
+        ArenaFn::Text,
+        ArenaFn::TextLen,
+        ArenaFn::TextWord,
     ];
 
     /// Its name after `gm::`: the generated model's own for the operations it calls by name,
@@ -688,6 +699,9 @@ impl ArenaFn {
             ArenaFn::RecOfVec => "rec_of_vec",
             ArenaFn::FunOfVec => "fun_of_vec",
             ArenaFn::IsABag => "is_a_bag",
+            ArenaFn::Text => "text",
+            ArenaFn::TextLen => "text_len",
+            ArenaFn::TextWord => "text_word",
         }
     }
 
@@ -705,7 +719,7 @@ impl ArenaFn {
             ArenaFn::Boolean => (vec![b], h),
             ArenaFn::Int => (vec![i], ok(h)),
             ArenaFn::Interval => (vec![i.clone(), i], ok(h)),
-            ArenaFn::GetInt | ArenaFn::Card | ArenaFn::Len => (vec![h], ok(i)),
+            ArenaFn::GetInt | ArenaFn::Card | ArenaFn::Len | ArenaFn::TextLen => (vec![h], ok(i)),
             ArenaFn::GetBool | ArenaFn::IsABag => (vec![h], ok(b)),
             ArenaFn::Eq | ArenaFn::Mem | ArenaFn::Subseteq => (vec![h.clone(), h], ok(b)),
             ArenaFn::MemLazy | ArenaFn::SubseteqLazy => (vec![h.clone(), h], ok(b)),
@@ -723,7 +737,8 @@ impl ArenaFn {
             | ArenaFn::Head
             | ArenaFn::Tail
             | ArenaFn::Range
-            | ArenaFn::Domain => (vec![h.clone()], ok(h)),
+            | ArenaFn::Domain
+            | ArenaFn::Text => (vec![h.clone()], ok(h)),
             ArenaFn::Subseq => (vec![h.clone(), i.clone(), i], ok(h)),
             ArenaFn::Except => (vec![h.clone(), h.clone(), h.clone()], ok(h)),
             ArenaFn::IsTuple => (vec![h, u], b),
@@ -732,6 +747,7 @@ impl ArenaFn {
             ArenaFn::SymLess => (vec![h.clone(), h], b),
             ArenaFn::Members | ArenaFn::Elems => (vec![h], slice),
             ArenaFn::At => (vec![h, u], Ty::Int(Int::U32)),
+            ArenaFn::TextWord => (vec![h, u.clone()], u),
             ArenaFn::VecNew => (vec![], u),
             ArenaFn::VecPush => (vec![u, h], Ty::Unit),
             ArenaFn::VecPush2 => (vec![u, h.clone(), h], Ty::Unit),
@@ -1083,6 +1099,52 @@ pub struct RecoveryEffects {
     pub init_reads: bool,
     /// Last visible effect number through each slot's TLC action, empty for a pure Next
     pub through: Vec<u32>,
+    /// Which checks of a state print, or read or write a register
+    pub checks: CheckUses,
+    /// What decides the states TLC expands again during the search, none where doing so shows
+    /// nothing
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revisits: Option<Revisits>,
+}
+
+/// Which checks of a state print, or read or write a register. A walk runs the constraints of a
+/// successor, then the invariants of one they prune, which TLC does in another order where it
+/// walks at random and only in part where it expands a state again
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckUses {
+    /// A CONSTRAINT or an ACTION_CONSTRAINT
+    pub constraints: bool,
+    pub invariants: bool,
+}
+
+/// What decides which expanded states TLC's temporal checks expand again
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Revisits {
+    /// Registers used only as counters, whose bumps give one value in every order
+    pub counters: Vec<i64>,
+    /// One for each of TLC's liveness solutions that has a tableau, in evaluation order
+    pub tableaux: Vec<Tableau>,
+}
+
+/// The particles of one of TLC's tableau graphs, the first `init` of them initial
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tableau {
+    pub init: usize,
+    /// Whether reaching an accepting particle violates a check
+    pub safety: bool,
+    pub particles: Vec<Particle>,
+}
+
+/// One particle of a [`Tableau`]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Particle {
+    /// The state literals it tests in order, `atom << 1 | positive`
+    pub literals: Vec<u32>,
+    /// Whether a constant FALSE follows the literals
+    pub blocked: bool,
+    /// The particles it may step to
+    pub next: Vec<u32>,
+    pub accepting: bool,
 }
 
 /// A stop message that cannot be mistaken for the host's empty no-error sentinel

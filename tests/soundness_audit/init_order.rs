@@ -14,17 +14,12 @@ use std::process::Command;
 
 use serde_json::{Value, json};
 
-use crate::evaluation_order::{Decline as CompiledDecline, assert_declined};
+use crate::evaluation_order::assert_declined;
 use crate::gen_error_class::{Answer, Decline, EVERY_BACKEND, forced};
 use crate::harness::{
     AUTO_COLD, SelectCpu, cache_dir, continued_stop, counts, json, repo, run, stdout,
 };
 use crate::support::{BACKENDS, arg, left_to_interpreter, stop_totals, write_spec};
-
-const CONTINUED_EFFECTS: CompiledDecline =
-    CompiledDecline::Generation("continued checks with properties or runtime effects");
-const SIMULATION_EFFECTS: CompiledDecline =
-    CompiledDecline::Generation("this walk requires the interpreter for TLC runtime operations");
 
 /// The exit code and report of checking `tla` on one worker on `backend` with `extra` flags
 fn check(
@@ -99,15 +94,11 @@ fn an_initial_invariant_error_stops_init_prints() {
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Bad\nCHECK_DEADLOCK FALSE\n";
     for b in EVERY_BACKEND {
         let (code, v) = check(dir.path(), "InitPrint", &tla, cfg, b, &[]);
-        if forced(b) {
-            Decline::Effects.assert(b, code, &v);
-            continue;
-        }
         Answer::new(75, (2, 2, 1))
             .prints(&[r#"<<"init", 0>>"#, r#"<<"init", 1>>"#])
             .assert(b, code, &v);
         assert!(v["trace"].is_null(), "{b}: {v}");
-        assert_eq!(v["stopped_bfs"]["queue"], 2, "{b}: {v}");
+        assert_eq!(crate::harness::closing(&v)["queue"], 2, "{b}: {v}");
         assert_eq!(v["error"]["kind"], "evaluation", "{b}: {v}");
         assert_eq!(v["error"]["invariant"], "Bad", "{b}: {v}");
     }
@@ -123,10 +114,6 @@ fn an_initial_violation_stops_init_prints() {
     let cfg = "INIT Init\nNEXT Next\nCONSTRAINT Small\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
     for b in EVERY_BACKEND {
         let (code, v) = check(dir.path(), "InitStopPrint", &tla, cfg, b, &[]);
-        if forced(b) {
-            Decline::Effects.assert(b, code, &v);
-            continue;
-        }
         Answer::initial(12, &["x = 2"])
             .prints(&[r#"<<"init", 0>>"#, r#"<<"init", 1>>"#, r#"<<"init", 2>>"#])
             .assert(b, code, &v);
@@ -134,9 +121,9 @@ fn an_initial_violation_stops_init_prints() {
     }
 }
 
-/// A search that requires compiled storage declines before Init can print
+/// Compact and spilled storage print what Init prints, in its order
 #[test]
-fn compact_and_spill_decline_before_init_prints() {
+fn compact_and_spill_print_init_as_tlc_does() {
     let dir = tempfile::tempdir().expect("temp dir");
     let spill = dir.path().join("spill");
     let spill = arg(&spill).to_string();
@@ -158,33 +145,52 @@ Next == UNCHANGED x
     for b in EVERY_BACKEND {
         let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
         let (code, v) = check(dir.path(), "InitOnly", only, cfg, b, &[]);
-        if forced(b) {
-            Decline::Effects.assert(b, code, &v);
-        } else {
-            Answer::new(0, (1, 2, 1))
-                .prints(&["\"init\""])
-                .assert(b, code, &v);
-        }
+        Answer::new(0, (1, 2, 1))
+            .prints(&["\"init\""])
+            .assert(b, code, &v);
         if b == "interp" {
             continue;
         }
         for mode in modes {
-            for (name, tla, cfg) in [
-                ("InitOnly", only, cfg),
-                ("InitStopPrint", stop.as_str(), stop_cfg),
-                ("InitInvPrint", inv.as_str(), inv_cfg),
+            for (name, tla, cfg, want) in [
+                (
+                    "InitOnly",
+                    only,
+                    cfg,
+                    Answer::new(0, (1, 2, 1)).prints(&["\"init\""]),
+                ),
+                (
+                    "InitStopPrint",
+                    stop.as_str(),
+                    stop_cfg,
+                    Answer::initial(12, &["x = 2"]).prints(&[
+                        r#"<<"init", 0>>"#,
+                        r#"<<"init", 1>>"#,
+                        r#"<<"init", 2>>"#,
+                    ]),
+                ),
+                (
+                    "InitInvPrint",
+                    inv.as_str(),
+                    inv_cfg,
+                    Answer::new(0, (2, 4, 1)).prints(&[
+                        r#"<<"init", 0>>"#,
+                        r#"<<"inv", 0>>"#,
+                        r#"<<"init", 1>>"#,
+                        r#"<<"inv", 1>>"#,
+                    ]),
+                ),
             ] {
                 let _ = std::fs::remove_dir_all(&spill);
                 let (code, v) = check(dir.path(), name, tla, cfg, b, mode);
-                Decline::Effects.assert(&format!("{name} {mode:?} {b}"), code, &v);
+                want.assert(&format!("{name} {mode:?} {b}"), code, &v);
             }
         }
     }
 }
 
 /// TLC checks each initial state's invariants before Init generates the next, so Init's
-/// prints and the invariant's interleave; 4 generated, 2 distinct, depth 1. The compiled
-/// searches decline the printed tuples
+/// prints and the invariant's interleave; 4 generated, 2 distinct, depth 1
 #[test]
 fn init_prints_interleave_with_initial_invariant_prints() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -198,10 +204,6 @@ fn init_prints_interleave_with_initial_invariant_prints() {
     ];
     for b in EVERY_BACKEND {
         let (code, v) = check(dir.path(), "InitInvPrint", &tla, cfg, b, &[]);
-        if forced(b) {
-            Decline::Effects.assert(b, code, &v);
-            continue;
-        }
         let answer = Answer::new(0, (2, 4, 1)).prints(&want);
         answer.assert(b, code, &v);
     }
@@ -699,16 +701,12 @@ Inv == x # 0
             b,
             &["--continue"],
         );
-        if forced(b) {
-            assert_declined(b, code, &v, CONTINUED_EFFECTS);
-        } else {
-            assert_eq!(code, Some(12), "{b}: {v}");
-            assert_eq!(counts(&v), (1, 4, 1), "{b}: {v}");
-            assert_eq!(v["violations"][0]["name"], "Inv", "{b}: {v}");
-            assert_eq!(v["violations"][0]["states"], 2, "{b}: {v}");
-            assert_eq!(xs(&v), vec![0], "{b}: {v}");
-            assert_eq!(prints(&v), vec!["\"second\""], "{b}: {v}");
-        }
+        assert_eq!(code, Some(12), "{b}: {v}");
+        assert_eq!(counts(&v), (1, 4, 1), "{b}: {v}");
+        assert_eq!(v["violations"][0]["name"], "Inv", "{b}: {v}");
+        assert_eq!(v["violations"][0]["states"], 2, "{b}: {v}");
+        assert_eq!(xs(&v), vec![0], "{b}: {v}");
+        assert_eq!(prints(&v), vec!["\"second\""], "{b}: {v}");
 
         let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
             .args([
@@ -727,18 +725,6 @@ Inv == x # 0
             .output()
             .expect("run warpspec tlc");
         let text = stdout(&out);
-        if forced(b) {
-            assert_eq!(out.status.code(), Some(1), "{b}: {text}");
-            assert!(
-                text.contains("continued checks with properties or runtime effects"),
-                "{text}"
-            );
-            assert!(
-                !text.contains("states generated") && !text.contains("\"second\""),
-                "{text}"
-            );
-            continue;
-        }
         assert_eq!(out.status.code(), Some(0), "{b} tlc:\n{text}");
         assert!(
             text.contains("4 states generated, 1 distinct states found, 0 states left on queue."),
@@ -838,10 +824,6 @@ Inv == PrintT(<<\"inv\", x>>)
             ("SimPrint", print_tla, print_cfg, vec!["<<\"inv\", 0>>"; 3]),
         ] {
             let (code, v) = check(dir.path(), name, tla, cfg, b, &sim);
-            if left_to_interpreter(name, (b, &sim), true, code, &v) {
-                assert_declined(b, code, &v, SIMULATION_EFFECTS);
-                continue;
-            }
             assert_eq!(code, Some(0), "{name} {b}: {v}");
             assert_eq!(v["result"], "ok", "{name} {b}: {v}");
             assert_eq!(v["simulation"]["states_generated"], 3, "{name} {b}: {v}");
@@ -875,12 +857,6 @@ B == x # 3
         // TLC repeats Next through x = 2 to print the trace, then through
         // the pruned violation at x = 3 while collecting the call stack
         let (code, v) = check(dir.path(), "FixedError", tla, cfg, b, &[]);
-        if forced(b) {
-            Decline::Effects.assert(b, code, &v);
-            let (code, v) = check(dir.path(), "FixedError", tla, cfg, b, &["--slots", "2"]);
-            Decline::Effects.assert(b, code, &v);
-            continue;
-        }
         assert_eq!(code, Some(76), "auto {b}: {v}");
         assert_eq!(v["error"]["kind"], "evaluation", "auto {b}: {v}");
         assert_eq!(v["error"]["invariant"], "A", "auto {b}: {v}");
@@ -903,8 +879,17 @@ B == x # 3
         assert_eq!(totals["distinct"], 3, "{v}");
         assert_eq!(totals["queue"], 1, "{v}");
 
-        // fixed --slots 2 stops on capacity instead of printing "three" or reporting B (exit 12)
-        let (code, v) = check(dir.path(), "FixedError", tla, cfg, b, &["--slots", "2"]);
+        // with --slots 2 a compiled search checks A on x = 2 before its table takes the state. The
+        // interpreter stops there, before it prints "three" or reports B (exit 12)
+        let (code, fixed) = check(dir.path(), "FixedError", tla, cfg, b, &["--slots", "2"]);
+        if b != "interp" {
+            assert_eq!(code, Some(76), "fixed {b}: {fixed}");
+            for part in ["error", "trace", "prints"] {
+                assert_eq!(fixed[part], v[part], "fixed {b}: {fixed}");
+            }
+            continue;
+        }
+        let v = fixed;
         assert_eq!(code, Some(1), "fixed {b}: {v}");
         assert_eq!(v["result"], "stopped", "fixed {b}: {v}");
         assert_eq!(v["error"]["kind"], "capacity", "fixed {b}: {v}");
@@ -934,15 +919,15 @@ Safe == x # 2
         "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANTS Write Safe\nCHECK_DEADLOCK FALSE\n";
     for b in EVERY_BACKEND {
         let (code, v) = check(dir.path(), "ConstraintWrongVerdict", tla, cfg, b, &[]);
-        if !forced(b) {
-            // the interpreter evaluates the CONSTRAINT on x = 1 after the invariants of x = 0
-            // wrote the register, as TLC does: TLC 2026.11.28 (-workers 1) prunes x = 1 and
-            // passes, 1 distinct of 3 generated, 2 of them initial
-            Answer::new(0, (1, 3, 1)).assert(b, code, &v);
-            assert_eq!(v["stats"]["init_generated"], 2, "{b}: {v}");
+        // the CONSTRAINT reads x = 1 after the invariants of x = 0 wrote the register: TLC
+        // 2026.11.28 (-workers 1) prunes x = 1 and passes, 1 distinct of 3 generated, 2 of
+        // them initial
+        if forced(b) {
+            Decline::InitReadsCheck.assert(b, code, &v);
             continue;
         }
-        Decline::Effects.assert(b, code, &v);
+        Answer::new(0, (1, 3, 1)).assert(b, code, &v);
+        assert_eq!(v["stats"]["init_generated"], 2, "{b}: {v}");
     }
 }
 
@@ -1159,10 +1144,6 @@ Inv == IF x = 0 THEN
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
     for b in EVERY_BACKEND {
         let (code, v) = check(dir.path(), "SimDuplicate", tla, cfg, b, &SIM_ONE);
-        if left_to_interpreter("SimDuplicate", (b, &SIM_ONE), true, code, &v) {
-            assert_declined(b, code, &v, SIMULATION_EFFECTS);
-            continue;
-        }
         assert_eq!(code, Some(12), "{b}: {v}");
         assert_eq!(v["violation"]["property"], "Inv", "{b}: {v}");
         assert_eq!(xs(&v), vec![0], "{b}: {v}");
@@ -1345,10 +1326,6 @@ Inv == PrintT(<<\"inv\", x>>) /\\ x \\in 0..10
     for b in EVERY_BACKEND {
         let extra = ["--continue", "--slots", "4"];
         let (code, v) = check(dir.path(), "ContinueFull", tla, cfg, b, &extra);
-        if forced(b) {
-            assert_declined(b, code, &v, CONTINUED_EFFECTS);
-            continue;
-        }
         assert_eq!(code, Some(1), "{b}: {v}");
         assert_eq!(v["error"]["kind"], "capacity", "{b}: {v}");
         assert_eq!(prints(&v), want, "{b}: {v}");
@@ -1455,15 +1432,6 @@ Next == UNCHANGED x
     for b in EVERY_BACKEND {
         for extra in [&["--slots", "4"][..], &["--continue", "--slots", "4"][..]] {
             let (code, v) = check(dir.path(), "PlainInitFullInv", inv_tla, inv_cfg, b, extra);
-            if forced(b) {
-                let why = if extra.contains(&"--continue") {
-                    CONTINUED_EFFECTS
-                } else {
-                    CompiledDecline::Effects
-                };
-                assert_declined(b, code, &v, why);
-                continue;
-            }
             assert_eq!(code, Some(1), "inv {b} {extra:?}: {v}");
             assert_eq!(v["error"]["kind"], "capacity", "inv {b} {extra:?}: {v}");
             assert_eq!(prints(&v), want, "inv {b} {extra:?}: {v}");
@@ -1476,10 +1444,6 @@ Next == UNCHANGED x
             b,
             &["--slots", "4"],
         );
-        if forced(b) {
-            Decline::Effects.assert(b, code, &v);
-            continue;
-        }
         assert_eq!(code, Some(1), "plain {b}: {v}");
         assert_eq!(v["error"]["kind"], "capacity", "plain {b}: {v}");
         assert_eq!(prints(&v), want, "plain {b}: {v}");
@@ -1719,9 +1683,8 @@ Q == <>(IF x = 1 THEN 1 \\div (x - 1) = 1 ELSE TRUE)
 /// `DfidCut` the CONSTRAINT prunes `x = 0`, where Inv divides by zero, and Init's second branch
 /// prints `"late-init"` and fails an Assert. TLC 2026.11.28 BFS stops at the division (exit 75,
 /// `1 generated, 0 distinct, 0 queued`) and prints nothing, while `-dfid 3` computes all of Init
-/// first, prints `"late-init"` on both passes and reports the Assert (exit 75). Init's print is an effect no
-/// compiled search is granted. Compact storage requires a compiled search, so it reaches
-/// the same division only in the control without the print
+/// first, prints `"late-init"` on both passes and reports the Assert (exit 75). A compiled
+/// depth-first search asked for by name takes no Init that raises
 #[test]
 fn dfid_computes_init_past_a_pruned_invariant_error() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -1740,26 +1703,23 @@ Inv == IF x = 0 THEN 1 \\div x = 0 ELSE TRUE
         serde_json::json!({"depth": 1, "generated": 1, "distinct": 0, "queue": 0, "init": null});
     for b in EVERY_BACKEND {
         let (code, v) = check(dir.path(), "DfidCut", tla, cfg, b, &["--dfid", "3"]);
-        if forced(b) {
-            Decline::Effects.assert(&format!("dfid {b}"), code, &v);
-            for extra in [&[][..], &["--slots", "16"], &["--compact", "64"]] {
-                let (code, v) = check(dir.path(), "DfidCut", tla, cfg, b, extra);
-                Decline::Effects.assert(&format!("bfs {b} {extra:?}"), code, &v);
-            }
-            continue;
-        }
         let answer = Answer::new(75, (0, 0, 0))
             .prints(&["\"late-init\"", "\"late-init\""])
             .depth_first();
-        answer.assert(&format!("dfid {b}"), code, &v);
-        assert_eq!(v["error"]["kind"], "init_evaluation", "dfid {b}: {v}");
-        assert!(
-            v["error"]["message"]
-                .as_str()
-                .is_some_and(|m| m.contains("Assert")),
-            "dfid {b}: {v}"
-        );
-        assert!(v["trace"].is_null(), "dfid {b}: {v}");
+        if forced(b) {
+            let why = crate::evaluation_order::Decline::Runner("incomplete Init batch");
+            assert_declined(&format!("dfid {b}"), code, &v, why);
+        } else {
+            answer.assert(&format!("dfid {b}"), code, &v);
+            assert_eq!(v["error"]["kind"], "init_evaluation", "dfid {b}: {v}");
+            assert!(
+                v["error"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("Assert")),
+                "dfid {b}: {v}"
+            );
+            assert!(v["trace"].is_null(), "dfid {b}: {v}");
+        }
 
         for extra in [&[][..], &["--slots", "16"][..]] {
             let (code, v) = check(dir.path(), "DfidCut", tla, cfg, b, extra);
@@ -1773,11 +1733,8 @@ Inv == IF x = 0 THEN 1 \\div x = 0 ELSE TRUE
             );
         }
 
-        if b == AUTO_COLD {
+        if b != "interp" {
             let (code, v) = check(dir.path(), "DfidCut", tla, cfg, b, &["--compact", "64"]);
-            Decline::Effects.assert(&format!("compact {b}"), code, &v);
-            let silent = tla.replace(r#"PrintT("late-init") /\ "#, "");
-            let (code, v) = check(dir.path(), "DfidCut", &silent, cfg, b, &["--compact", "64"]);
             assert_eq!(code, Some(75), "compact {b}: {v}");
             assert_eq!(v["compiled_bfs"], stopped, "compact {b}: {v}");
             assert!(v["trace"].is_null(), "compact {b}: {v}");

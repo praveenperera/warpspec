@@ -1,7 +1,7 @@
 //! TLC's messages, framed under `-tool` and plain otherwise
 //!
 //! This module alone knows TLC's message numbers, classes and frames
-use super::{Finished, Render, UNREAD, Unread, deepest, false_check, print, totals};
+use super::{Finished, PAUSED, Render, UNREAD, Unread, deepest, false_check, print, totals};
 use crate::progress::{Deepening, grouped};
 use crate::report::answer::{ResolutionRaised, Rows, Unresolved};
 use crate::report::stop::{ConfigFault, StopCause, StopNotice};
@@ -17,7 +17,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime};
 use warpspec_abi::finalization::CheckKind;
 use warpspec_abi::stop::StopKind;
-use warpspec_abi::wire::{StopDisposition, StopTag};
+use warpspec_abi::wire::{CheckpointReport, StopDisposition, StopTag};
 use warpspec_interp::{
     CheckError, CheckMessages, ConfigFault as SpecConfigFault, CoverageReport, DiagnosticStack,
     EvaluationDiagnostic, InitCount, InitDiagnostic, InitialContext, NonBooleanInit, NumeralSite,
@@ -314,6 +314,9 @@ impl Stream {
             ),
             Interruption::MissingState => {
                 self.emit(1000, 1, "TLC could not recover the next state.")
+            }
+            Interruption::MissingInitialState => {
+                self.emit(1000, 1, "TLC could not recover the initial state.")
             }
         }
     }
@@ -693,6 +696,21 @@ impl Render for Tlc<'_> {
         self.finish(resolved.code)
     }
 
+    fn paused(&self, saved: &CheckpointReport, prints: &[Vec<String>]) -> ExitCode {
+        let live = self.0.live();
+        if !live.started() {
+            self.preamble();
+            self.start(&[], None);
+        }
+        let rest: Vec<_> = prints.iter().skip(live.prints()).collect();
+        if let Err(e) = self.0.write_user(&rest) {
+            return self.write_fault(e);
+        }
+        rest.iter().for_each(|p| self.print(p));
+        println!("Search paused. Checkpoint saved in {}", saved.dir.as_str());
+        ExitCode::from(PAUSED)
+    }
+
     fn stop(&self, transcript: &StopTranscript<'_>) -> ExitCode {
         let prints = self.0.live().rest_of_stop(transcript);
         let stop = &transcript.stop;
@@ -792,6 +810,7 @@ impl Tlc<'_> {
                 s.emit(2217, 4, format_args!("{}: \n{}", row.number, row.variables))
             }
             Item::Row(row) => s.row(row),
+            Item::Unprinted(_) => {}
             Item::Ending(ending) => {
                 s.ending(ending);
                 if matches!(ending, TraceEnding::Stutters { warn: true, .. }) && self.0.warn {

@@ -41,7 +41,7 @@ use warpspec_abi::{
     wire::{CheckpointReport, LivenessStats, VisitedIndex},
 };
 use warpspec_gen::pipeline::CompiledPackage;
-use warpspec_interp::{LiveEffects, PostconditionHeld, ReadyRun, Stop};
+use warpspec_interp::{LiveEffects, PostconditionHeld, PrintLog, ReadyRun, Stop};
 
 /// What the compiled search that gave an answer used, which only a report of that answer shows
 #[derive(Default)]
@@ -56,8 +56,11 @@ pub(crate) struct SearchEvidence {
 /// What a check came to. Only an answer carries what its search found, and only
 /// [`Output::settle`] publishes one
 pub(crate) enum Completion {
-    /// The search was saved here before it ended
-    Paused(CheckpointReport),
+    /// The search was saved here before it ended, and the check had printed these lines
+    Paused {
+        saved: CheckpointReport,
+        prints: PrintLog,
+    },
     RunnerFault(String),
     /// The rustc runner cannot be compiled for want of cargo
     NoCargo,
@@ -448,9 +451,17 @@ impl Output {
         self.compile_stop = Some(CompileStop::Cause(kind));
     }
 
-    pub(crate) fn capacity_stop(&mut self, limit: warpspec_abi::CapacityKind) -> Stop {
+    /// The stop of a search that ran out of `limit`, where `full` is the one of a full table
+    pub(crate) fn capacity_stop(
+        &mut self,
+        limit: warpspec_abi::CapacityKind,
+        full: impl FnOnce() -> Stop,
+    ) -> Stop {
         self.compile_stop = Some(CompileStop::Capacity(limit));
-        Stop::Limit(format!("search capacity exhausted: {}", limit.as_wire()))
+        match limit {
+            warpspec_abi::CapacityKind::TableFull => full(),
+            _ => Stop::Limit(format!("search capacity exhausted: {}", limit.as_wire())),
+        }
     }
 
     pub(crate) fn compile_summary(&self) -> Value {
@@ -598,13 +609,10 @@ impl Output {
         self.report_size_limit();
         let state_dump = self.state_dump.take();
         match run {
-            Ok(Completion::Paused(saved)) => {
-                if self.json {
-                    println!("{}", draft::paused(&self, &saved, 3, &startup));
-                } else {
-                    println!("Search paused. Checkpoint saved in {}", saved.dir.as_str());
-                }
-                ExitCode::from(3)
+            Ok(Completion::Paused { saved, prints }) => {
+                let code = self.renderer().paused(&saved, &prints.into_values());
+                self.saved(&saved);
+                code
             }
             Ok(Completion::RunnerFault(message)) => stop::fault(&self, message, &startup),
             Ok(Completion::NoCargo) => stop::no_cargo(&self, &startup),
@@ -682,7 +690,7 @@ impl Output {
             Ok(dump) => dump,
             Err(error) => return stop::fault(self, error, startup),
         };
-        self.renderer().answer(&Finished {
+        let code = self.renderer().answer(&Finished {
             transcript: &transcript,
             display: self.trace_display(answer.trace_states()),
             diagnostics: Diagnostics {
@@ -692,7 +700,27 @@ impl Output {
             },
             resolved: &resolved,
             evidence,
-        })
+        });
+        if let Some(saved) = &evidence.checkpoint {
+            self.saved(saved);
+        }
+        code
+    }
+
+    /// Tells the checkpoint `saved` of a search whose lines are on standard output that they are,
+    /// so the run that recovers it prints only what follows, and the reader where none can
+    fn saved(&self, saved: &CheckpointReport) {
+        if let Err(e) = warpspec_host::lines_shown(saved) {
+            eprintln!(
+                "warpspec: recovering {} will print its lines again: {e}",
+                saved.dir.as_str()
+            );
+        }
+        if !self.json
+            && let Some(why) = cannot_resume(saved)
+        {
+            eprintln!("{why}");
+        }
     }
 
     /// The one renderer of this check's report
@@ -703,6 +731,16 @@ impl Output {
             None => Box::new(Text(self)),
         }
     }
+}
+
+/// Why no later check can resume from `saved`, where it cannot
+fn cannot_resume(saved: &CheckpointReport) -> Option<String> {
+    (!saved.resumable).then(|| {
+        format!(
+            "No check can resume from the checkpoint in {}: it does not hold the registers the model sets with TLCSet",
+            saved.dir.as_str()
+        )
+    })
 }
 
 impl Completion {

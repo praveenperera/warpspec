@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 
 use super::R;
 use super::literal::rust_str_lit;
-use crate::ir::Module;
+use crate::ir::{Module, Particle, Tableau};
 
 /// The most initial states `INIT` lists one by one; past this it is written as runs
 const INIT_LISTED: usize = 1 << 16;
@@ -274,19 +274,38 @@ pub(super) fn emit_meta_consts(
         if runner.is_some() {
             let recovery = match &meta.recovery {
                 Some(r) => format!(
-                    "Some(({}, {}, {}))",
+                    "Some(({}, {}, {}, ({}, {})))",
                     r.seeds,
                     r.init_reads,
-                    nums(&r.through)
+                    nums(&r.through),
+                    r.checks.constraints,
+                    r.checks.invariants
                 ),
                 None => "None".into(),
             };
             put(
                 "RT_RECOVERY",
                 "Effects evaluated again when TLC recovers a behavior",
-                "Option<(usize, bool, &[u32])>",
+                "Option<(usize, bool, &[u32], (bool, bool))>",
                 recovery,
             );
+            if let Some(r) = meta.recovery.as_ref().and_then(|r| r.revisits.as_ref()) {
+                let particle = |p: &Particle| {
+                    let (literals, next) = (nums(&p.literals), nums(&p.next));
+                    format!("({literals}, {}, {next}, {})", p.blocked, p.accepting)
+                };
+                let tableau = |t: &Tableau| {
+                    let particles: Vec<String> = t.particles.iter().map(particle).collect();
+                    format!("({}, {}, &[{}])", t.init, t.safety, particles.join(", "))
+                };
+                let tableaux: Vec<String> = r.tableaux.iter().map(tableau).collect();
+                put(
+                    "RT_REVISITS",
+                    "What decides which states TLC's temporal checks expand again",
+                    "Option<(&[i64], &[(usize, bool, &[(&[u32], bool, &[u32], bool)])])>",
+                    format!("Some((&{:?}, &[{}]))", r.counters, tableaux.join(", ")),
+                );
+            }
         }
     }
     if !existing.contains("INIT") {

@@ -8,13 +8,16 @@
 use std::collections::HashMap;
 
 use color_eyre::eyre::{Result, bail, ensure, eyre};
+use warpspec_abi::check_order::CheckMode;
 use warpspec_abi::walk::EmissionCounter;
+use warpspec_abi::wire::RowInputs;
 use warpspec_abi::wire::claim::{Occurrence, PathStep};
 use warpspec_store::spill::{Config, Pages};
 
 use super::roots::{Root, RootRuns};
-use super::row::{ACTIONS_OUT_OF_ORDER, check_ordered_walk, occurrence};
+use super::row::{ACTIONS_OUT_OF_ORDER, check_ordered_walk, occurrence, violations};
 use super::visited::Visited;
+use crate::check_order::eval_action_props;
 use crate::checkpoint::{Loaded, Out};
 use crate::generated::{BuildOutcome, Spec};
 
@@ -129,6 +132,15 @@ pub(crate) struct LineagePath {
     pub(crate) steps: Vec<(u64, u64)>,
 }
 
+impl LineagePath {
+    /// What each row of the path started from, the last one's too
+    pub(crate) fn inputs<P: Spec>(&self, lineage: &Lineage) -> Result<Vec<RowInputs>> {
+        let ids = std::iter::once(self.root_id).chain(self.steps.iter().map(|&(_, id)| id));
+        let next = self.steps.iter().map(|&(_, id)| Some(id)).chain([None]);
+        row_inputs::<P>(lineage, &ids.zip(next).collect::<Vec<_>>())
+    }
+}
+
 /// Concrete states and occurrences reconstructed by [`replay`]
 pub(crate) struct Stem<P: Spec> {
     pub(crate) root: u64,
@@ -137,7 +149,7 @@ pub(crate) struct Stem<P: Spec> {
     pub(crate) end: P::St,
 }
 
-fn push_uleb(buf: &mut Vec<u8>, mut value: u64) {
+pub(crate) fn push_uleb(buf: &mut Vec<u8>, mut value: u64) {
     loop {
         let mut byte = (value & 0x7f) as u8;
         value >>= 7;
@@ -151,7 +163,7 @@ fn push_uleb(buf: &mut Vec<u8>, mut value: u64) {
     }
 }
 
-fn read_uleb(bytes: &[u8], pos: &mut usize) -> Result<u64> {
+pub(crate) fn read_uleb(bytes: &[u8], pos: &mut usize) -> Result<u64> {
     let mut value = 0u64;
     let mut shift = 0u32;
     loop {
@@ -334,6 +346,21 @@ impl Lineage {
         }
     }
 
+    /// The kept-successor ordinals of the discoveries the row that found `id` made before it
+    fn found_before(&self, id: u64) -> Result<Vec<u64>> {
+        let mut scratch = Vec::new();
+        let Some((parent, _)) = self.step_of(id, &mut scratch)? else { return Ok(Vec::new()) };
+        let mut earlier = Vec::new();
+        for id in (self.roots.len()..id).rev() {
+            match self.entry(id, &mut scratch)? {
+                (found_by, kept) if found_by == parent => earlier.push(kept),
+                _ => break,
+            }
+        }
+        earlier.reverse();
+        Ok(earlier)
+    }
+
     /// Recovers the root-to-`id` chain of kept-successor ordinals with no depth ceiling
     pub(crate) fn path(&self, id: u64) -> Result<LineagePath> {
         ensure!(id < self.len(), "lineage discovery {id} out of range 0..{}", self.len());
@@ -480,23 +507,43 @@ fn write_block(out: &mut Out, first_parent: u64, count: u16, bytes: &[u8]) -> Re
     Ok(())
 }
 
-/// Runs `f` with the TLC level temporarily set to `level` (restored on return or unwind) when
-/// the model has runtime effects
-pub(crate) fn at_replay_level<P: Spec, T>(level: u64, f: impl FnOnce() -> T) -> T {
-    if P::meta().runtime.is_some() {
-        crate::rt::at_level(level, || {
-            crate::rt::expand_begin();
-            f()
-        })
-    } else {
-        f()
+/// `f` as a rehearsal of the row of `level` that started from `inputs`, which a model that
+/// reads nothing of the run has none of
+pub(crate) fn rehearse_row<T>(inputs: Option<&RowInputs>, level: u64, f: impl FnOnce() -> T) -> T {
+    match inputs {
+        Some(inputs) => crate::rt::rehearse_row(inputs.registers.iter().copied().collect(), level, f),
+        None => f(),
     }
+}
+
+/// What each of `rows` started from, in the order the search expanded them, each beside the
+/// discovery the path goes on to. None for a model that reads nothing of the run
+pub(crate) fn row_inputs<P: Spec>(lineage: &Lineage, rows: &[(u64, Option<u64>)]) -> Result<Vec<RowInputs>> {
+    let Some(runtime) = P::meta().runtime else { return Ok(Vec::new()) };
+    let ids: Vec<u64> = rows.iter().map(|&(row, _)| row).collect();
+    let registers = crate::rt::registers_before(&ids);
+    rows.iter()
+        .zip(registers)
+        .map(|(&(_, next), registers)| {
+            let earlier = match next {
+                Some(next) if runtime.one_worker => lineage.found_before(next)?,
+                Some(_) | None => Vec::new(),
+            };
+            Ok(RowInputs { registers: registers.into_iter().collect(), earlier })
+        })
+        .collect()
+}
+
+/// [`row_inputs`] of one row
+pub(crate) fn inputs_of<P: Spec>(lineage: &Lineage, row: u64, next: Option<u64>) -> Result<Option<RowInputs>> {
+    Ok(row_inputs::<P>(lineage, &[(row, next)])?.pop())
 }
 
 /// Replays one step from `cur` at 1-based `level`, selecting kept successor `target_kept` and
 /// verifying it against `visited` (and `expected_id` when numbered)
 fn replay_step<P: Spec>(
     cur: &P::St,
+    inputs: Option<&RowInputs>,
     level: u64,
     target_kept: u64,
     expected_id: u64,
@@ -508,7 +555,10 @@ fn replay_step<P: Spec>(
     let mut built = 0u64;
     let mut found: Option<(Occurrence, P::St)> = None;
     let mut bad: Option<&'static str> = None;
-    let walked = at_replay_level::<P, _>(level, || {
+    // the checks TLC makes between two successors may write what the later one reads
+    let rechecked = inputs.filter(|_| meta.runtime.is_some_and(|rt| rt.one_worker));
+    let mut bits = vec![0; meta.live.step_atoms.div_ceil(64).max(1)];
+    let walked = rehearse_row(inputs, level, || {
         P::ordered_builds(cur, &mut |b| {
             if b.copies == 0 {
                 bad = Some("malformed original build evidence");
@@ -539,6 +589,14 @@ fn replay_step<P: Spec>(
                         if kept == target_kept {
                             found = Some((occurrence(action, number, &b, copy), *b.state));
                             return true;
+                        }
+                        if let Some(inputs) = rechecked {
+                            let passes = !inputs.earlier.contains(&kept)
+                                || violations::<P>(CheckMode::Bfs, false, b.state).is_ok_and(|failed| failed.is_empty());
+                            if !passes || eval_action_props::<P>(cur, b.state, &mut bits).is_some() {
+                                bad = Some("a replayed row fails a check it passed");
+                                return true;
+                            }
                         }
                         kept += 1;
                     }
@@ -609,19 +667,22 @@ pub(crate) fn resolve_node<P: Spec>(
         }
     };
     for &(kept, next_id) in suffix.iter().rev() {
-        let (_, next_state) = replay_step::<P>(&state, level, kept, next_id, visited)?;
+        let inputs = inputs_of::<P>(lineage, cur, Some(next_id))?;
+        let (_, next_state) = replay_step::<P>(&state, inputs.as_ref(), level, kept, next_id, visited)?;
         level += 1;
         cache.insert(next_id, (next_state, level));
-        state = next_state;
+        (state, cur) = (next_state, next_id);
     }
     Ok((state, level))
 }
 
 /// Replays `path` from its concrete initial state through `Spec::ordered_builds`, checking each
 /// reached state's key against `visited` (and discovery number where numbered) and the final
-/// state against `expected_end` when given. A mismatch stops with a checker error
+/// state against `expected_end` when given. A mismatch stops with a checker error. `inputs`
+/// has what each row of the path started from, as [`LineagePath::inputs`] gives it
 pub(crate) fn replay<P: Spec>(
     path: &LineagePath,
+    inputs: &[RowInputs],
     visited: &Visited,
     expected_end: Option<&P::St>,
 ) -> Result<Stem<P>> {
@@ -633,7 +694,7 @@ pub(crate) fn replay<P: Spec>(
     let mut cur = root_state_val;
     let mut steps = Vec::with_capacity(path.steps.len());
     for (step_idx, &(target_kept, expected_id)) in path.steps.iter().enumerate() {
-        let (occ, next_state) = replay_step::<P>(&cur, step_idx as u64 + 1, target_kept, expected_id, visited)?;
+        let (occ, next_state) = replay_step::<P>(&cur, inputs.get(step_idx), step_idx as u64 + 1, target_kept, expected_id, visited)?;
         steps.push(PathStep { occurrence: occ, state: next_state.as_ref()[..P::words()].to_vec() });
         cur = next_state;
     }
@@ -985,20 +1046,20 @@ mod tests {
             log.push(x - 1, 0).unwrap();
         }
         let path = log.path(1200).unwrap();
-        let stem = replay::<DeepChain>(&path, &visited, Some(&[1200])).unwrap();
+        let stem = replay::<DeepChain>(&path, &[], &visited, Some(&[1200])).unwrap();
         assert_eq!(stem.root, 0);
         assert_eq!(stem.root_state, vec![0]);
         assert_eq!(stem.steps.len(), 1200);
         assert_eq!(stem.end, [1200]);
 
         // wrong expected endpoint fails as a checker error
-        let err = replay::<DeepChain>(&path, &visited, Some(&[999])).err().unwrap();
+        let err = replay::<DeepChain>(&path, &[], &visited, Some(&[999])).err().unwrap();
         assert!(err.to_string().contains("differs from stopping state"), "{err:#}");
 
         // missing key in visited set fails as a checker error
         let mut partial = Visited::new::<DeepChain>(&storage, Numbering::KeysAlone).unwrap();
         partial.admit::<DeepChain>(0, &[0]).unwrap();
-        let err = replay::<DeepChain>(&path, &partial, None).err().unwrap();
+        let err = replay::<DeepChain>(&path, &[], &partial, None).err().unwrap();
         assert!(err.to_string().contains("absent from visited set"), "{err:#}");
     }
 

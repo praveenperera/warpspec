@@ -90,6 +90,7 @@ impl Candidate {
         let pure = output.tlc.is_none()
             && !input.startup.had_effects
             && !ready.startup_observed_run_config()
+            && !input.reads_settings()
             && input.output.prints.is_empty()
             && !ready.has_user_finalizers()
             && !model.has_runtime()

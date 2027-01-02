@@ -17,7 +17,7 @@
 
 #![deny(clippy::wildcard_enum_match_arm)]
 
-use crate::pipeline::DeclineRule;
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::rc::Rc;
 
@@ -31,13 +31,13 @@ use warpspec_sema::alias::{
 };
 use warpspec_sema::evaluation::{AfterAssigned, Entry, Walk};
 use warpspec_sema::hir::{
-    Bind, Expr, ExprId, ExprKind, FreshVar, LetGroup, LocalSlot, OpId, Ops, VarId,
+    Bind, BuiltinId, Expr, ExprId, ExprKind, FreshVar, LetGroup, LocalSlot, OpId, Ops, VarId,
 };
-use warpspec_sema::startup::CompilerInput;
+use warpspec_sema::startup::{ActiveConstraint, CompilerInput, ConstraintUse};
 use warpspec_value::canon::CanonValue;
 
 use super::env::{Bound, Callable, Env, FrameAlloc, LazyArgument, Scoped, let_frame, lookup, push};
-use super::sets::Stream;
+use super::sets::{Members, Stream, Test};
 use super::value::{Demand, static_domains};
 use super::{
     Binding, Fails, Halt, InitExpansion, MAX_UNROLL, Mode, R, Spec, St, UnionOrder, WitnessUnion,
@@ -64,20 +64,18 @@ fn choose(mut alts: Vec<Action>) -> Action {
     }
 }
 
-/// A replay must have a finite, statically bounded number of intermediate
-/// paths. Count alternatives even when they yield the same assignment.
-fn intermediate_bound(action: &Action) -> Option<usize> {
+/// How many copies of the right action a composition writes: one for each path of the left one,
+/// even where two give the same assignment. The body of a loop is written once
+fn written_paths(action: &Action) -> Option<usize> {
     match action {
         Action::Disabled | Action::Found | Action::Generate(_) => Some(1),
         Action::Raise(_) => Some(0),
-        Action::Do(_, next) => intermediate_bound(next),
-        Action::If { then, els, .. } => {
-            Some(intermediate_bound(then)?.max(intermediate_bound(els)?))
-        }
+        Action::Do(_, next) => written_paths(next),
+        Action::If { then, els, .. } => Some(written_paths(then)?.max(written_paths(els)?)),
         Action::Choose(alts) => alts
             .iter()
-            .try_fold(0usize, |n, a| n.checked_add(intermediate_bound(a)?)),
-        Action::ForEach { .. } => None,
+            .try_fold(0usize, |n, a| n.checked_add(written_paths(a)?)),
+        Action::ForEach { body, .. } => written_paths(body),
     }
 }
 
@@ -89,8 +87,8 @@ pub(super) enum Cont<'a> {
     Collect,
     /// One entry of the outer worker's intermediate vector.
     Count,
-    /// Start the right action with the original partial successor.
-    Compose(&'a Expr, Env<'a>, St<'a>, Rc<Cont<'a>>),
+    /// Go on with the right action from the state the left one reached.
+    Compose(Rc<Right<'a>>),
     /// Unprimed reads in this walk come from a completed left path.
     From(Rc<Cont<'a>>),
     /// The path is a witness of the ENABLED it searches
@@ -113,6 +111,96 @@ pub(super) enum Cont<'a> {
     Changed(&'a Expr, Env<'a>, Rc<Cont<'a>>),
     /// The parts of an `UNCHANGED` from this one on, stated by the expression
     Unchanged(Unchanged<'a>, usize, &'a Expr, Rc<Cont<'a>>),
+}
+
+/// The right action of a composition, walked from each state the left one reaches
+pub(super) struct Right<'a> {
+    action: &'a Expr,
+    env: Env<'a>,
+    /// What the composition's own path assigned before it
+    output: St<'a>,
+    then: RightWalk<'a>,
+    /// The levels the composition itself reads, none in a search that reads none
+    levels: Option<ActionLevels>,
+    /// The last effect a walk of the right action wrote, which its next walk goes on from: none
+    /// where the left one is walked once, so that the effects are numbered as they are met
+    effects: Option<Cell<u64>>,
+}
+
+/// How the right action of a composition is taken from each state of the left one
+enum RightWalk<'a> {
+    /// Walked as an action, going on with the conjuncts after the composition
+    Action(Rc<Cont<'a>>),
+    /// Tested as a Boolean on a step already made, where the first that holds ends the search
+    Test,
+}
+
+/// The states `TLCGet("level")` tells of in an action
+#[derive(Clone, Copy)]
+pub(super) struct ActionLevels {
+    /// The state the action starts from, in steps past the one Next expands
+    pub(super) source: u32,
+    /// The one a primed read tells of
+    pub(super) output: OutputLevel,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum OutputLevel {
+    /// The successor Next makes
+    Successor,
+    /// The state the left action of a composition is building. TLC gives the one it builds
+    /// first the level it starts the buffer with, and each after one it collected the level
+    /// past the source
+    Collected { first: BufferLevel, before: Met },
+}
+
+/// The level TLC starts the buffer of a composition's left action with
+#[derive(Clone, Copy)]
+pub(super) enum BufferLevel {
+    /// The source's, in a walk
+    Source,
+    /// An initial state's, in a test
+    Initial,
+}
+
+/// Whether the walk of a left action collected a state before where it stands
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Met {
+    No,
+    Yes,
+    /// Only a run tells
+    Unknown,
+}
+
+impl Met {
+    pub(super) fn or(self, other: Self) -> Self {
+        if self == other { self } else { Self::Unknown }
+    }
+}
+
+impl ActionLevels {
+    /// The levels of Next outside every composition
+    pub(super) const NEXT: Self = Self {
+        source: 0,
+        output: OutputLevel::Successor,
+    };
+
+    fn left(self, first: BufferLevel) -> Self {
+        Self {
+            source: self.source,
+            output: OutputLevel::Collected {
+                first,
+                before: Met::No,
+            },
+        }
+    }
+
+    fn right(self) -> Self {
+        Self {
+            source: self.source + 1,
+            output: self.output,
+        }
+    }
 }
 
 impl<'a> Cont<'a> {
@@ -151,7 +239,7 @@ impl<'a> Cont<'a> {
             .checks
             .constraints
             .iter()
-            .map(|c| c.expr)
+            .map(|c| c.asked())
             .collect();
         let mut rest = self;
         while let Self::Then(e, _, next) = rest {
@@ -179,9 +267,11 @@ impl<'a> Cont<'a> {
         let mut at = self;
         loop {
             match at {
-                Self::Done | Self::Count | Self::Collect | Self::Compose(..) | Self::From(..) => {
-                    return true;
-                }
+                Self::Done | Self::Count | Self::Collect | Self::From(..) => return true,
+                Self::Compose(right) => match &right.then {
+                    RightWalk::Action(rest) => at = rest,
+                    RightWalk::Test => return false,
+                },
                 Self::Found | Self::Passed(_) => return false,
                 Self::Then(_, _, rest)
                 | Self::ForallTail { next: rest, .. }
@@ -196,13 +286,31 @@ type Unchanged<'a> = Rc<[Part<'a, Env<'a>>]>;
 
 enum ForallDomains {
     Unordered(Vec<Domain>),
-    IntervalTail { first: i32, last: i32 },
+    /// One bound over `lo..hi`, whose first member TLC tests first and the others last first
+    Interval {
+        lo: CoreVal,
+        hi: CoreVal,
+    },
+    IntervalTail {
+        first: i32,
+        last: i32,
+    },
+}
+
+/// Which member a pass of a universal action loop tests
+enum MemberOrder {
+    /// The one the loop lists
+    Listed,
+    /// The complement of the one it lists
+    Reversed,
+    /// `first` where the loop lists `at`, its first, and elsewhere the one after the complement
+    /// of the one it lists
+    Rotated { first: CoreVal, at: CoreVal },
 }
 
 // UNCHANGED retains the frames of expressions compared later, so allocate
 // tracked frames here. Assignment targets only need the shared shape walk.
 struct UnchangedHost<'a, 'f> {
-    loops: u32,
     input: &'a CompilerInput<'a>,
     frames: &'f mut FrameAlloc,
     assignment: Assignment,
@@ -243,7 +351,7 @@ impl<'a> AliasHost<'a> for UnchangedHost<'a, '_> {
     ) -> Result<Self::Frames, Self::Error> {
         let slots = args
             .iter()
-            .map(|a| Bound::Lazy(LazyArgument::new(a, caller, self.loops)))
+            .map(|a| Bound::Lazy(LazyArgument::new(a, caller, self.frames.loops)))
             .collect();
         Ok(push(self.frames, callee, slots))
     }
@@ -303,6 +411,31 @@ impl<'a> Spec<'a> {
         search
     }
 
+    /// Runs `f` where an action reads `levels`
+    fn at_levels<T>(&mut self, levels: Option<ActionLevels>, f: impl FnOnce(&mut Self) -> T) -> T {
+        let before = std::mem::replace(&mut self.action_levels, levels);
+        let r = f(self);
+        self.action_levels = before;
+        r
+    }
+
+    /// Whether the left action being walked collected a state so far
+    pub(super) fn collected(&mut self) -> Option<&mut Met> {
+        match &mut self.action_levels {
+            Some(ActionLevels {
+                output: OutputLevel::Collected { before, .. },
+                ..
+            }) => Some(before),
+            Some(_) | None => None,
+        }
+    }
+
+    fn collects(&mut self, met: Met) {
+        if let Some(before) = self.collected() {
+            *before = met;
+        }
+    }
+
     /// Runs `f` in a scope of its own: the statements it wrote come before the region it
     /// gives, or before the one a path that stopped ends with
     pub(super) fn region(&mut self, f: impl FnOnce(&mut Self) -> A) -> A {
@@ -323,10 +456,19 @@ impl<'a> Spec<'a> {
     fn next_conj(&mut self, k: Rc<Cont<'a>>, st: St<'a>) -> A {
         match &*k {
             Cont::Done => self.candidate(st),
-            Cont::Collect => Ok(Action::Disabled),
-            Cont::Count => Ok(Action::Generate(Generated::Intermediate)),
-            Cont::Compose(right, env, output, rest) => {
-                if st.primed.iter().any(Option::is_none) {
+            Cont::Collect => {
+                self.collects(Met::Yes);
+                Ok(Action::Disabled)
+            }
+            Cont::Count => {
+                self.collects(Met::Yes);
+                Ok(Action::Generate(Generated::Intermediate))
+            }
+            Cont::Compose(right) => {
+                // `Tool.enabled` takes any state its first action reaches
+                let searched = matches!(right.then, RightWalk::Action(_))
+                    && right.output.mode == Mode::Witness;
+                if !searched && st.primed.iter().any(Option::is_none) {
                     return unsupported(
                         DeclineRule::IntermediateState,
                         "a partially assigned intermediate state",
@@ -334,12 +476,17 @@ impl<'a> Spec<'a> {
                 }
                 // Keep primed reads on the output and isolate cached local values
                 // from the previous unprimed state.
-                let k = rest.ending(Rc::new(Cont::From(rest.terminal())))?;
                 let previous = self.intermediate.replace(st);
                 let names = std::mem::take(&mut self.names);
-                let action = self.scoped(right, env, k, output.clone());
+                let left = (right.effects.as_ref()).map(|e| self.b.number_from(e.get()));
+                let levels = right.levels.map(ActionLevels::right);
+                let action = self.at_levels(levels, |s| s.composed_right(right));
+                if let (Some(effects), Some(left)) = (&right.effects, left) {
+                    effects.set(self.b.number_from(left));
+                }
                 self.names = names;
                 self.intermediate = previous;
+                self.collects(Met::Yes);
                 action
             }
             Cont::From(rest) => self.next_conj(rest.clone(), st),
@@ -352,12 +499,6 @@ impl<'a> Spec<'a> {
                 ),
             },
             Cont::Changed(v, env, rest) => {
-                if self.intermediate.is_some() {
-                    return unsupported(
-                        DeclineRule::IntermediateState,
-                        "an action subscript evaluated on an intermediate state",
-                    );
-                }
                 let same = self.action_comparison(v, env, &st)?;
                 let changed = self.not(same);
                 self.guarded(changed, rest.clone(), st)
@@ -429,12 +570,6 @@ impl<'a> Spec<'a> {
                 key,
                 body,
             } => {
-                if self.intermediate.is_some() {
-                    return unsupported(
-                        DeclineRule::IntermediateState,
-                        "a kept function action on an intermediate state",
-                    );
-                }
                 self.kept_once(body, &st)?;
                 let entry = self.kept_entry((op, owner), key, body, env, &st, id)?;
                 let at = st.clone();
@@ -508,7 +643,6 @@ impl<'a> Spec<'a> {
             ExprKind::Local(slot) => match lookup(env, *slot) {
                 Some((Bound::Lazy(arg), at)) => self.argument_action(arg, at, *slot, k, st),
                 Some((Bound::Let(def), at)) if def.params.is_empty() => {
-                    self.no_let_effects(def)?;
                     self.unfold(|s| s.act(&def.body, &at, k, st))
                 }
                 Some((Bound::Let(_) | Bound::Op(_) | Bound::Val(_), _)) | None => {
@@ -596,12 +730,6 @@ impl<'a> Spec<'a> {
         st: St<'a>,
     ) -> A {
         let id = Some(e.id());
-        if self.intermediate.is_some() {
-            return unsupported(
-                DeclineRule::IntermediateState,
-                "a function action on an intermediate state",
-            );
-        }
         let built = self.constructor(f, env);
         let target = entry.function_target();
         let whole = match &built {
@@ -644,7 +772,6 @@ impl<'a> Spec<'a> {
     ) -> A {
         match lookup(env, slot) {
             Some((Bound::Let(def), at)) if def.params.is_empty() && args.is_empty() => {
-                self.no_let_effects(def)?;
                 self.unfold(|s| s.act(&def.body, &at, k, st))
             }
             Some((Bound::Let(def), at)) => self.act_call(&Callable::Let(def, at), args, env, k, st),
@@ -679,8 +806,10 @@ impl<'a> Spec<'a> {
             Some(true) => self.act(then, env, k, st),
             Some(false) => otherwise(self, k, st),
             None => {
-                let then = self.branch(|s| s.act(then, env, k.clone(), st.clone()))?;
-                let els = self.branch(|s| otherwise(s, k, st))?;
+                let (then, els) = self.either(
+                    |s| s.branch(|s| s.act(then, env, k.clone(), st.clone())),
+                    |s| s.branch(|s| otherwise(s, k.clone(), st.clone())),
+                )?;
                 Ok(Action::If {
                     cond: c,
                     then: Box::new(then),
@@ -793,39 +922,155 @@ impl<'a> Spec<'a> {
         k: Rc<Cont<'a>>,
         st: St<'a>,
     ) -> A {
-        if st.mode != Mode::Next {
+        if !matches!(st.mode, Mode::Next | Mode::Witness) {
             return unsupported(
                 DeclineRule::IntermediateState,
                 "composition outside a successor walk",
             );
         }
+        if st.primed.len() != self.vars() {
+            return unsupported(
+                DeclineRule::IntermediateState,
+                "a composition where an ENABLED primes an expression apart",
+            );
+        }
         // s0.copyWith(s1) copies the source value for each already assigned slot.
         // B starts instead with s1, including its original assignments.
-        let mut seed = st.clone();
+        let mut seed = St {
+            mode: Mode::Next,
+            primed: st.primed.clone(),
+        };
         for (i, slot) in seed.primed.iter_mut().enumerate() {
             if slot.is_some() {
                 let v = VarId::from_index(i);
                 *slot = match &self.intermediate {
                     Some(mid) => mid.primed[i].clone(),
                     None => Some(
-                        Binding::Stored.bind(self.bind(CoreExpr::ReadVar(v), self.var_sort(v))),
+                        Binding::Stored.bind(self.bind(CoreExpr::ReadVar(v), self.var_sort(v)), 0),
                     ),
                 };
             }
         }
-        let outer = matches!(*k.terminal(), Cont::Done);
+        let searches = st.mode == Mode::Witness;
+        let (levels, then, conjuncts) = match searches {
+            true => (None, RightWalk::Action(k), None),
+            false => {
+                let rest = k.ending(Rc::new(Cont::From(k.terminal())))?;
+                (self.action_levels, RightWalk::Action(rest), Some(k))
+            }
+        };
+        let outer = (conjuncts.as_ref()).is_some_and(|k| matches!(*k.terminal(), Cont::Done));
+        let right = Right {
+            action: b,
+            env: env.clone(),
+            output: st,
+            then,
+            levels,
+            effects: None,
+        };
+        let changing = std::mem::replace(&mut self.changing, false);
+        let paths = self.composition(
+            (a, conjuncts.as_ref(), seed),
+            BufferLevel::Source,
+            right,
+            outer,
+        );
+        self.changing = changing;
+        paths
+    }
+
+    /// `A \cdot B` on a step already made, as TLC's `eval` tests it: it builds every state `a`
+    /// leads to from an empty one, then tests `b` from each in turn until it holds
+    pub(super) fn composed_value(
+        &mut self,
+        a: &'a Expr,
+        b: &'a Expr,
+        env: &Env<'a>,
+        st: &St<'a>,
+    ) -> R<CoreVal> {
+        let levels = match st.mode {
+            Mode::Next | Mode::Step | Mode::Edge => self.action_levels,
+            Mode::Witness => None,
+            Mode::Init
+            | Mode::WitnessPrime
+            | Mode::State
+            | Mode::View
+            | Mode::Candidate
+            | Mode::Primed
+            | Mode::Atom
+            | Mode::Post => {
+                return unsupported(
+                    DeclineRule::IntermediateState,
+                    "a composition tested outside a step",
+                );
+            }
+        };
+        let seed = St {
+            mode: Mode::Next,
+            primed: vec![None; self.vars()],
+        };
+        let right = Right {
+            action: b,
+            env: env.clone(),
+            output: st.clone(),
+            then: RightWalk::Test,
+            levels,
+            effects: None,
+        };
+        let changing = std::mem::replace(&mut self.changing, false);
+        let search =
+            self.region(|s| s.composition((a, None, seed), BufferLevel::Initial, right, false));
+        self.changing = changing;
+        Ok(self.witness(Seek::Any, search?))
+    }
+
+    /// The right action of a composition, from the state of the left one just made current
+    fn composed_right(&mut self, right: &Right<'a>) -> A {
+        match &right.then {
+            RightWalk::Action(k) => {
+                self.scoped(right.action, &right.env, k.clone(), right.output.clone())
+            }
+            RightWalk::Test => self.region(|s| {
+                let holds = s.truth(right.action, &right.env, &right.output, "an action")?;
+                s.guarded(holds, Rc::new(Cont::Found), right.output.clone())
+            }),
+        }
+    }
+
+    /// The walks of a composition: each state `a` leads to from `seed` through `conjuncts`,
+    /// then `right` from each
+    fn composition(
+        &mut self,
+        (a, conjuncts, seed): (&'a Expr, Option<&Rc<Cont<'a>>>, St<'a>),
+        first: BufferLevel,
+        mut right: Right<'a>,
+        outer: bool,
+    ) -> A {
+        let env = right.env.clone();
+        let levels = right.levels.map(|levels| levels.left(first));
+        let from = self.b.last_effect();
+        // each walk of the left action after the first repeats its effects under their numbers
         let left = |s: &mut Self, end| {
-            let end = Rc::new(end);
-            s.scoped(a, env, k.ending(end)?, seed.clone())
+            let end = match conjuncts {
+                Some(k) => k.ending(Rc::new(end))?,
+                None => Rc::new(end),
+            };
+            s.b.number_from(from);
+            s.at_levels(levels, |s| s.scoped(a, &env, end, seed.clone()))
         };
         let mut paths = Vec::new();
         let preflight = self.trial(|s| {
             let collect = left(s, Cont::Collect)?;
-            let bound = intermediate_bound(&collect);
+            let bound = written_paths(&collect);
             if bound.is_none_or(|n| n > MAX_UNROLL) {
-                return too_large("an action's intermediate states", bound, Some(a.id()));
+                return too_large(
+                    "the paths of a composition's first action",
+                    bound,
+                    Some(a.id()),
+                );
             }
-            Ok(action_raises(&collect) && !one_path(&collect))
+            let ordered = action_raises(&collect) || s.b.last_effect() != from;
+            Ok(ordered && !one_path(&collect))
         })?;
         if preflight {
             paths.push(left(self, Cont::Collect)?);
@@ -833,10 +1078,25 @@ impl<'a> Spec<'a> {
         if outer {
             paths.push(left(self, Cont::Count)?);
         }
-        paths.push(left(
-            self,
-            Cont::Compose(b, env.clone(), st.clone(), k.clone()),
-        )?);
+        let first = self.b.last_effect();
+        if first != from && !paths.is_empty() && self.phase != EffectPhase::Successor {
+            return unsupported(
+                DeclineRule::EffectPlacement,
+                "a composition whose first action has effects and more than one way",
+            );
+        }
+        right.effects = (!paths.is_empty()).then(|| Cell::new(first));
+        let right = Rc::new(right);
+        paths.push(left(self, Cont::Compose(right.clone()))?);
+        if let Some(effects) = &right.effects {
+            assert_eq!(
+                self.b.number_from(effects.get()),
+                first,
+                "every walk of a left action writes the same effects"
+            );
+        }
+        // the states of this one went to the walk around it at the end of its own
+        self.collects(Met::Unknown);
         Ok(choose(paths))
     }
 
@@ -864,8 +1124,10 @@ impl<'a> Spec<'a> {
             Some(true) => self.act(x, env, k, st),
             Some(false) => self.act_case(rest, other, env, k, st, e),
             None => {
-                let then = self.branch(|s| s.act(x, env, k.clone(), st.clone()))?;
-                let els = self.branch(|s| s.act_case(rest, other, env, k, st, e))?;
+                let (then, els) = self.either(
+                    |s| s.branch(|s| s.act(x, env, k.clone(), st.clone())),
+                    |s| s.branch(|s| s.act_case(rest, other, env, k.clone(), st.clone(), e)),
+                )?;
                 Ok(Action::If {
                     cond: c,
                     then: Box::new(then),
@@ -905,11 +1167,18 @@ impl<'a> Spec<'a> {
             return self.act(arg.expr, &arg.env, k, st);
         }
         // the formula requires a Boolean even when the first use accepted any value
-        let Some(result) = at
-            .and_then(|f| f.id())
-            .and_then(|frame| self.cached_local(frame, slot.idx, &st, Demand::Value))
-        else {
-            if self.repeatable_guard(arg.expr, &arg.env, &st)? {
+        let frame = at.and_then(|f| f.id());
+        let effects = self.effects_of(arg.expr, &arg.env);
+        let Some(result) = frame.and_then(|frame| {
+            self.cached_local(frame, slot.idx, &st, Demand::Value)
+                .or_else(|| match effects.any() {
+                    true => self.kept_name((frame, slot.idx), &st),
+                    false => None,
+                })
+        }) else {
+            let alike = !effects.any()
+                || frame.is_some_and(|f| self.reads_as_before((f, slot.idx), effects, &st));
+            if alike && self.repeatable_guard(arg.expr, &arg.env, &st)? {
                 return self.guard_value(arg.expr, &arg.env, k, st);
             }
             return LazyArgument::uncertain();
@@ -965,7 +1234,7 @@ impl<'a> Spec<'a> {
         k: Rc<Cont<'a>>,
         mut st: St<'a>,
     ) -> A {
-        st.primed[v.index()] = Some(binding.bind(x));
+        st.primed[v.index()] = Some(binding.bind(x, self.frames.loops));
         self.next_conj(k, st)
     }
 
@@ -974,7 +1243,7 @@ impl<'a> Spec<'a> {
     fn assign_in(
         &mut self,
         v: VarId,
-        s: Stream,
+        s: Stream<'a>,
         binding: &Binding<'a>,
         k: Rc<Cont<'a>>,
         st: St<'a>,
@@ -986,7 +1255,7 @@ impl<'a> Spec<'a> {
                 let b = self.region(|sp| sp.assign_in(v, second, binding, k, st))?;
                 Ok(choose(vec![a, b]))
             }
-            Stream::Static(ms) => {
+            Stream::Walked(Members::Static(ms)) => {
                 if st.mode == Mode::Init
                     && matches!(binding, Binding::Stored)
                     && match self.init_expansion {
@@ -1019,17 +1288,58 @@ impl<'a> Spec<'a> {
                 }
                 Ok(choose(alts))
             }
-            Stream::Dynamic(set) => {
-                let (bound, x) = self.bound(Domain::Set(set));
-                let body = self.looped(|s| s.region(|s| s.assign(v, x, binding, k, st)))?;
-                Ok(Action::ForEach {
-                    plan: LoopPlan::Enumerate(IterPlan {
-                        bounds: vec![bound],
-                    }),
-                    body: Box::new(body),
-                })
+            Stream::Walked(Members::Dynamic(set)) => {
+                self.assign_looped(set, |s, x| s.assign(v, x, binding, k, st))
+            }
+            Stream::Tested(Members::Static(ms), tests) => {
+                if ms.len() > MAX_UNROLL {
+                    return too_large("an assignment's members", Some(ms.len()), None);
+                }
+                let mut alts = Vec::with_capacity(ms.len());
+                for m in ms {
+                    alts.push(self.region(|s| {
+                        let x = CoreVal::Static(m);
+                        s.assign_tested((v, x), &tests, binding, k.clone(), st.clone())
+                    })?);
+                }
+                Ok(choose(alts))
+            }
+            Stream::Tested(Members::Dynamic(set), tests) => {
+                self.assign_looped(set, |s, x| s.assign_tested((v, x), &tests, binding, k, st))
             }
         }
+    }
+
+    /// A loop that takes the path `assign` gives each member of `set`
+    fn assign_looped(&mut self, set: CoreVal, assign: impl FnOnce(&mut Self, CoreVal) -> A) -> A {
+        let (bound, x) = self.bound(Domain::Set(set));
+        self.b.varies_in(bound.elem, self.frames.loops);
+        let body = self.looped(|s| s.region(|s| assign(s, x)))?;
+        Ok(Action::ForEach {
+            plan: LoopPlan::Enumerate(IterPlan {
+                bounds: vec![bound],
+            }),
+            body: Box::new(body),
+        })
+    }
+
+    /// `x' = x` where every test admits `x`, each run only while none before it refused
+    fn assign_tested(
+        &mut self,
+        (v, x): (VarId, CoreVal),
+        tests: &[Test<'a>],
+        binding: &Binding<'a>,
+        k: Rc<Cont<'a>>,
+        mut st: St<'a>,
+    ) -> A {
+        let mut ok = self.bool(true);
+        for test in tests {
+            ok = self.short(true, ok, |s| {
+                s.keeps(x.clone(), &test.keep, &st, Some(test.site))
+            })?;
+        }
+        st.primed[v.index()] = Some(binding.bind(x, self.frames.loops));
+        self.guarded(ok, k, st)
     }
 
     /// The initial states that give `v` each of `ms`, as one region the walk of Init runs per
@@ -1159,12 +1469,6 @@ impl<'a> Spec<'a> {
                 .collect()
         };
         let Some(statics) = static_domains(&domains) else {
-            if self.intermediate.is_some() {
-                return unsupported(
-                    DeclineRule::IntermediateState,
-                    "a dynamic universal on an intermediate state",
-                );
-            }
             if let ([bind], [Domain::Interval { lo, hi }]) = (binds, domains.as_slice())
                 && !bind.tuple
                 && let (Some(first), Some(last)) = (static_int(lo), static_int(hi))
@@ -1184,14 +1488,8 @@ impl<'a> Spec<'a> {
                 });
                 return self.act(body, &benv, tail, st);
             }
-            return self.forall_loop(
-                (binds, ForallDomains::Unordered(domains)),
-                body,
-                env,
-                k,
-                st,
-                id,
-            );
+            let domains = self.forall_domains((binds, body), env, domains, id)?;
+            return self.forall_loop((binds, domains), body, env, k, st, id);
         };
         let contexts = self.contexts(&statics)?;
         let mut envs = Vec::with_capacity(contexts.len());
@@ -1232,6 +1530,50 @@ impl<'a> Spec<'a> {
         self.next_conj(k, st)
     }
 
+    /// `-1 - x`, which reverses the order of the integers
+    fn complement(&mut self, x: CoreVal) -> CoreVal {
+        if let Some(x) = static_int(&x) {
+            return CoreVal::Static(self.tree.int(!x));
+        }
+        let minus_one = CoreVal::Static(self.tree.int(-1));
+        self.bind(CoreExpr::Binary(CoreBinOp::Sub, minus_one, x), Sort::Int)
+    }
+
+    /// The domains of an action's `\A`, as an interval where `body` has effects and the only
+    /// bound is over one: as written, or the domain of a sequence a state holds
+    fn forall_domains(
+        &mut self,
+        (binds, body): (&'a [Bind], &'a Expr),
+        env: &Env<'a>,
+        domains: Vec<Domain>,
+        id: Option<ExprId>,
+    ) -> R<ForallDomains> {
+        let ([bind], [domain]) = (binds, domains.as_slice()) else {
+            return Ok(ForallDomains::Unordered(domains));
+        };
+        // only the order of effects shows, and the loop takes its bounds in any other
+        if bind.tuple || !self.effects_under(body, 1, env).any() {
+            return Ok(ForallDomains::Unordered(domains));
+        }
+        match domain {
+            Domain::Interval { lo, hi } => Ok(ForallDomains::Interval {
+                lo: lo.clone(),
+                hi: hi.clone(),
+            }),
+            Domain::Set(set)
+                if let ExprKind::Builtin(BuiltinId::Domain, args) = &bind.set.kind
+                    && let [arg] = args.as_slice()
+                    && let ExprKind::Var(v) = arg.kind
+                    && matches!(self.var_sort(v), Sort::Seq(_)) =>
+            {
+                let lo = CoreVal::Static(self.tree.int(1));
+                let hi = self.cardinality(set.clone(), id)?;
+                Ok(ForallDomains::Interval { lo, hi })
+            }
+            Domain::Set(_) => Ok(ForallDomains::Unordered(domains)),
+        }
+    }
+
     /// A universal action loop tests members with the assignments already made. A single
     /// path per member can stop at the first false test. With multiple paths, count only
     /// where reordering the paths cannot change a reported error or effect.
@@ -1250,23 +1592,41 @@ impl<'a> Spec<'a> {
                 "a universal action over a set known only at run time in Init",
             );
         }
-        let (domains, reversed) = match domains {
-            ForallDomains::Unordered(domains) => (domains, false),
+        let (domains, order) = match domains {
+            ForallDomains::Unordered(domains) => (domains, MemberOrder::Listed),
+            ForallDomains::Interval { lo, hi } => {
+                let (before, after) = (self.complement(hi), self.complement(lo.clone()));
+                let order = MemberOrder::Rotated {
+                    first: lo,
+                    at: before.clone(),
+                };
+                let (lo, hi) = (before, after);
+                (vec![Domain::Interval { lo, hi }], order)
+            }
             ForallDomains::IntervalTail { first, last } => {
                 // Complementing both endpoints reverses the interval. The first member
                 // is already walked, and first < last ensures first + 1 fits.
                 let lo = CoreVal::Static(self.tree.int(!last));
                 let hi = CoreVal::Static(self.tree.int(!(first + 1)));
-                (vec![Domain::Interval { lo, hi }], true)
+                (vec![Domain::Interval { lo, hi }], MemberOrder::Reversed)
             }
         };
         let assigned = |st: &St<'a>| st.primed.iter().flatten().count();
         let done = Rc::new(Cont::Passed(assigned(&st)));
         let passes = |s: &mut Self, mut members: Vec<CoreVal>| {
-            if reversed {
-                let minus_one = CoreVal::Static(s.tree.int(-1));
-                let reverse = CoreExpr::Binary(CoreBinOp::Sub, minus_one, members[0].clone());
-                members[0] = s.bind(reverse, Sort::Int);
+            match &order {
+                MemberOrder::Listed => {}
+                MemberOrder::Reversed => members[0] = s.complement(members[0].clone()),
+                MemberOrder::Rotated { first, at } => {
+                    let leads = s.eq(members[0].clone(), at.clone(), id)?;
+                    let zero = CoreVal::Static(s.tree.int(0));
+                    let last = CoreExpr::Binary(CoreBinOp::Sub, zero, members[0].clone());
+                    members[0] = s.cond(
+                        leads,
+                        |_| Ok(first.clone()),
+                        |s| Ok(s.bind(last, Sort::Int)),
+                    )?;
+                }
             }
             let benv = s.bind_members(binds, members, env, id)?;
             s.region(|s| s.act(body, &benv, done.clone(), st.clone()))
@@ -1276,7 +1636,7 @@ impl<'a> Spec<'a> {
             let (_, members) = s.plan(domains.clone());
             s.looped(|s| passes(s, members)).map(|a| one_path(&a))
         })?;
-        let ways = self.order_free(reversed && single, id, |s| {
+        let ways = self.order_free(!matches!(order, MemberOrder::Listed) && single, id, |s| {
             let (plan, members) = s.plan(domains);
             if single {
                 let acc = s.b.fresh_temp(Sort::Bool);
@@ -1333,9 +1693,15 @@ impl<'a> Spec<'a> {
         } else {
             Order::Next
         };
+        let named = self.effects_of(x, env).any() && !self.facts.effects.at(x.id()).any();
+        if named {
+            return unsupported(
+                DeclineRule::EffectPlacement,
+                "an UNCHANGED of a name with effects",
+            );
+        }
         let mut parts = Vec::new();
         let mut host = UnchangedHost {
-            loops: self.loops,
             input: self.input,
             frames: &mut self.frames,
             assignment: if st.mode == Mode::Init {
@@ -1386,14 +1752,10 @@ impl<'a> Spec<'a> {
         }
         for (i, part) in parts.iter().enumerate().skip(at) {
             let (slot, now) = match part {
-                Part::Variable(v) if let Some(mid) = &self.intermediate => (
-                    *v,
-                    mid.primed[v.index()]
-                        .as_ref()
-                        .expect("complete intermediate")
-                        .value
-                        .clone(),
-                ),
+                Part::Variable(v) if let Some(mid) = &self.intermediate => {
+                    let now = mid.primed[v.index()].as_ref().map(|b| b.value.clone());
+                    (*v, now.map_or_else(|| self.undefined(*v, None), Ok)?)
+                }
                 Part::Variable(v) => {
                     let sort = self.var_sort(*v);
                     let now = match self.fixed.get(v) {
@@ -1431,7 +1793,7 @@ impl<'a> Spec<'a> {
                         Part::Apart(f, env) => self.binding(Given::Value, f.sub, env, &st),
                         Part::Whole(..) => unreachable!(),
                     };
-                    st.primed[slot.index()] = Some(binding.bind(now));
+                    st.primed[slot.index()] = Some(binding.bind(now, self.frames.loops));
                 }
                 // a variable assigned earlier on the path compares its value with the
                 // current one
@@ -1497,10 +1859,10 @@ impl<'a> Spec<'a> {
             .collect();
         let stmts = self.close();
         let checks = &self.input.checks;
-        let mut cs: Vec<(&'a Expr, FaultStage, Mode)> = checks
+        let mut cs: Vec<(ActiveConstraint<'a>, FaultStage, Mode)> = checks
             .constraints
             .iter()
-            .map(|c| (c.expr, FaultStage::Constraint, Mode::Candidate))
+            .map(|c| (*c, FaultStage::Constraint, Mode::Candidate))
             .collect();
         let phase = match st.mode {
             Mode::Init => EffectPhase::InitCheck,
@@ -1519,13 +1881,15 @@ impl<'a> Spec<'a> {
                     checks
                         .action_constraints
                         .iter()
-                        .map(|c| (c.expr, FaultStage::ActionConstraint, Mode::Step)),
+                        .map(|c| (*c, FaultStage::ActionConstraint, Mode::Step)),
                 );
                 EffectPhase::Successor
             }
         };
         let before = std::mem::replace(&mut self.phase, phase);
-        let judge = self.judge(&cs, &state);
+        let intermediate = self.intermediate.take();
+        let judge = self.at_levels(Some(ActionLevels::NEXT), |s| s.judge(&cs, &state));
+        self.intermediate = intermediate;
         self.phase = before;
         let judge = judge?;
         Ok(prefix(
@@ -1536,7 +1900,11 @@ impl<'a> Spec<'a> {
 
     /// The constraints `cs` on the candidate `state`, in order: a false one prunes it with no
     /// later one evaluated
-    fn judge(&mut self, cs: &[(&'a Expr, FaultStage, Mode)], state: &[CoreVal]) -> R<Judge> {
+    fn judge(
+        &mut self,
+        cs: &[(ActiveConstraint<'a>, FaultStage, Mode)],
+        state: &[CoreVal],
+    ) -> R<Judge> {
         let Some(((c, stage, mode), rest)) = cs.split_first() else {
             return Ok(Judge::Keep);
         };
@@ -1545,14 +1913,22 @@ impl<'a> Spec<'a> {
             primed: state
                 .iter()
                 .cloned()
-                .map(|v| Some(Binding::Stored.bind(v)))
+                .map(|v| Some(Binding::Stored.bind(v, 0)))
                 .collect(),
         };
         let entries = self.entries;
         self.open();
         let before = std::mem::replace(&mut self.stage, *stage);
         // a path that stops belongs to the constraint's stage, so its site is made in it
-        let r = match self.truth(c, &None, &st, "a constraint") {
+        let held = match c.asks {
+            ConstraintUse::Prunes | ConstraintUse::Tracks => {
+                self.truth(c.expr, &None, &st, "a constraint")
+            }
+            ConstraintUse::Counts { place, predicate } => (self)
+                .count_witness(place, predicate, &st)
+                .map(|()| self.bool(true)),
+        };
+        let r = match held {
             Ok(v) => Ok(v),
             Err(h) => Err(self.closed(h)),
         };

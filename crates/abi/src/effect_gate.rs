@@ -333,9 +333,6 @@ impl sealed::Owner for SearchAuthority {
 ///
 /// Each operation consumes its token. No file handle or command builder escapes
 ///
-/// The runner form defines only the framed protocol for the parent process, which captures the
-/// runner's output
-///
 /// ```
 /// use warpspec_abi::effect_gate::*;
 /// warpspec_abi::effect_io!();
@@ -364,36 +361,6 @@ impl sealed::Owner for SearchAuthority {
 /// ```
 #[macro_export]
 macro_rules! effect_io {
-    (runner) => {
-        mod effect_io {
-            use ::std::io::{self, Write};
-
-            /// A single framed message to the parent, which decides whether to publish it
-            pub(super) struct RunnerPipe(::std::string::String);
-
-            impl RunnerPipe {
-                pub(super) fn frame(text: &str) -> Self {
-                    let mut message = ::std::string::String::new();
-                    for line in text.split('\n') {
-                        message.push_str("print: ");
-                        message.push_str(line);
-                        message.push('\n');
-                    }
-                    Self(message)
-                }
-
-                pub(super) fn as_bytes(&self) -> &[u8] {
-                    self.0.as_bytes()
-                }
-
-                pub(super) fn send(self) -> io::Result<()> {
-                    let mut pipe = io::stdout().lock();
-                    pipe.write_all(self.as_bytes())?;
-                    pipe.flush()
-                }
-            }
-        }
-    };
     () => {
         /// TLA+ operations authorized by the effect gate
         // consumers use different subsets of the sealed operations

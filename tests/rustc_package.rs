@@ -115,6 +115,7 @@ fn check(work: &Path, name: &str, tla: &str, cfg: &str) -> Checked {
                 claim.clone(),
                 CompiledRegisters::Unused(ready.prove_unused().unwrap()),
                 CompiledSeenStates::Unused(ready.prove_unused().unwrap()),
+                Default::default(),
             )?;
             let (searched, verified) = ready.accept_claim(exit)?;
             let settled = Settled::of(&searched.finish(verified)?.report);

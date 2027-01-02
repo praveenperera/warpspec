@@ -18,6 +18,8 @@ pub struct CheckpointReport {
     pub save_s: Option<f64>,
     /// Last saved depth
     pub depth: Option<u64>,
+    /// Whether `--recover` takes it, which needs the registers a model wrote with `TLCSet`
+    pub resumable: bool,
     /// Storage mode
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
@@ -140,7 +142,7 @@ mod tests {
         record::<Arena>(arena, "name");
         record::<CheckpointManifest>(manifest.clone(), "intern");
         record::<CheckpointReport>(
-            json!({"dir":"state","depth":2,"saves":1,"save_s":0.5,"mode":"exact",
+            json!({"dir":"state","depth":2,"resumable":true,"saves":1,"save_s":0.5,"mode":"exact",
             "recovered_from":"old","recovered_depth":1,"seconds_total":2.5}),
             "dir",
         );

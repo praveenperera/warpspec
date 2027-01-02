@@ -1419,7 +1419,7 @@ fn generate_regression_effects_pruned_trace_file_and_env_isolation() {
         assert_eq!(fb.status.code(), Some(1), "{backend}: {}", stdout(&fb));
         assert!(
             stdout(&fb).contains(if matches!(backend, "jit" | "rustc") {
-                "requires the interpreter"
+                "generation whose choices print or write TLC registers"
             } else {
                 "cannot reproduce TLC's per-successor TLCSet/Print/PrintT side effects"
             }),
@@ -1427,7 +1427,7 @@ fn generate_regression_effects_pruned_trace_file_and_env_isolation() {
             stdout(&fb)
         );
 
-        // 2. Single-successor CONSTRAINT effect alongside INVARIANT is refused
+        // 2. A step with one choice runs its CONSTRAINT's effect after its INVARIANT, as TLC does
         let sc = tlc_on(
             backend,
             dir.path(),
@@ -1441,13 +1441,9 @@ fn generate_regression_effects_pruned_trace_file_and_env_isolation() {
                 "SingleConstraintEffect",
             ],
         );
-        assert_eq!(sc.status.code(), Some(1), "{backend}: {}", stdout(&sc));
+        assert_eq!(sc.status.code(), Some(0), "{backend}: {}", stdout(&sc));
         assert!(
-            stdout(&sc).contains(if matches!(backend, "jit" | "rustc") {
-                "requires the interpreter"
-            } else {
-                "cannot reproduce TLC's per-successor TLCSet/Print/PrintT side effects"
-            }),
+            stdout(&sc).contains("The number of states generated: 3"),
             "{backend}: {}",
             stdout(&sc)
         );
@@ -1587,23 +1583,18 @@ fn generate_regression_effects_pruned_trace_file_and_env_isolation() {
                 "SolePrint",
             ],
         );
-        if matches!(backend, "jit" | "rustc") {
-            assert_eq!(sole.status.code(), Some(1), "{}", stdout(&sole));
-            assert!(stdout(&sole).contains("requires the interpreter"));
-        } else {
-            assert_eq!(
-                sole.status.code(),
-                Some(0),
-                "{backend}: {}\n{}",
-                stdout(&sole),
-                stderr(&sole)
-            );
-            assert!(
-                stdout(&sole).contains("The number of states generated: 4\n"),
-                "{backend}: {}",
-                stdout(&sole)
-            );
-        }
+        assert_eq!(
+            sole.status.code(),
+            Some(0),
+            "{backend}: {}\n{}",
+            stdout(&sole),
+            stderr(&sole)
+        );
+        assert!(
+            stdout(&sole).contains("The number of states generated: 4\n"),
+            "{backend}: {}",
+            stdout(&sole)
+        );
         // 5. Inherited WARPSPEC_SIMULATE_GENERATE=1 must NOT override explicit --simulate
         let mut env = vec![
             ("WARPSPEC_SIMULATE_GENERATE", "1"),
@@ -1802,6 +1793,7 @@ fn compiled_walk_rejects_false_evidence_on_the_active_startup() {
                     &package,
                     package.lir().unwrap().meta.init_generated,
                     claim,
+                    None,
                 )
             },
         );

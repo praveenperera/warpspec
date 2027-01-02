@@ -1079,10 +1079,10 @@ mod tests {
         let covered = |at, f, args: Vec<V>, one_worker, prints| {
             check_module(&module(at, f, args, one_worker, prints), None).is_ok()
         };
-        let set = || vec![V::bool(true), V::u64(1), V::i64(1), V::i64(2)];
-        let read = || vec![V::u64(1), V::i64(1)];
+        let set = || vec![V::bool(true), V::u64(1), V::u64(0), V::i64(1), V::i64(2)];
+        let read = || vec![V::u64(1), V::u64(0), V::i64(1)];
         let draw = || vec![V::u64(1), V::u32(3)];
-        let begin = || vec![V::bool(true), V::u64(1)];
+        let begin = || vec![V::bool(true), V::u64(1), V::u64(0)];
         let text = || vec![V::u64(0), V::bool(true), V::u64(0), V::u32(0)];
         let end = || vec![V::u64(0), V::bool(true)];
         // a search that only reads leaves the registers as Init left them

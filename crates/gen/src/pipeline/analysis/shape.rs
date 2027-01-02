@@ -79,7 +79,11 @@ pub(crate) enum Guessed {}
 pub(crate) enum Proven {}
 
 impl Claim for Guessed {
-    const REGISTER: Option<Span> = Some(Span::OPEN);
+    /// Nothing bounds a register or a level, so a stored one gets this much room and is checked
+    const REGISTER: Option<Span> = Some(Span {
+        lo: Some(-1 << 24),
+        hi: Some((1 << 24) - 1),
+    });
 }
 
 impl Claim for Proven {

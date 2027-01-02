@@ -11,7 +11,8 @@ use super::super::entries::Evaluated;
 use super::super::env::{Bound, Callable, Env};
 use super::super::varying::varies;
 use super::super::{
-    Halt, R, Spec, St, decline, members, model_member, sorts, static_int, static_str, unsupported,
+    Halt, R, Spec, St, decline, members, model_member, sorts, static_bool, static_int, static_str,
+    unsupported,
 };
 use super::branch::selection;
 use super::compare::{comparable, mixed};
@@ -31,7 +32,7 @@ impl<'a> Spec<'a> {
         &mut self,
         e: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         d: Demand,
     ) -> R<Evaluated> {
         let id = Some(e.id());
@@ -63,7 +64,7 @@ impl<'a> Spec<'a> {
         f: &'a Expr,
         args: &'a [Expr],
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         d: Demand,
         id: Option<ExprId>,
     ) -> R<Evaluated> {
@@ -84,7 +85,7 @@ impl<'a> Spec<'a> {
         record: &'a Expr,
         name: Name,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let r = self.value(record, env, st)?;
@@ -293,7 +294,7 @@ impl<'a> Spec<'a> {
     }
 
     /// An unselected constructor still evaluates its bounds in order
-    pub(super) fn discarded(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<()> {
+    pub(super) fn discarded(&mut self, e: &'a Expr, env: &Env<'a>, st: &St<'a>) -> R<()> {
         if let Some(c) = self.constructor(e, env) {
             self.bind_sets(c.binds, &c.env, st, Some(e.id()))?;
         } else {
@@ -308,7 +309,7 @@ impl<'a> Spec<'a> {
         &mut self,
         f: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
     ) -> R<Option<Lambda<'a>>> {
         if let ExprKind::Field(record, name) = &f.kind
             && let Some((row, inner)) = self.unwrap_set_tracked(st, record, env)
@@ -348,7 +349,7 @@ impl<'a> Spec<'a> {
         f: &'a Expr,
         args: &'a [Expr],
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         if let Some((items, at)) = selection(f, args) {
@@ -422,7 +423,7 @@ impl<'a> Spec<'a> {
         seq: &'a Expr,
         test: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let value = self.value(seq, env, st)?;
@@ -481,33 +482,7 @@ impl<'a> Spec<'a> {
         self.sequence_walk(len, cap, id, |s, i, acc| {
             let within = static_int(&i).is_some_and(|i| u64::try_from(i).is_ok_and(|i| i <= limit));
             let x = s.apply(value.clone(), i, id)?;
-            let inner = s.push_env(&outer, vec![Bound::value(x.clone())]);
-            let keep = s.callback(|s| s.unfold(|s| s.value(body, &inner, st)))?;
-            // the module checks the return type after the callback has returned
-            let error = (
-                FaultCause::ModuleError,
-                "SelectSeq expected a Boolean result".into(),
-            );
-            let keep = match sorts::of(&keep) {
-                Sort::Bool => keep,
-                Sort::Dynamic if s.has_arena() => s.of_kind(keep, Sort::Bool, error, id),
-                Sort::Dynamic | Sort::Bottom => {
-                    return unsupported(
-                        DeclineRule::RuntimeOperand,
-                        "an unknown SelectSeq predicate result",
-                    );
-                }
-                Sort::Int
-                | Sort::Str
-                | Sort::Symbol
-                | Sort::Model
-                | Sort::Set(_)
-                | Sort::Seq(_)
-                | Sort::Tuple(_)
-                | Sort::Record(_)
-                | Sort::Variants(_)
-                | Sort::Function { .. } => return s.fail(error.0, error.1, id),
-            };
+            let keep = s.sequence_test("SelectSeq", (body, &outer), vec![x.clone()], st, id)?;
             s.cond(
                 keep,
                 |s| {
@@ -521,6 +496,141 @@ impl<'a> Spec<'a> {
                 |_| Ok(acc.clone()),
             )
         })
+    }
+
+    /// What `method` gets from its operator, the definition `body` in `outer`, on `args`
+    fn sequence_test(
+        &mut self,
+        method: &str,
+        (body, outer): (&'a Expr, &Env<'a>),
+        args: Vec<CoreVal>,
+        st: &St<'a>,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let inner = self.push_env(outer, args.into_iter().map(Bound::value).collect());
+        let holds = self.callback(|s| s.unfold(|s| s.value(body, &inner, st)))?;
+        // the module checks the return type after the callback has returned
+        let error = (
+            FaultCause::ModuleError,
+            format!("{method} expected a Boolean result"),
+        );
+        match sorts::of(&holds) {
+            Sort::Bool => Ok(holds),
+            Sort::Dynamic if self.has_arena() => Ok(self.of_kind(holds, Sort::Bool, error, id)),
+            Sort::Dynamic | Sort::Bottom => unsupported(
+                DeclineRule::RuntimeOperand,
+                format!("an unknown {method} predicate result"),
+            ),
+            Sort::Int
+            | Sort::Str
+            | Sort::Symbol
+            | Sort::Model
+            | Sort::Set(_)
+            | Sort::Seq(_)
+            | Sort::Tuple(_)
+            | Sort::Record(_)
+            | Sort::Variants(_)
+            | Sort::Function { .. } => self.fail(error.0, error.1, id),
+        }
+    }
+
+    /// `SortSeq(seq, before)`, TLC's insertion sort: each element moves past the sorted ones
+    /// before it until it comes before none
+    pub(in crate::pipeline::specialize) fn sort_sequence(
+        &mut self,
+        seq: &'a Expr,
+        before: &'a Expr,
+        env: &Env<'a>,
+        st: &St<'a>,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let value = self.value(seq, env, st)?;
+        let before = self.callable(before, env)?;
+        let (body, outer, literal) = self.method_operand(before);
+        if literal {
+            return unsupported(
+                DeclineRule::UnprovenOperation,
+                "SortSeq with a literal instead of an operator",
+            );
+        }
+        let cap = match &value {
+            CoreVal::Static(v) => match v.node() {
+                Node::Seq(xs) => u32::try_from(xs.len()).ok(),
+                Node::Bool(_)
+                | Node::Int(_)
+                | Node::Str(_)
+                | Node::Model(_)
+                | Node::Set(_)
+                | Node::Rec(_)
+                | Node::Fun(_) => {
+                    let error = "SortSeq expected a sequence".into();
+                    return self.fail(FaultCause::ModuleError, error, id);
+                }
+            },
+            CoreVal::Dynamic(_, Sort::Seq(_) | Sort::Tuple(_)) => {
+                let shape = self.shape(&value);
+                self.shapes.run(shape).1
+            }
+            CoreVal::Dynamic(..) => {
+                return unsupported(
+                    DeclineRule::OperandSort,
+                    "SortSeq of a value whose sort is no sequence",
+                );
+            }
+        };
+        let Some(cap) = cap else {
+            return unsupported(
+                DeclineRule::LoweringCapacityLimit,
+                "SortSeq of a sequence whose length no stored form bounds",
+            );
+        };
+        let len = self.length(&value, id)?;
+        self.sequence_walk(len, Some(cap), id, |s, i, sorted| {
+            let Some(at) = static_int(&i).and_then(|i| usize::try_from(i).ok()) else {
+                return unsupported(DeclineRule::UnprovenOperation, "SortSeq in a loop");
+            };
+            s.charge(at)?;
+            let mut xs = (1..at)
+                .map(|k| s.int(k).and_then(|k| s.apply(sorted.clone(), k, id)))
+                .collect::<R<Vec<_>>>()?;
+            xs.push(s.apply(value.clone(), i, id)?);
+            s.sink(xs, at - 1, (body, &outer), st, id)
+        })
+    }
+
+    /// The sequence `xs` once its element at `at` moves past each before it that it sorts
+    /// before, the rest in order
+    fn sink(
+        &mut self,
+        mut xs: Vec<CoreVal>,
+        mut at: usize,
+        before: (&'a Expr, &Env<'a>),
+        st: &St<'a>,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        while at > 0 {
+            let pair = vec![xs[at].clone(), xs[at - 1].clone()];
+            let moves = self.sequence_test("SortSeq", before, pair, st, id)?;
+            match static_bool(&moves) {
+                Some(true) => {
+                    xs.swap(at, at - 1);
+                    at -= 1;
+                }
+                Some(false) => break,
+                None => {
+                    let stays = xs.clone();
+                    return self.cond(
+                        moves,
+                        |s| {
+                            xs.swap(at, at - 1);
+                            s.sink(xs, at - 1, before, st, id)
+                        },
+                        |s| s.make_seq(stays, id),
+                    );
+                }
+            }
+        }
+        self.make_seq(xs, id)
     }
 
     /// `Len(s)` for a value whose sort is a sequence
@@ -597,7 +707,7 @@ impl<'a> Spec<'a> {
         &mut self,
         args: &'a [Expr],
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<Evaluated> {
         let mut vs = Vec::with_capacity(args.len());

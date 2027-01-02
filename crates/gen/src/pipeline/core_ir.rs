@@ -53,6 +53,8 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::ControlFlow;
 use std::rc::Rc;
 
+use warpspec_abi::RunRegister;
+use warpspec_lir::ir::CheckUses;
 use warpspec_sema::hir::{ExprId, VarId};
 use warpspec_sema::startup::{ActionArgs, CapturedScope, Compound, StartupRegister, TemporalTest};
 use warpspec_value::ResourceStop;
@@ -76,27 +78,139 @@ pub enum EffectPhase {
     InitCheck,
     /// An action of Next or a constraint on its successor, done once per state expanded
     Successor,
-    /// An invariant or the VIEW on one state, done every time it is evaluated
+    /// An invariant on one state, done each time the search checks it. The VIEW, the atoms of
+    /// temporal checks and the PROPERTIES of an initial state share it and have no effects, as the
+    /// search evaluates them as often as it likes
     State,
+    /// A `[][A]_v` PROPERTY on one step, done each time the search checks it
+    Step,
 }
 
-/// An effect's phase and, for a [`EffectPhase::Successor`] effect outside a run-time loop,
-/// its number: effects are numbered from 1 in walk order across Next's slots
+/// An effect's phase and, for a [`EffectPhase::Successor`] effect, its number: effects are
+/// numbered from 1 in walk order across Next's slots. One inside a run-time loop has one number
+/// for every iteration, which lowering tells apart by their place in the loop
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct EffectSite {
     pub phase: EffectPhase,
     pub number: Option<u64>,
+    /// Whether an earlier walk of the same expressions wrote this effect under this number, so
+    /// the runtime, which does a number once for each state expanded, does it only where that one
+    /// did not run
+    pub again: bool,
+    pub loops: Loops,
+}
+
+/// The run-time loops around an effect
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Loops {
+    /// How many there are
+    pub around: u32,
+    /// Those whose iterations share the effect, by place from the outermost: the loops between a
+    /// name and a use of it, where TLC evaluates the name once
+    pub shared: u64,
+}
+
+impl Loops {
+    /// How many tell one occurrence of the effect from another
+    pub fn counted(self) -> u32 {
+        self.around - self.shared.count_ones()
+    }
+
+    /// Whether the iterations of the loop at `place` share the effect
+    pub fn shares(self, place: u32) -> bool {
+        1u64.checked_shl(place)
+            .is_some_and(|bit| self.shared & bit != 0)
+    }
+}
+
+/// What TLC writes an operand of a print as: the text of its values, and around them the text of
+/// what TLC prints by its description, as `Nat`
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Shown<V = CoreVal>(Vec<ShownPart<V>>);
+
+/// A part of a printed operand
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ShownPart<V = CoreVal> {
+    Text(String),
+    /// A value, written as TLC writes it on one line
+    Value(V),
+}
+
+impl<V> From<V> for Shown<V> {
+    fn from(v: V) -> Self {
+        Self(vec![ShownPart::Value(v)])
+    }
+}
+
+impl<V> Shown<V> {
+    /// `text` alone
+    pub fn text(text: &str) -> Self {
+        Self(vec![ShownPart::Text(text.into())])
+    }
+
+    /// `parts` between `open` and `close`, with a comma between each two
+    pub fn list(open: &str, parts: Vec<Self>, close: &str) -> Self {
+        let mut out = vec![ShownPart::Text(open.into())];
+        for (i, part) in parts.into_iter().enumerate() {
+            if i > 0 {
+                out.push(ShownPart::Text(", ".into()));
+            }
+            out.extend(part.0);
+        }
+        out.push(ShownPart::Text(close.into()));
+        Self(out)
+    }
+
+    pub fn parts(&self) -> &[ShownPart<V>] {
+        &self.0
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &V> {
+        self.0.iter().filter_map(|part| match part {
+            ShownPart::Text(_) => None,
+            ShownPart::Value(v) => Some(v),
+        })
+    }
+
+    /// The operand with `f` of each value
+    pub fn try_map<W, E>(&self, mut f: impl FnMut(&V) -> Result<W, E>) -> Result<Shown<W>, E> {
+        let parts = self.0.iter().map(|part| {
+            Ok(match part {
+                ShownPart::Text(text) => ShownPart::Text(text.clone()),
+                ShownPart::Value(v) => ShownPart::Value(f(v)?),
+            })
+        });
+        parts.collect::<Result<_, E>>().map(Shown)
+    }
+
+    /// The whole text, where `shown` gives the text of every value
+    pub fn written(&self, mut shown: impl FnMut(&V) -> Option<String>) -> Option<String> {
+        (self.0.iter())
+            .map(|part| match part {
+                ShownPart::Text(text) => Some(text.clone()),
+                ShownPart::Value(v) => shown(v),
+            })
+            .collect()
+    }
+}
+
+/// The register startup left under `key`, none for a name or a number no compiled search reads
+pub fn run_register(key: &StartupRegister) -> Option<RunRegister> {
+    match key {
+        StartupRegister::Index(i) => u32::try_from(*i).ok().map(RunRegister::Index),
+        StartupRegister::Named(_) => None,
+    }
 }
 
 /// An ordered effect with no result, over Core operands or their frozen values
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Effect<V = CoreVal> {
     /// `Print(value, label)`: the label's text, then the value's
-    Print { label: V, value: V },
+    Print { label: Shown<V>, value: Shown<V> },
     /// `PrintT(value)`
-    PrintT { value: V },
+    PrintT { value: Shown<V> },
     /// `TLCSet(key, value)`
-    WriteRegister { key: StartupRegister, value: V },
+    WriteRegister { key: RunRegister, value: V },
 }
 
 /// What a [`Stmt::Let`] binds
@@ -105,11 +219,26 @@ pub enum Def {
     /// A pure node over operands already defined; a partial one (`\div`, `%`, application,
     /// `Head`, `Tail`) follows the check that guards it or is total on its operands
     Expr(CoreExpr),
-    /// `TLCGet(key)` of an integer register: an effect whose result binds like any other
-    ReadRegister {
-        key: StartupRegister,
-        site: EffectSite,
-    },
+    /// `TLCGet(key)` of an integer register: an effect whose result binds like any other. It
+    /// follows a check of [`Def::RegisterSet`] unless every run sets the register before it. A
+    /// count of witnesses is 0 until it is set, and needs no check
+    ReadRegister { key: RunRegister, site: EffectSite },
+    /// Whether register `key` is set, read where the walk stands
+    RegisterSet { key: RunRegister, site: EffectSite },
+    /// `TLCGet("level")`, which no effect changes during one expansion
+    ReadLevel(LevelOf),
+}
+
+/// The state whose level an expression reads
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LevelOf {
+    /// The state Next expands
+    Expanded,
+    /// A successor of that state, or an initial state where the search expands none
+    Checked,
+    /// A state this many steps past the one Next expands, which the right action of a
+    /// composition nested in another starts from
+    Composed(u32),
 }
 
 /// One ordered statement of a region
@@ -417,7 +546,8 @@ fn init_stmts(
                 p.insert(*dst, value(p, v)?);
             }
             Stmt::Let {
-                def: Def::Expr(_), ..
+                def: Def::Expr(_) | Def::ReadLevel(_),
+                ..
             }
             | Stmt::If { .. }
             | Stmt::Fold { .. }
@@ -425,7 +555,7 @@ fn init_stmts(
                 return Err(dynamic_init());
             }
             Stmt::Let {
-                def: Def::ReadRegister { .. },
+                def: Def::ReadRegister { .. } | Def::RegisterSet { .. },
                 ..
             } => {
                 return Err(DeclineReason::UnsupportedEffect {
@@ -440,15 +570,15 @@ fn init_stmts(
             }
             Stmt::Effect { effect, .. } => emit(match effect {
                 Effect::WriteRegister { key, value: v } => InitAction::WriteRegister {
-                    key: key.clone(),
+                    key: *key,
                     value: value(p, v)?,
                 },
                 Effect::Print { label, value: v } => InitAction::Print {
-                    label: value(p, label)?,
-                    value: value(p, v)?,
+                    label: label.try_map(|v| value(p, v))?,
+                    value: v.try_map(|v| value(p, v))?,
                 },
                 Effect::PrintT { value: v } => InitAction::PrintT {
-                    value: value(p, v)?,
+                    value: v.try_map(|v| value(p, v))?,
                 },
             })?,
         }
@@ -924,6 +1054,8 @@ struct Binding {
     /// Whether it was bound to a cheap node that always gives a value
     cheap: bool,
     entry: Option<Rc<Entry>>,
+    /// The place of the loop whose iterations each give it another value, for the member of one
+    varies_in: Option<u32>,
 }
 
 /// A function that differs from `base` at `key`, a key of it, where it gives `value`
@@ -952,8 +1084,17 @@ pub struct Mark {
     temps: usize,
     sites: usize,
     scopes: usize,
-    effects: u64,
+    effects: EffectNumbers,
     lift: Option<Lift>,
+}
+
+/// Where a walk stands in the numbers of the successor effects
+#[derive(Clone, Copy, Debug, Default)]
+struct EffectNumbers {
+    /// The number of the last effect written
+    last: u64,
+    /// The highest number any walk gave
+    highest: u64,
 }
 
 impl Mark {
@@ -964,13 +1105,13 @@ impl Mark {
 }
 
 /// Writes ordered statements into nested scopes, with exact structural CSE over the scopes
-/// that dominate the current point, and numbers effects in walk order
+/// that dominate the current point, and numbers effects in walk order. A walk made again
+/// ([`Self::number_from`]) gives each effect the number the first one gave it
 pub struct CoreBuilder {
     temps: Vec<Sort>,
     sites: Vec<FaultSite>,
     scopes: Vec<Scope>,
-    /// The number of the last successor effect written
-    effects: u64,
+    effects: EffectNumbers,
     /// How each temporary was bound, by id
     bound: Vec<Binding>,
     /// Where cheap nodes are lifted to, none to bind each where it is met
@@ -990,7 +1131,7 @@ impl CoreBuilder {
             temps: Vec::new(),
             sites: Vec::new(),
             scopes: vec![Scope::default()],
-            effects: 0,
+            effects: EffectNumbers::default(),
             bound: Vec::new(),
             lift: None,
         }
@@ -1002,6 +1143,23 @@ impl CoreBuilder {
         self.temps.push(sort);
         self.bound.push(Binding::default());
         t
+    }
+
+    /// Notes that each iteration of the loop at `place` gives `t` another value
+    pub fn varies_in(&mut self, t: TempId, place: u32) {
+        if let Some(bound) = self.bound.get_mut(t.0 as usize) {
+            bound.varies_in = Some(place);
+        }
+    }
+
+    /// Whether each iteration of the loop at `place` gives `v` another value
+    pub fn varies(&self, v: &CoreVal, place: u32) -> bool {
+        match v {
+            CoreVal::Static(_) => false,
+            CoreVal::Dynamic(t, _) => {
+                (self.bound.get(t.0 as usize)).is_some_and(|b| b.varies_in == Some(place))
+            }
+        }
     }
 
     /// Lifts the cheap nodes bound from here on to the innermost open scope, and gives what
@@ -1120,14 +1278,37 @@ impl CoreBuilder {
         self.lift = mark.lift;
     }
 
-    /// The site of an effect of `phase`, numbered when the runtime counts it: a successor
-    /// effect outside a run-time loop (`looped` false)
-    pub fn effect_site(&mut self, phase: EffectPhase, looped: bool) -> EffectSite {
-        let number = (phase == EffectPhase::Successor && !looped).then(|| {
-            self.effects += 1;
-            self.effects
-        });
-        EffectSite { phase, number }
+    /// The site of an effect of `phase`, numbered when the runtime counts it: a successor effect
+    pub fn effect_site(&mut self, phase: EffectPhase, loops: Loops) -> EffectSite {
+        if phase != EffectPhase::Successor {
+            return EffectSite {
+                phase,
+                number: None,
+                again: false,
+                loops,
+            };
+        }
+        let EffectNumbers { last, highest } = &mut self.effects;
+        *last += 1;
+        let again = *last <= *highest;
+        *highest = (*highest).max(*last);
+        EffectSite {
+            phase,
+            number: Some(*last),
+            again,
+            loops,
+        }
+    }
+
+    /// The number of the last successor effect this walk wrote, 0 before the first
+    pub fn last_effect(&self) -> u64 {
+        self.effects.last
+    }
+
+    /// Numbers the next successor effect right after `last`, one a walk gave. Gives where this
+    /// walk stood
+    pub fn number_from(&mut self, last: u64) -> u64 {
+        std::mem::replace(&mut self.effects.last, last)
     }
 
     fn top(&mut self) -> &mut Scope {
@@ -1222,12 +1403,34 @@ impl CoreBuilder {
     }
 
     /// Binds a read of integer register `key`, never shared with another read
-    pub fn read_register(&mut self, key: StartupRegister, site: EffectSite) -> CoreVal {
+    pub fn read_register(&mut self, key: RunRegister, site: EffectSite) -> CoreVal {
         let dst = self.fresh_temp(Sort::Int);
         self.push(Stmt::Let {
             dst,
             sort: Sort::Int,
             def: Def::ReadRegister { key, site },
+        });
+        CoreVal::Dynamic(dst, Sort::Int)
+    }
+
+    /// Binds whether register `key` is set, never shared with another read
+    pub fn register_set(&mut self, key: RunRegister, site: EffectSite) -> CoreVal {
+        let dst = self.fresh_temp(Sort::Bool);
+        self.push(Stmt::Let {
+            dst,
+            sort: Sort::Bool,
+            def: Def::RegisterSet { key, site },
+        });
+        CoreVal::Dynamic(dst, Sort::Bool)
+    }
+
+    /// Binds the level of `of`
+    pub fn read_level(&mut self, of: LevelOf) -> CoreVal {
+        let dst = self.fresh_temp(Sort::Int);
+        self.push(Stmt::Let {
+            dst,
+            sort: Sort::Int,
+            def: Def::ReadLevel(of),
         });
         CoreVal::Dynamic(dst, Sort::Int)
     }
@@ -1402,7 +1605,7 @@ fn calls_runtime(stmt: &Stmt) -> bool {
         stmt,
         Stmt::Effect { .. }
             | Stmt::Let {
-                def: Def::ReadRegister { .. },
+                def: Def::ReadRegister { .. } | Def::RegisterSet { .. } | Def::ReadLevel(_),
                 ..
             }
     )
@@ -1420,6 +1623,21 @@ pub(super) fn invariant_needs_runtime(inv: &Invariant) -> bool {
     block_needs_runtime(&inv.body)
 }
 
+/// Whether evaluating a state check writes a TLC register
+pub(super) fn invariant_writes_registers(inv: &Invariant) -> bool {
+    let mut found = false;
+    each_block_stmt(&inv.body, &mut |s| {
+        found |= matches!(
+            s,
+            Stmt::Effect {
+                effect: Effect::WriteRegister { .. },
+                ..
+            }
+        )
+    });
+    found
+}
+
 /// Whether walking an action observes or modifies the runtime
 pub(super) fn action_needs_runtime(a: &Action) -> bool {
     let mut found = false;
@@ -1431,6 +1649,38 @@ pub(super) fn action_needs_runtime(a: &Action) -> bool {
 pub(super) fn block_needs_runtime(block: &Block) -> bool {
     let mut found = false;
     each_block_stmt(block, &mut |s| found |= calls_runtime(s));
+    found
+}
+
+/// Which checks print, or read or write a TLC register. Those of a `[][A]_v` PROPERTY count with
+/// the invariants', which the search checks beside them
+pub(super) fn checks_with_effects(p: &CoreProgram) -> CheckUses {
+    struct Judges<'f>(&'f mut dyn FnMut(&Stmt));
+    impl<'a> Visit<'a> for Judges<'_> {
+        fn judge(&mut self, j: &'a Judge) {
+            each_judge_stmt(j, self.0);
+        }
+    }
+    let shared = |s: &Stmt| {
+        matches!(
+            s,
+            Stmt::Effect { .. }
+                | Stmt::Let {
+                    def: Def::ReadRegister { .. } | Def::RegisterSet { .. },
+                    ..
+                }
+        )
+    };
+    let mut found = CheckUses::default();
+    for slot in &p.next {
+        Judges(&mut |s| found.constraints |= shared(s)).action(&slot.body);
+    }
+    for inv in &p.invariants {
+        each_block_stmt(&inv.body, &mut |s| found.invariants |= shared(s));
+    }
+    for property in p.live.iter().flat_map(LiveProgram::action_properties) {
+        each_block_stmt(property, &mut |s| found.invariants |= shared(s));
+    }
     found
 }
 
@@ -1606,22 +1856,42 @@ mod tests {
         let site = EffectSite {
             phase: EffectPhase::State,
             number: None,
+            again: false,
+            loops: Loops::default(),
         };
-        let r = StartupRegister::Index(0);
-        assert_ne!(b.read_register(r.clone(), site), b.read_register(r, site));
+        let r = RunRegister::Index(0);
+        assert_ne!(b.read_register(r, site), b.read_register(r, site));
     }
 
-    /// Successor effects outside loops are numbered from 1 in the order they are written
+    /// Successor effects are numbered from 1 in the order they are written
     #[test]
     fn successor_effects_number_in_walk_order() {
         let mut b = CoreBuilder::new();
-        let first = b.effect_site(EffectPhase::Successor, false);
-        let looped = b.effect_site(EffectPhase::Successor, true);
-        let init = b.effect_site(EffectPhase::Init, false);
-        let second = b.effect_site(EffectPhase::Successor, false);
+        let first = b.effect_site(EffectPhase::Successor, Loops::default());
+        let init = b.effect_site(EffectPhase::Init, Loops::default());
+        let second = b.effect_site(EffectPhase::Successor, Loops::default());
         assert_eq!(
-            (first.number, looped.number, init.number, second.number),
-            (Some(1), None, None, Some(2))
+            (first.number, init.number, second.number),
+            (Some(1), None, Some(2))
+        );
+    }
+
+    /// A second walk of the same effects repeats their numbers, and says so, and what follows
+    /// both is numbered after them
+    #[test]
+    fn a_walk_made_again_repeats_its_effect_numbers() {
+        let mut b = CoreBuilder::new();
+        let sites = |b: &mut CoreBuilder, n: usize| -> Vec<_> {
+            (0..n)
+                .map(|_| b.effect_site(EffectPhase::Successor, Loops::default()))
+                .map(|site| (site.number, site.again))
+                .collect()
+        };
+        assert_eq!(sites(&mut b, 2), [(Some(1), false), (Some(2), false)]);
+        assert_eq!(b.number_from(0), 2);
+        assert_eq!(
+            sites(&mut b, 3),
+            [(Some(1), true), (Some(2), true), (Some(3), false)]
         );
     }
 }

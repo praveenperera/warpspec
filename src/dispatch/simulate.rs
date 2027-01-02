@@ -1,4 +1,5 @@
 //! Bind each walk to one startup and publish only the verified result
+use super::effects::searched;
 use super::policy::{FallbackDecision, Policy};
 use super::warm::keep::{Candidate, Cold, Searched};
 use super::{
@@ -152,8 +153,8 @@ fn execute(
             output,
         );
     }
-    if ready.needs_tlc_runtime() {
-        return retry(ready, Fallback::new(FallbackKind::Routed(Route::TlcRuntime), "this walk requires the interpreter for TLC runtime operations, properties or seeded draws".into()), output);
+    if ready.transcript_needs_interpreter() {
+        return retry(ready, Fallback::new(FallbackKind::Routed(Route::TlcRuntime), "this walk requires the interpreter for random or host values, properties or seeded draws".into()), output);
     }
     let snap = match ready.snapshot() {
         Ok(s) => s.clone(),
@@ -306,20 +307,26 @@ fn execute(
             .install_arena(exit.take_arena().as_deref())
             .map_err(Stop::Fault)?;
     }
-    let (claim, regs, seen) = exit.into_parts();
+    let (claim, registers, seen) = exit.into_parts();
     if let SearchExit::Stopped(stop) = claim.outcome() {
         let reason = super::claim_decline(engine, &stop.reason, output)?;
         let reason = super::name_symmetry(&ready, reason);
         return retry(ready, reason, output);
     }
-    if !matches!(
-        (regs, seen),
-        (Registers::Unchanged {}, SeenStates::NotTracked {})
-    ) {
+    if !matches!(seen, SeenStates::NotTracked {}) {
         return Err(Stop::Fault(
             "unexpected compiled walk lookup evidence".into(),
         ));
     }
+    let done = match registers {
+        Registers::Unchanged {} => None,
+        made @ (Registers::Recorded(_) | Registers::Unavailable {}) => {
+            match searched(&ready, &input, made, engine)? {
+                Ok(done) => Some(done),
+                Err(why) => return retry(ready, why, output),
+            }
+        }
+    };
     if let SearchExit::Simulate(exit) = claim.outcome()
         && let WalkEnd::Init(WalkInit::Check {
             failure:
@@ -352,7 +359,7 @@ fn execute(
     if let Some((_, why)) = super::before_decode(&ready, &exec_model, policy.may_interpret()) {
         return retry(ready, why, output);
     }
-    let finished = ready.accept_walk(&bound, &exec_model, init_generated, claim)?;
+    let finished = ready.accept_walk(&bound, &exec_model, init_generated, claim, done)?;
     if let (Some(warm), Some(store)) = (warm, cache) {
         warm.keep(&finished, effects, store, opts);
     }

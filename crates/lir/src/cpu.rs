@@ -161,10 +161,10 @@ macro_rules! runtime_hooks {
 
 runtime_hooks! {
     Level => level() -> i64,
-    RegHas => reg_has(fx: u64, i: i64) -> bool,
-    RegGet => reg_get(fx: u64, i: i64) -> i64,
-    RegSet => reg_set(on: bool, fx: u64, i: i64, value: i64) -> u64,
-    PrBegin => pr_begin(on: bool, fx: u64) -> u64,
+    RegHas => reg_has(fx: u64, at: u64, i: i64) -> bool,
+    RegGet => reg_get(fx: u64, at: u64, i: i64) -> i64,
+    RegSet => reg_set(on: bool, fx: u64, at: u64, i: i64, value: i64) -> u64,
+    PrBegin => pr_begin(on: bool, fx: u64, at: u64) -> u64,
     PrText => pr_text(token: u64, on: bool, word: u64, n: u32) -> u64,
     PrInt => pr_int(token: u64, on: bool, value: i64) -> u64,
     PrNext => pr_next(token: u64, on: bool) -> u64,

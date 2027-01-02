@@ -77,6 +77,7 @@ static uint32_t traced_successors(void *ctx, const uint64_t *s, ws_emit_traced e
     return 0;
 }
 
+#ifndef WS_BEFORE_ORDERED
 static uint32_t traced_ordered(void *ctx, const uint64_t *s, ws_emit_build emit, void *user) {
     (void)ctx;
     for (uint32_t k = 0; k < SLOTS; k++) {
@@ -90,6 +91,7 @@ static uint32_t traced_ordered(void *ctx, const uint64_t *s, ws_emit_build emit,
     }
     return SLOTS;
 }
+#endif
 
 static uint32_t overflow_slot(void *ctx, const uint64_t *s) {
     (void)ctx;
@@ -160,7 +162,12 @@ static const ws_model_meta meta = {
 static const uint32_t action_ids[] = {0, 1, 2, 3, 4, 5};
 
 static const ws_model_vtable vtable = {
+#ifdef WS_BEFORE_ORDERED
+    .abi_version = 20,
+#else
     .abi_version = WS_ABI_VERSION,
+    .traced_ordered = traced_ordered,
+#endif
     .meta = &meta,
     .ctx = NULL,
     .init = init,
@@ -173,7 +180,6 @@ static const ws_model_vtable vtable = {
     .overflow_site = overflow_site,
     .overflow_next = overflow_next,
     .tlc_action_ids = {action_ids, SLOTS},
-    .traced_ordered = traced_ordered,
 };
 
 WS_EXPORT const ws_model_vtable *warpspec_model_vtable(void) {

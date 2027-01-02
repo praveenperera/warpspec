@@ -486,7 +486,7 @@ fn key(ops: ConformOps, s: &[u64], level: u64) -> StateKey {
 /// Sets the level TLC's runtime reports while the model expands a state at `level`, or
 /// checks one at `level + 1`
 fn at_level(level: u64) {
-    crate::rt::set_thread_level(Some(level));
+    crate::rt::set_level(level);
 }
 
 /// Each property name once, in first-seen order, as a property may contribute several checks
@@ -1477,16 +1477,6 @@ fn atom_property(meta: &'static SpecMeta, props: &[(&str, u32)], atom: u32) -> S
         .unwrap_or_else(|| format!("property atom {atom}"))
 }
 
-/// Restores what TLC's runtime muted, and the level it reports, when the run ends
-struct Runtime(crate::rt::Mute);
-
-impl Drop for Runtime {
-    fn drop(&mut self) {
-        crate::rt::mute(self.0);
-        crate::rt::set_thread_level(None);
-    }
-}
-
 /// Checks the log `c.log` against the model `P`
 pub fn run<P: Spec>(args: &GenArgs, c: &ConformArgs) -> Result<Value> {
     let text = std::fs::read_to_string(&c.log).wrap_err_with(|| format!("read the log {}", c.log.display()))?;
@@ -1558,8 +1548,9 @@ fn walk_ops(ops: ConformOps, raw: &RawLog, c: &MatchOptions, skip_liveness: bool
     let unchecked = distinct(meta.live.checks.iter().map(|(p, _, _)| *p));
     // TLC's runtime as the search starts: the ASSUMEs' and Init's register writes done, their
     // prints muted, as conform reports only its verdict
-    let _runtime = Runtime(crate::rt::mute(crate::rt::Mute::Prints));
+    let _runtime = crate::rt::Ending::guard();
     (ops.rt_begin)()?;
+    crate::rt::mute(crate::rt::Mute::Prints);
     if ops.writes_registers {
         notes.push("the model writes TLC's registers with TLCSet as it steps, so a register it reads holds what conform's own order of steps left there, which need not be the order of the system's or of TLC's search".to_string());
     }

@@ -365,15 +365,6 @@ fn build_raw(
     if l.view.is_some() {
         initial_views(budget, &l, &mut init, words)?;
     }
-    if init.writes_registers()
-        && (!input.plan.postconditions.is_empty() || input.plan.alias.is_some())
-    {
-        return Err(DeclineReason::UnsupportedEffect {
-            op: None,
-            why: "Init sets a register a POSTCONDITION or ALIAS may read".into(),
-        }
-        .into());
-    }
     let any_pruned = !init.pruned.is_empty() || program.next.iter().any(|s| prunes(&s.body));
     // TLC checks the invariants and the initial-state and `[][A]_v` PROPERTIES on a state
     // before a CONSTRAINT drops it
@@ -549,7 +540,7 @@ fn module(
     let masks = u64::from(slots.div_ceil(64));
     let mut out = ModuleBuilder::with_budget(*budget);
     out.set_init(words, init.words.clone(), init.generated)
-        .set_check_deadlock(input.config.check_deadlock)
+        .set_check_deadlock(input.config.run.deadlock)
         .set_invariants(
             program.invariants.iter().map(|i| i.name.clone()).collect(),
             false,
@@ -588,7 +579,7 @@ fn module(
         // verification runs the original predicate and constraints, not the fold
         let facts = core.layout().program();
         meta.init_replay = if std::iter::once(facts.search.init)
-            .chain(input.checks.constraints.iter().map(|c| c.expr))
+            .chain(input.checks.constraints.iter().map(|c| c.asked()))
             .any(|e| facts.effects.at(e.id()).reads_registers)
         {
             InitReplay::LiveRegisters
@@ -615,7 +606,7 @@ fn module(
     out.add_u64_const("SLOTS", u64::from(slots))?;
     out.add_u64_const("MASK_WORDS", masks)?;
     out.add_u64_const("FAM", 1)?;
-    out.add_bool_const("CHECK_DEADLOCK", input.config.check_deadlock)?;
+    out.add_bool_const("CHECK_DEADLOCK", input.config.run.deadlock)?;
     out.add_bool_const("INV_ONE_CODE", false)?;
     out.add_bool_const("VIEW", input.plan.view.is_some())?;
     out.add_bool_const("HAS_PRUNED_CHECKS", pruned_checks)?;

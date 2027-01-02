@@ -24,6 +24,7 @@ use crate::eval::{ClosureRoots, Machine, Stage, TemporalRoots};
 use crate::live::{self, Recorder};
 use crate::memory::BudgetedVec;
 use crate::startup::Started;
+use crate::uses::Uses;
 use crate::value::Value;
 use warpspec_abi::check_order::{
     CheckMode, Fate, InitChecks, KeepCallStack, SuccChecks, walk_init, walk_successor,
@@ -56,19 +57,23 @@ pub(super) fn walk<'a>(
     // Init must finish all writes at level zero before the first invariant
     let mut raw_init: BudgetedVec<Option<Vec<Value>>> = BudgetedVec::new();
     let mut buf: Vec<Option<Value>> = vec![None; prog.hir.vars.len()];
+    // the check that failed may depend on all Init did, and on the checks of the states before it
+    let in_order =
+        witness.is_some_and(|w| matches!(w.end, Claimed::Init(_))) && !exec.initial.is_pure();
+    let mut ordinal = 0;
     m.enter_stage(Stage::Init);
     let init_res = {
-        let mut ordinal = 0;
         let mut emit = |vars: &[Option<Value>], _: &Act| {
             let state = Succ::complete(vars);
             m.budget().tick()?;
             if let Some(w) = witness {
                 let t = state.ok_or_else(mismatch)?;
-                if ordinal != w.ordinal {
-                    ordinal += 1;
+                let at = ordinal;
+                ordinal += 1;
+                if at > w.ordinal || (at < w.ordinal && !in_order) {
                     return Ok(true);
                 }
-                if !replay_matches(m.budget(), t.iter(), &w.initial)? {
+                if at == w.ordinal && !replay_matches(m.budget(), t.iter(), &w.initial)? {
                     return Err(mismatch());
                 }
             }
@@ -77,13 +82,16 @@ pub(super) fn walk<'a>(
                 Some(&m.limits.memory),
                 || "simulation initial states".into(),
             )?;
-            Ok(witness.is_none())
+            Ok(witness.is_none() || in_order)
         };
         let mut sink = Sink::Batch(&mut emit);
         enumerate_init(m, init_expr, &mut buf, &mut sink, None)
     };
     m.enter_stage(Stage::Search);
-    if witness.is_some() && init_res.is_ok() && raw_init.is_empty() {
+    if let Some(w) = witness
+        && init_res.is_ok()
+        && ordinal <= w.ordinal
+    {
         return Err(invalid());
     }
 
@@ -111,8 +119,13 @@ pub(super) fn walk<'a>(
     }
 
     let mut init_states: BudgetedVec<Vec<Value>> = BudgetedVec::new();
-    let mut states_generated: u64 = raw_init.len() as u64;
+    let mut unchecked = raw_init.len() as u64;
+    let mut states_generated = match witness {
+        Some(_) => 1,
+        None => unchecked,
+    };
     for state in raw_init.drain(..) {
+        unchecked -= 1;
         let Some(st_vals) = state else {
             return Ok(WalkResult {
                 verdict: Verdict::InitError {
@@ -132,7 +145,12 @@ pub(super) fn walk<'a>(
         let failed = match walk_init(mode, &mut checks) {
             Ok(fate) => Ok(fate),
             Err((_, SimFail::Fault(f))) => return Err(stop_without_verdict(f)),
-            Err((_, fail)) => Err(fail),
+            Err((_, fail)) => {
+                if witness.is_some() && unchecked > 0 {
+                    return Err(invalid());
+                }
+                Err(fail)
+            }
         };
         let kept = match failed {
             Ok(Fate::Kept) => true,
@@ -313,6 +331,9 @@ pub(super) fn walk<'a>(
         return Err(invalid());
     }
     start_behaviors(m);
+    if let Some(registers) = witness.and_then(|w| w.registers.as_ref()) {
+        m.registers.values.borrow_mut().clone_from(registers);
+    }
     if init_states.is_empty() {
         return Err(Stop::Unsupported(
             "no initial state satisfies Init and the CONSTRAINT, so --simulate has no behavior to walk".into(),
@@ -341,23 +362,24 @@ pub(super) fn walk<'a>(
 
     let action_count = m.actions.get().expect("startup split").len();
     let multi_action = action_count > 1;
-    let pure_constraints = m
+    let constraint_uses = m
         .state_constraints()
         .chain(m.action_constraints(Asked::All))
-        .all(|c| prog.uses.expr(c).is_pure());
+        .fold(Uses::NONE, |u, c| u.with(prog.uses.expr(c)));
     let next_uses = prog
         .plan
         .next
         .as_ref()
-        .map_or(crate::uses::Uses::NONE, |e| prog.uses.expr(e));
-    if generate && (!pure_constraints || (multi_action && next_uses.observable())) {
+        .map_or(Uses::NONE, |e| prog.uses.expr(e));
+    if generate && multi_action && next_uses.observable() {
         return Err(generation_effects());
     }
-    if sim.replay.is_some()
-        && exec
-            .successors
-            .any_of(crate::uses::Uses::DRAWS.with(crate::uses::Uses::WRITES_REGISTERS))
-    {
+    // an earlier behavior's draws and writes decide where a later one starts, which a claim says
+    let unknown_start = match witness {
+        Some(w) if w.start_known => Uses::DRAWS,
+        Some(_) | None => Uses::DRAWS.with(Uses::WRITES_REGISTERS),
+    };
+    if sim.replay.is_some() && exec.successors.any_of(unknown_start) {
         return Err(Stop::Unsupported(
             "replay with random draws or register writes shared between behaviors".into(),
         ));
@@ -482,7 +504,7 @@ pub(super) fn walk<'a>(
                         let successor = !matches!(fail, SimFail::Constraint(..));
                         // a pure constraint can annotate the witness but cannot replace the first failure
                         let pruned = successor
-                            && pure_constraints
+                            && constraint_uses.is_pure()
                             && matches!(
                                 checks.constraint().and_then(|kept| if kept {
                                     checks.action_constraint()
@@ -517,6 +539,8 @@ pub(super) fn walk<'a>(
                             rng: &mut rng,
                             retries: &mut retries,
                             refuse: sim.refuse_draws,
+                            classify: !constraint_uses.observable()
+                                && !exec.may_differ(constraint_uses, exec.successors),
                         },
                         &mut visit_bool,
                     )?

@@ -161,7 +161,7 @@ impl<'p> Machine<'p> {
             };
             let v = {
                 let _deferred = match build {
-                    FunctionBuild::Construct(Effects::Run) => None,
+                    FunctionBuild::Construct(Effects::Run | Effects::Rehearsed) => None,
                     FunctionBuild::Construct(Effects::Deferred(why)) => Some(self.defer(why)),
                     FunctionBuild::Force => Some(self.defer(Deferral::FunctionEntries)),
                 };

@@ -68,7 +68,7 @@ fn check(
             let at = || format!("{body}\n{cpu} {flags:?}: {v}");
             let stop = match search {
                 Search::NeedsOrder => !automatic || fixed,
-                Search::Possible => !automatic || fixed || walk,
+                Search::Possible => walk,
                 Search::Compiles => false,
             };
             if stop {
@@ -83,7 +83,7 @@ fn check(
             }
             if !automatic {
                 assert_eq!(v["cpu_backend"], cpu, "{}", at());
-            } else if search != Search::Compiles {
+            } else if search != Search::Compiles && !fixed {
                 assert_eq!(v["cpu_backend"], "interp", "{}", at());
             }
             if walk {

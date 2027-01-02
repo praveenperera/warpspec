@@ -27,7 +27,6 @@ pub(super) fn overflow_and_successor<P: Spec>(last: &P::St, n: usize, checks: Pr
     let regs = crate::rt::snapshot();
     let writes = crate::generated::writes_registers::<P>();
     let was = crate::rt::mute(if writes { crate::rt::Mute::Prints } else { crate::rt::Mute::All });
-    crate::rt::set_thread_level(None);
     crate::rt::set_level(n as u64);
     crate::rt::expand_begin();
     let action = P::overflow_action(last, checks);
@@ -87,7 +86,6 @@ pub fn raised_before_any_successor<P: Spec>(last: &P::St, n: usize) -> bool {
     let regs = crate::rt::snapshot();
     let writes = crate::generated::writes_registers::<P>();
     let was = crate::rt::mute(if writes { crate::rt::Mute::Prints } else { crate::rt::Mute::All });
-    crate::rt::set_thread_level(None);
     crate::rt::set_level(n as u64);
     crate::rt::expand_begin();
     let mut sink = FirstBuild::default();

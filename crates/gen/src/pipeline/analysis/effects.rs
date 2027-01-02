@@ -35,6 +35,30 @@ impl EffectSummary {
         reads_registers || writes_registers || prints || draws || unknown_call
     }
 
+    /// Whether it may read registers or the level, and do nothing else
+    pub const fn only_reads(self) -> bool {
+        let Self {
+            reads_registers: _,
+            writes_registers,
+            prints,
+            draws,
+            unknown_call,
+        } = self;
+        !(writes_registers || prints || draws || unknown_call)
+    }
+
+    /// What evaluating both may do
+    #[must_use]
+    pub const fn and(self, other: Self) -> Self {
+        Self {
+            reads_registers: self.reads_registers || other.reads_registers,
+            writes_registers: self.writes_registers || other.writes_registers,
+            prints: self.prints || other.prints,
+            draws: self.draws || other.draws,
+            unknown_call: self.unknown_call || other.unknown_call,
+        }
+    }
+
     fn of(needs: CompilerNeeds) -> Self {
         Self {
             reads_registers: needs.has(CompilerEffect::ReadRegister),
@@ -60,7 +84,7 @@ pub(crate) struct EffectFacts {
 impl EffectFacts {
     pub fn of(input: &CompilerInput<'_>, graph: &CallGraph<'_>) -> Self {
         let ops = input.program.ops.as_slice();
-        let calls = CallFacts::in_search(ops, &graph.roots, |id| kept(input, id));
+        let calls = CallFacts::in_search(ops, &graph.written, |id| kept(input, id));
         let mut marked = HashMap::new();
         let mut mark = |id: ExprId, needs: CompilerNeeds| {
             if !needs.is_empty() {
@@ -79,7 +103,9 @@ impl EffectFacts {
             .collect();
         let mut reached = warpspec_sema::builtin::Reach::default();
         for root in &graph.roots {
-            let found = calls.each(root, &mut |e, reach| mark(e.id(), reach.compiler));
+            let found = calls.each_within(&root.around, root.expr, &mut |e, reach| {
+                mark(e.id(), reach.compiler);
+            });
             warpspec_sema::hir::Reached::join(&mut reached, &found);
         }
         Self {

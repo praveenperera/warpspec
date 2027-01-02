@@ -24,12 +24,16 @@ pub struct FrameId(u64);
 
 /// Monotonic per-specialization allocator of [`FrameId`] values
 #[derive(Default)]
-pub(super) struct FrameAlloc(u64);
+pub(super) struct FrameAlloc {
+    last: u64,
+    /// How many run-time loops enclose the point the next frame opens at
+    pub(super) loops: u32,
+}
 
 impl FrameAlloc {
     pub(super) fn next(&mut self) -> FrameId {
-        let id = FrameId(self.0);
-        self.0 = self.0.checked_add(1).expect("frame id counter overflow");
+        let id = FrameId(self.last);
+        self.last = (self.last.checked_add(1)).expect("frame id counter overflow");
         id
     }
 }
@@ -50,6 +54,8 @@ pub struct Frame<'a> {
     /// purely for read-only analysis until promoted by [`track_env`]
     id: OnceCell<FrameId>,
     evaluation: Evaluation,
+    /// How many run-time loops enclose it
+    pub(super) loops: u32,
     pub(super) slots: Vec<Bound<'a>>,
     /// Where the values of the frame come from
     pub(super) from: Source<'a>,
@@ -156,7 +162,7 @@ impl<'a> LazyArgument<'a> {
         previous
     }
 
-    pub(super) fn read(&self, spec: &mut Spec<'a>, st: &St) -> super::R<()> {
+    pub(super) fn read(&self, spec: &mut Spec<'a>, st: &St<'a>) -> super::R<()> {
         if matches!(
             self.record(spec, ArgumentUse::MayHaveValue),
             ArgumentUse::WalkedInLoop
@@ -172,7 +178,7 @@ impl<'a> LazyArgument<'a> {
         if self.may_have_value() {
             return true;
         }
-        if spec.loops > self.bound_loop_depth {
+        if spec.frames.loops > self.bound_loop_depth {
             self.record(spec, ArgumentUse::WalkedInLoop);
         }
         false
@@ -230,6 +236,7 @@ fn frame<'a>(
     Some(Rc::new(Frame {
         id: OnceCell::from(ids.next()),
         evaluation,
+        loops: ids.loops,
         slots,
         from,
         next: env.clone(),
@@ -275,6 +282,7 @@ pub(super) fn push_untracked_from<'a>(
     Some(Rc::new(Frame {
         id: OnceCell::new(),
         evaluation: Evaluation::MayShare,
+        loops: 0,
         slots,
         from,
         next: env.clone(),
@@ -556,21 +564,21 @@ mod tests {
 
         let st_assigned_and_missing = St {
             mode: Mode::Next,
-            primed: vec![Some(Binding::Stored.bind(one.clone())), None],
+            primed: vec![Some(Binding::Stored.bind(one.clone(), 0)), None],
         };
         let st_primed_mode = St {
             mode: Mode::Primed,
-            primed: vec![Some(Binding::Stored.bind(one.clone())), None],
+            primed: vec![Some(Binding::Stored.bind(one.clone(), 0)), None],
         };
         let st_slot0_changed = St {
             mode: Mode::Next,
-            primed: vec![Some(Binding::Stored.bind(two.clone())), None],
+            primed: vec![Some(Binding::Stored.bind(two.clone(), 0)), None],
         };
         let st_slot1_assigned = St {
             mode: Mode::Next,
             primed: vec![
-                Some(Binding::Stored.bind(one.clone())),
-                Some(Binding::Stored.bind(two)),
+                Some(Binding::Stored.bind(one.clone(), 0)),
+                Some(Binding::Stored.bind(two, 0)),
             ],
         };
 
@@ -658,7 +666,7 @@ mod tests {
         let one = CoreVal::Static(tree.int(1));
         let st = St {
             mode: Mode::Next,
-            primed: vec![Some(Binding::Stored.bind(one.clone())), None],
+            primed: vec![Some(Binding::Stored.bind(one.clone(), 0)), None],
         };
 
         // empty reads become PrimedDeps::None
@@ -722,13 +730,13 @@ mod tests {
         };
         let st_v0_set = St {
             mode: Mode::Next,
-            primed: vec![Some(Binding::Stored.bind(one.clone())), None],
+            primed: vec![Some(Binding::Stored.bind(one.clone(), 0)), None],
         };
         let st_both_set = St {
             mode: Mode::Next,
             primed: vec![
-                Some(Binding::Stored.bind(one.clone())),
-                Some(Binding::Stored.bind(two.clone())),
+                Some(Binding::Stored.bind(one.clone(), 0)),
+                Some(Binding::Stored.bind(two.clone(), 0)),
             ],
         };
 

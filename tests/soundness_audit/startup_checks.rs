@@ -161,8 +161,7 @@ const FAILING_SUBSTITUTION_CFG: &str = "CONSTANT N <- Bad\nINIT Init\nNEXT Next\
 /// constant level, drops an error there and keeps no value, so an unused `N <- Bad` passes
 /// (2 distinct, 3 generated, depth 2, with `"bad"` printed for the substitution and again for
 /// `Bad`'s own definition), and a use raises the error in Init (exit 75, with `"bad"` printed
-/// three times before TLC repeats Init for diagnostics and once more on replay). A forced compiler that cannot
-/// perform the print during Init must keep the two startup prints on its stop
+/// three times before TLC repeats Init for diagnostics and once more on replay).
 #[test]
 fn a_failing_constant_level_substitution_fails_only_where_it_is_used() {
     let unused = failing_substitution("1", "x = 0");
@@ -174,15 +173,6 @@ fn a_failing_constant_level_substitution_fails_only_where_it_is_used() {
     let used = failing_substitution("1", "x = 0 /\\ N");
     for (run, code, v) in startup_runs(&used, FAILING_SUBSTITUTION_CFG) {
         let at = format!("{run:?}");
-        if matches!(run, Run::Jit | Run::JitCompact | Run::JitSpill | Run::Rustc) {
-            assert_unsupported(
-                code,
-                &v,
-                "unsupported effect: the compilation is granted no effects",
-                &["\"bad\"", "\"bad\""],
-            );
-            continue;
-        }
         let v = assert_report(&at, code, v, &Tlc::InitEvaluation);
         assert_eq!(
             v["prints"],
@@ -486,16 +476,6 @@ fn a_replaced_use_invokes_the_written_body_at_each_use() {
             let want = Value::Array(vec![value!("\"p\""); prints]);
             for (run, code, v) in startup_runs(&tla, &cfg) {
                 let at = format!("{first:?} first, {init} {scope:?} on {run:?}");
-                if matches!(run, Run::Jit | Run::JitCompact | Run::JitSpill | Run::Rustc) {
-                    let startup = vec!["\"p\""; prints - 2];
-                    assert_unsupported(
-                        code,
-                        &v,
-                        "unsupported effect: the compilation is granted no effects",
-                        &startup,
-                    );
-                    continue;
-                }
                 let v = assert_report(&at, code, v, &Tlc::Passed((1, 2, 1)));
                 assert_eq!(v["prints"], want, "{at}: {v}");
             }
@@ -553,7 +533,7 @@ fn a_replaced_definition_outside_the_root_that_shows_is_refused() {
 /// TLC computes only constant definitions at startup, so a replacement that reads a variable
 /// runs where the replaced name is used and nowhere else. `Init` and `Good` are written in `Z`,
 /// and each replacement prints once for the one initial state, unless it is scoped to `Z`,
-/// which never uses it. A false ASSUME is reported before either runs (TLC 2026.11, exit 10)
+/// which never uses it. A false ASSUME is reported before either runs (TLC 2026.11, exit 10).
 #[test]
 fn a_state_level_replacement_outside_the_root_runs_only_where_it_is_used() {
     let z =
@@ -563,12 +543,14 @@ fn a_state_level_replacement_outside_the_root_runs_only_where_it_is_used() {
     let init = "INIT Init\nNEXT Next\nCONSTANT Init <- P\n";
     let scoped = "INIT Init\nNEXT Next\nCONSTANT Init <- [Z] P\n";
     let good = "INIT Init\nNEXT Next\nINVARIANT Good\nCONSTANT Good <- P\n";
-    for (what, p, cfg, prints) in [
+    let passes = Answer::Ok(1, 2);
+    for (what, p, cfg, prints, want) in [
         (
             "Init prints",
             r#"P == x = 1 /\ PrintT("p")"#,
             init,
             &["\"p\""][..],
+            passes,
         ),
         (
             "[Z] Init prints",
@@ -581,12 +563,14 @@ fn a_state_level_replacement_outside_the_root_runs_only_where_it_is_used() {
             r"P == x = 1 /\ TLCSet(1, 7)",
             init,
             &[],
+            passes,
         ),
         (
             "Good prints",
             r#"P == x < 7 /\ PrintT("p")"#,
             good,
             &["\"p\""],
+            passes,
         ),
     ] {
         assert_tlc_or_stop_showing(

@@ -10,6 +10,10 @@ use crate::eval::Machine;
 pub enum Effects {
     /// It runs, as TLC runs it there
     Run,
+    /// The steps of a compiled search run again to confirm its claim. A register write runs, on
+    /// the registers the claim says the step started from, and a print makes its text and shows
+    /// nothing. Accepting the claim makes the effects, once
+    Rehearsed,
     /// Evaluation TLC defers that the interpreter does in full, so the effect would run at
     /// another time or for values TLC never evaluates
     Deferred(Deferral),
@@ -20,8 +24,6 @@ pub enum Effects {
 pub enum Deferral {
     /// Checking a compiled witness before accepting its result
     Verification,
-    /// Verification of a search that cannot change the startup registers
-    FixedRegisters,
     /// The entries of a function built in full, which TLC builds lazily and evaluates only at
     /// the entries it applies, or once it must list them
     FunctionEntries,
@@ -50,7 +52,7 @@ impl Deferral {
             Deferral::Liveness => {
                 "a liveness atom or temporal formula, which TLC evaluates as it builds the behavior graph"
             }
-            Deferral::Verification | Deferral::FixedRegisters => "compiled witness verification",
+            Deferral::Verification => "compiled witness verification",
             Deferral::Unreduced => {
                 "the search over every state that checks the temporal PROPERTIES under a SYMMETRY, which TLC never makes"
             }
@@ -90,7 +92,7 @@ impl Machine<'_> {
     /// stricter reason
     pub(crate) fn defer(&self, why: Deferral) -> EffectScope<'_> {
         let effects = match self.effects.get() {
-            Effects::Run | Effects::Deferred(Deferral::FixedRegisters) => Effects::Deferred(why),
+            Effects::Run | Effects::Rehearsed => Effects::Deferred(why),
             outer @ Effects::Deferred(_) => outer,
         };
         EffectScope::enter(&self.effects, effects)
@@ -100,6 +102,11 @@ impl Machine<'_> {
     /// what it is itself, whatever it runs in
     pub(crate) fn defer_as(&self, why: Deferral) -> EffectScope<'_> {
         EffectScope::enter(&self.effects, Effects::Deferred(why))
+    }
+
+    /// Runs the steps of a compiled search again to confirm its claim
+    pub(crate) fn rehearse_effects(&self) -> EffectScope<'_> {
+        EffectScope::enter(&self.effects, Effects::Rehearsed)
     }
 
     /// Runs effects again inside a phase that defers them

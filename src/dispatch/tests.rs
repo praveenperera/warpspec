@@ -203,7 +203,7 @@ fn internal_failures_cannot_enter_the_retry_policy() {
         };
         assert!(matches!(
             claim_decline(engine, &capacity, &mut report::Output::default()),
-            Err(Stop::Limit(_))
+            Err(Stop::TableFull(_))
         ));
     }
     assert!(matches!(Run::from(JitError::Probe), Run::Failed(_)));
@@ -588,6 +588,23 @@ Inv == n < 5
     );
     assert_eq!(warm_viol_calls, 0);
     assert_eq!(warm_viol_ans.verdict(), cold_viol_ans.verdict());
+
+    // a model that prints starts cold each time and prints every line once from the cached image
+    let prints_tla = "\
+---- MODULE Prints ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == x < 3 /\\ PrintT(x) /\\ x' = x + 1
+====
+";
+    let prints_cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    for _ in 0..2 {
+        let (calls, answer) = run_spec("Prints", prints_tla, prints_cfg, Cpu::Jit, &[]);
+        assert_eq!(calls, 1);
+        assert_eq!(answer.verdict(), &interp::Verdict::Passed);
+        assert_eq!(answer.prints().values(), [["0"], ["1"], ["2"]]);
+    }
 
     // passing liveness model: warm hit must make 0 pipeline::compile calls (including row 0)
     let live_tla = "\

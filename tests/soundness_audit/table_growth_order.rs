@@ -12,8 +12,7 @@
 
 use std::process::Command;
 
-use crate::evaluation_order::{Decline, assert_declined};
-use crate::gen_error_class::{EVERY_BACKEND, forced};
+use crate::gen_error_class::EVERY_BACKEND;
 use crate::harness::{SelectCpu, cache_dir, counts, json, repo, run};
 use crate::support::{BACKENDS, arg, write_spec};
 
@@ -160,7 +159,7 @@ fn table_growth_preserves_view_representative_order() {
 }
 
 #[test]
-fn printing_model_keeps_tlc_order_and_refuses_compact() {
+fn printing_model_keeps_tlc_order_in_every_storage() {
     let dir = tempfile::tempdir().expect("temp dir");
     let (tla, cfg) = write_spec(dir.path(), "SpillPrint", SPILL_PRINT_TLA, SPILL_PRINT_CFG);
     let tlc_prints = [
@@ -190,15 +189,6 @@ fn printing_model_keeps_tlc_order_and_refuses_compact() {
             }
             let out = run(&args);
             let v = json(&out);
-            if forced(backend) {
-                let why = if cont {
-                    Decline::Generation("continued checks with properties or runtime effects")
-                } else {
-                    Decline::Effects
-                };
-                assert_declined(backend, out.status.code(), &v, why);
-                continue;
-            }
             assert_eq!(out.status.code(), Some(0), "{backend} continue={cont}: {v}");
             assert_eq!(counts(&v), (5, 5, 3), "{backend} continue={cont}: {v}");
             let got: Vec<&str> = v["prints"]
@@ -229,6 +219,12 @@ fn printing_model_keeps_tlc_order_and_refuses_compact() {
             "--json",
         ]);
         let v = json(&out);
-        assert_declined(backend, out.status.code(), &v, Decline::Effects);
+        assert_eq!(out.status.code(), Some(0), "{backend} compact: {v}");
+        assert_eq!(counts(&v), (5, 5, 3), "{backend} compact: {v}");
+        assert_eq!(
+            v["prints"],
+            serde_json::json!(tlc_prints),
+            "{backend} compact: {v}"
+        );
     }
 }

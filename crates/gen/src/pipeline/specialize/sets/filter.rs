@@ -97,7 +97,7 @@ impl<'a> Spec<'a> {
         target: &SetVal<'a>,
         keep_in: bool,
         member_kind: FuncKind,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let base = self.enumerable(base, id)?;
@@ -169,7 +169,7 @@ impl<'a> Spec<'a> {
         bind: &'a Bind,
         pred: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
     ) -> R<Option<Vec<CanonValue>>> {
         let Some((source, at)) = self.unwrap_set_tracked(st, &bind.set, env) else {
             return Ok(None);
@@ -255,7 +255,7 @@ impl<'a> Spec<'a> {
         (bind, width): (&'a Bind, TupleWidth),
         pred: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
     ) -> R<Vec<CanonValue>> {
         let id = Some(pred.id());
         let first = self.b.fresh_temp(sort.clone());
@@ -359,7 +359,7 @@ impl<'a> Spec<'a> {
         (bind, width): (&'a Bind, TupleWidth),
         pred: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
     ) -> R<Vec<CanonValue>> {
         let id = Some(pred.id());
         let saved = (self.budget, self.unrolled);
@@ -400,7 +400,7 @@ impl<'a> Spec<'a> {
         b: &'a Bind,
         p: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         e: &'a Expr,
     ) -> R<CoreVal> {
         let id = Some(e.id());
@@ -425,7 +425,7 @@ impl<'a> Spec<'a> {
             )?;
             // A check after the loop is equivalent only when later tests
             // cannot raise an earlier error or perform an effect.
-            if self.b.sites().len() != first_site || self.facts.effects.at(p.id()).any() {
+            if self.b.sites().len() != first_site || self.effects_under(p, 1, env).any() {
                 self.require_fit(plan, id)?;
             } else {
                 self.check_appended(plan, |s| s.set_count(&output, id), id)?;
@@ -507,7 +507,7 @@ pub(super) fn stmts_pure(stmts: &[Stmt]) -> bool {
             ..
         } => expr_pure(expr),
         Stmt::Let {
-            def: Def::ReadRegister { .. },
+            def: Def::ReadRegister { .. } | Def::RegisterSet { .. } | Def::ReadLevel(_),
             ..
         }
         | Stmt::Check { .. }

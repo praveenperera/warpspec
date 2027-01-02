@@ -24,6 +24,7 @@ mod misguess;
 mod recursion;
 mod search;
 mod shape;
+mod written;
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -31,7 +32,7 @@ use std::fmt;
 use warpspec_sema::evaluation::Entry;
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprKind, JavaNative, LocalSlot, OpId, VarId};
 use warpspec_sema::overrides::{BagCheck, JavaOverride};
-use warpspec_sema::startup::{CompilerInput, TemporalPlan};
+use warpspec_sema::startup::{ActiveConstraint, CompilerInput, TemporalPlan};
 use warpspec_value::canon::{AdmissionError, CanonValue, Decline};
 
 use self::callgraph::CallGraph;
@@ -49,6 +50,7 @@ pub(crate) use self::recursion::{LoopShape, RecursionPlan, RecursionPlans, Shrin
 use self::search::PreparedPlan;
 pub(super) use self::search::{Capture, Scoped, SearchPlan};
 use self::shape::{Guessed, GuessedShape};
+use self::written::WrittenRecords;
 // every pass after the layout reads proven shapes alone, so there a shape means one of those
 pub(crate) use self::shape::{
     MAX_SET_BITS, Maps, ProvenShape, ProvenShape as ShapeId, ProvenShapes, ProvenShapes as Shapes,
@@ -448,6 +450,7 @@ pub struct ProgramFacts<'i, 's> {
     pub(super) forms: VarForms,
     pub(super) frozen: FrozenVars<'i>,
     constrained_sequences: BTreeSet<VarId>,
+    written: WrittenRecords,
     symmetry: Option<Group>,
 }
 
@@ -472,6 +475,11 @@ impl<'i, 's> ProgramFacts<'i, 's> {
         &self.constrained_sequences
     }
 
+    /// How the search builds records
+    pub(crate) fn written(&self) -> &WrittenRecords {
+        &self.written
+    }
+
     /// The group of the cfg's SYMMETRY
     pub(crate) fn symmetry(&self) -> Option<&Group> {
         self.symmetry.as_ref()
@@ -489,24 +497,7 @@ impl<'i, 's> ProgramFacts<'i, 's> {
         admission(input, &graph, &effects)?;
         startup_functions(input, &graph)?;
         let symmetry = Group::parse(input)?;
-        let composition = composes(input, &graph);
-        let stepped = composition && composes(input, &CallGraph::new(input, prepared.steps()));
         let search = prepared.admit()?;
-        if composition {
-            // A pure operand can be replayed to visit its paths in order. Include
-            // effects in actual arguments and captured definitions in this proof.
-            if effects.reached().any() {
-                return Err(DeclineReason::UnsupportedEffect {
-                    op: None,
-                    why: "effects during action composition".into(),
-                });
-            }
-            let checked =
-                !search.action_properties.is_empty() || !input.checks.action_constraints.is_empty();
-            if stepped && checked {
-                return Err(DeclineRule::ActionCompositionWithOuterChecks.into_reason());
-            }
-        }
         let recursion = RecursionPlans::of(input);
         let (forms, frozen) = forms::variables(input, &recursion, &search);
         let constrained_sequences = constrained_sequences(input);
@@ -516,6 +507,7 @@ impl<'i, 's> ProgramFacts<'i, 's> {
             forms,
             frozen,
             constrained_sequences,
+            written: WrittenRecords::of(input, &graph),
             input,
             compilation,
             search,
@@ -547,8 +539,8 @@ fn constrained_sequences(input: &CompilerInput<'_>) -> BTreeSet<VarId> {
     }
     let mut out = BTreeSet::new();
     let mut seen = BTreeSet::new();
-    for c in &input.checks.constraints {
-        walk(input, c.expr, &mut seen, &mut out);
+    for kept in (input.checks.constraints.iter()).filter_map(ActiveConstraint::kept_where) {
+        walk(input, kept, &mut seen, &mut out);
     }
     out
 }
@@ -751,7 +743,7 @@ fn each_reached<'p>(
         f(owner, e);
         e.each_child(&mut |c| walk(owner, c, f));
     }
-    for root in &graph.roots {
+    for root in &graph.written {
         walk(None, root, f);
     }
     for (id, op) in input.program.ops.iter() {
@@ -759,15 +751,6 @@ fn each_reached<'p>(
             walk(Some(id), &op.body, f);
         }
     }
-}
-
-/// Whether the check reaches an action composition from the roots of `graph`
-fn composes(input: &CompilerInput<'_>, graph: &CallGraph) -> bool {
-    let mut found = false;
-    each_reached(input, graph, &mut |_, e| {
-        found |= matches!(e.kind, ExprKind::Compose(..));
-    });
-    found
 }
 
 fn unsupported(input: &CompilerInput<'_>, graph: &CallGraph) -> Result<(), DeclineReason> {

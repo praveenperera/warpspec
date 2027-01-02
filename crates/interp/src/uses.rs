@@ -364,7 +364,7 @@ impl<T: Summary> Walk<'_, T> {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ExecutionPlan {
     /// Initial predicates, which a diagnostic expansion of Next does not repeat
-    initial: Uses,
+    pub initial: Uses,
     /// Next, the constraints, fingerprints, invariants and action properties
     pub successors: Uses,
     /// What the liveness graph evaluates: the temporal PROPERTIES and the fairness
@@ -472,19 +472,15 @@ impl ExecutionPlan {
         }
     }
 
-    /// Whether the startup register image suffices for the entire witness
-    pub(crate) fn verification(&self) -> crate::eval::Deferral {
-        use crate::eval::Deferral;
-        if self
-            .initial
-            .with(self.successors)
-            .with(self.temporal)
-            .any_of(Uses::WRITES_REGISTERS)
-        {
-            Deferral::Verification
-        } else {
-            Deferral::FixedRegisters
-        }
+    /// Whether a state's registers depend on the states searched before it
+    pub(crate) fn writes_registers(&self) -> bool {
+        let search = self.initial.with(self.successors).with(self.temporal);
+        search.any_of(Uses::WRITES_REGISTERS)
+    }
+
+    /// Whether what a successor is built or checked with prints or writes
+    pub(crate) fn steps_observable(&self) -> bool {
+        self.successors.observable()
     }
 
     /// How the liveness step may answer what it repeats
@@ -507,7 +503,7 @@ impl ExecutionPlan {
     /// Whether `uses`, evaluated again after the search, can see values other than the
     /// search's evaluation saw: it draws or reads the host or context, or reads registers that
     /// `writes` can change
-    fn may_differ(&self, uses: Uses, writes: Uses) -> bool {
+    pub(crate) fn may_differ(&self, uses: Uses, writes: Uses) -> bool {
         uses.varies()
             || (uses.any_of(Uses::READS_REGISTERS) && writes.any_of(Uses::WRITES_REGISTERS))
     }

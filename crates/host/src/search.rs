@@ -6,15 +6,19 @@
 //! one was faster. The parallel code reports no failure: it settles the rows before the first
 //! that may fail, which [`row`] then decides as one worker would have
 
+mod action;
 mod bitmap;
 mod claims;
 mod direct;
 mod evidence;
 mod frontier;
 mod init;
-mod lineage;
+pub(crate) mod lineage;
 mod ordered;
+pub(crate) mod pace;
 pub(crate) mod pool;
+mod recover;
+mod revisit;
 mod roots;
 mod route;
 pub(crate) mod row;
@@ -26,6 +30,7 @@ use std::num::NonZeroUsize;
 
 use color_eyre::eyre::{Result, eyre};
 use warpspec_abi::check_order::{CheckMode, InitBatch};
+use warpspec_abi::effect::NO_DFID_WORKER;
 use warpspec_abi::search_counts::{InitPrefix, WalkStats};
 use warpspec_abi::wire::claim::{Dispatch, History, Progress, Request, Search, SearchExit, SimulationExit, WalkEnd};
 use warpspec_abi::wire::{LivenessStats, VisitedIndex};
@@ -38,11 +43,12 @@ pub(crate) use visited::{Numbering, Visited};
 
 use crate::Storage;
 use crate::check_order::walk;
-use crate::generated::{InitEffects, LiveMeta, Spec, claim_refusal as refusal, rt_begin};
+use crate::generated::{InitEffects, LiveMeta, Spec, claim_refusal as refusal, replays_registers, rt_begin};
 use crate::init_order::claim_progress;
 use crate::liveness::claim::Recorder;
 use evidence::refused;
 use pool::Pool;
+use revisit::{Revisited, Revisits};
 use route::Route;
 use row::{Rows, numbered};
 use visited::{Admitted, IndexStop};
@@ -181,14 +187,15 @@ pub(crate) fn run_sized<P: Spec>(
     seen.encoding = None;
     seen.walk_fault = None;
     let route = Route::of::<P>(request, storage);
+    let revisits = Revisits::of::<P>().filter(|_| request.liveness && matches!(request.search, Search::Bfs));
     let direct_liveness = request.liveness && !P::meta().symmetry;
     let numbering =
-        if direct_liveness || route.is_some_and(Route::lists_rows) { Numbering::Numbered } else { Numbering::KeysAlone };
+        if direct_liveness || revisits.is_some() || route.is_some_and(Route::lists_rows) { Numbering::Numbered } else { Numbering::KeysAlone };
     let mut table = match Visited::new::<P>(storage, numbering) {
         Ok(table) => table,
         Err(e) => return evidence::internal(e),
     };
-    let exit = begin(seen, &mut table, request, storage, properties.of::<P>(), evidence, route, sizes)?;
+    let exit = begin(seen, &mut table, request, storage, properties.of::<P>(), evidence, route, sizes, revisits)?;
     seen.index = Some(table.summary());
     Ok(exit)
 }
@@ -203,6 +210,7 @@ fn begin<P: Spec>(
     evidence: InitEvidence,
     route: Option<Route>,
     sizes: Option<Sizes>,
+    mut revisits: Option<Revisits>,
 ) -> Result<SearchExit> {
     let mode = request.search.mode();
     let meta = P::meta();
@@ -225,6 +233,9 @@ fn begin<P: Spec>(
         && let Some(why) = unchecked_properties(request, storage)
     {
         return Ok(refusal(why, Progress::BeforeInit));
+    }
+    if request.liveness && meta.runtime.is_some_and(|rt| rt.recovery.is_none()) {
+        return Ok(refusal("temporal PROPERTIES of a model that does not say what its actions print", Progress::BeforeInit));
     }
     let (mut live, full_states) = if request.liveness {
         use warpspec_abi::check_order::TemporalGraph;
@@ -257,12 +268,27 @@ fn begin<P: Spec>(
     if max_set_size.is_some_and(|most| meta.init_generated > most) {
         return Ok(refusal("depth-first initial states exceed max-set-size", Progress::Unavailable));
     }
-    rt_begin::<P>(1, if batch { InitEffects::InitFirst } else { InitEffects::InOrder })?;
+    let init_effects = if mode == CheckMode::Dfid {
+        InitEffects::BeforeWorker
+    } else if batch {
+        InitEffects::InitFirst
+    } else {
+        InitEffects::InOrder
+    };
+    rt_begin::<P>(1, init_effects)?;
+    if let Some(ck) = &mut seen.checkpoint
+        && replays_registers::<P>()
+    {
+        if resume.is_some() {
+            return refused(crate::HostStop::unsupported(crate::checkpoint::REGISTERS).into());
+        }
+        ck.loses_registers();
+    }
     let mut rows = Rows {
         mode,
         deadlock: request.deadlock,
         properties: checked,
-        liveness: live.is_some(),
+        liveness: live.is_some() || revisits.is_some(),
         max_set_size,
         listed: route.is_some_and(Route::lists_rows),
         events: Vec::new(),
@@ -271,7 +297,11 @@ fn begin<P: Spec>(
     let mut roots = roots::Occurrences::default();
     let mut lineage = lineage::Lineage::new(storage.lineage_spill().as_ref())?;
     let init_target = init::Target { seen, table, lineage: &mut lineage, roots: &mut roots };
-    if let Some(exit) = init::admit(init_target, request, evidence, &mut rows, live.as_mut())? {
+    let stopped = init::admit(init_target, request, evidence, &mut rows, live.as_mut())?;
+    if meta.runtime.is_some() && crate::rt::start_worker() {
+        return refused(crate::HostStop::unsupported(format!("DFID Init replay: {NO_DFID_WORKER}")).into());
+    }
+    if let Some(exit) = stopped {
         return Ok(exit);
     }
     if meta.runtime.is_some() {
@@ -281,13 +311,19 @@ fn begin<P: Spec>(
     if let Some(recorder) = &mut live {
         recorder.start()?;
     }
+    if let Some(revisits) = &mut revisits {
+        for (id, state) in (0..).zip(seen.states.range(0..seen.states.len())) {
+            if let Revisited::Refused(why) = revisits.add_init::<P>(table, id, &state?)? {
+                return Ok(refusal(why, Progress::Unavailable));
+            }
+        }
+    }
     let walks = is_walk(request);
     if batch && walks && meta.init_generated == 0 {
         let stats = WalkStats { initial: 0, generated: 0, completed_walks: 0, max_depth_reached: 0, total_depth: 0 };
         return Ok(SearchExit::Simulate(SimulationExit { stats, end: WalkEnd::EmptyInit }));
     }
     if let Search::Simulate(w) | Search::Generate(w) = &request.search
-        && meta.runtime.is_none()
         && checked.action.is_empty()
         && meta.init_error.is_none()
         && meta.init_generated == P::init().len() as u64
@@ -301,26 +337,19 @@ fn begin<P: Spec>(
     seen.tally = Tally { roots: seen.states.len() as u64, kept: roots.kept(), widest: seen.states.len() as u64 };
     let prefix = InitPrefix { emitted: meta.init_generated, inserted: seen.states.len() as u64 };
     // check the finished prefix only after any earlier failure has won. Continued
-    // history replay starts at depth one even for zero emissions, while a finished
-    // DFID claim requires depth zero whenever there are no distinct states
-    match (mode, prefix) {
-        (CheckMode::Continue, InitPrefix { emitted: 0, .. }) => {
-            return Ok(refusal("continued replay of an empty Init", Progress::BeforeInit));
-        }
-        (CheckMode::Dfid, InitPrefix { emitted: 1.., inserted: 0 }) => {
-            return Ok(refusal("depth-first replay of an entirely pruned Init", Progress::Unavailable));
-        }
-        _ => {}
+    // history replay starts at depth one even for zero emissions
+    if let (CheckMode::Continue, InitPrefix { emitted: 0, .. }) = (mode, prefix) {
+        return Ok(refusal("continued replay of an empty Init", Progress::BeforeInit));
     }
     // only a claim that lists its rows lists the roots before them
     let history = History { roots: if route.lists_rows() { roots.into_candidates::<P>()? } else { vec![] }, rows: vec![] };
     let workers = match route {
-        Route::Parallel(_) | Route::Ordered { ahead: Some(_), .. } => storage.workers.unwrap_or(NonZeroUsize::MIN),
-        Route::Ordered { ahead: None, .. } => NonZeroUsize::MIN,
+        Route::Parallel | Route::Ordered { ahead: true } => storage.workers.unwrap_or(NonZeroUsize::MIN),
+        Route::Ordered { ahead: false } => NonZeroUsize::MIN,
     };
     std::thread::scope(|scope| {
         let mut pool = Pool::start(scope, workers);
-        let search = ordered::Search { seen, table, request, storage, rows, live, full_states, history, lineage, prefix };
+        let search = ordered::Search { seen, table, request, storage, rows, live, revisits, full_states, history, lineage, prefix };
         let result = search.run(&mut pool, route, resume, sizes);
         seen.dispatch = Some(pool.dispatch);
         result

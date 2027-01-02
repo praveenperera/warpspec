@@ -662,13 +662,13 @@ pub(crate) fn check_initial_conformance<P: Spec>(
     state_bits: &mut [u64],
 ) -> Option<InitialConformFail> {
     if check_state_atoms {
-        crate::rt::set_thread_level(Some(0));
+        crate::rt::set_level(0);
         if let Some(failed) = temporal_init_error::<P>(state, state_bits) {
             return Some(InitialConformFail::TemporalAtom(failed - 1));
         }
     }
     if check_invariants {
-        crate::rt::set_thread_level(Some(0));
+        crate::rt::set_level(0);
         let code = P::invariants_hold(state);
         if code != 0 {
             return Some(InitialConformFail::Invariant(code));
@@ -676,7 +676,7 @@ pub(crate) fn check_initial_conformance<P: Spec>(
     }
     if check_state_atoms {
         state_bits.fill(0);
-        crate::rt::set_thread_level(Some(0));
+        crate::rt::set_level(0);
         let failed = P::live_state(state, true, state_bits);
         for &(p, a) in init_props {
             if failed == a + 1 {
@@ -1318,7 +1318,6 @@ pub(crate) fn first_init_invariant_code<P: Spec>(checked: impl Fn(u32) -> bool) 
 /// Whether any initial state, kept or pruned, fails the invariant with `code`.
 pub(crate) fn init_fails_code<P: Spec>(threads: usize, code: u32) -> bool {
     exploring_again::<P, _>(threads, |_| {
-        crate::rt::set_thread_level(None);
         crate::rt::set_level(0);
         let mut seen = HashSet::with_capacity(P::init().len());
         for (_, item) in replay_init::<P>(CheckMode::Continue) {
@@ -3553,8 +3552,9 @@ mod tests {
             for site in [warpspec_abi::GENERATED_SITE, warpspec_abi::NO_SITE, warpspec_abi::FORK_SITE, warpspec_abi::TRUNCATED_SITE] {
                 assert_eq!(damage(&failed(FAULT_EVAL, site)), "invalid raised fault site");
             }
-            assert_eq!(refusal(&failed(FAULT_EVAL, warpspec_abi::INCOMPLETE_SITE)), "missing unassigned successor evidence");
-            assert_eq!(refusal(&failed(FAULT_OVERFLOW, warpspec_abi::INCOMPLETE_SITE)), "missing unassigned successor evidence");
+            assert_eq!(damage(&failed(FAULT_EVAL, warpspec_abi::INCOMPLETE_SITE)), "invalid unassigned variable site");
+            let exit = failed(FAULT_OVERFLOW, warpspec_abi::INCOMPLETE_SITE);
+            assert_eq!(expansion(&exit).failure, ExpansionFault::SuccessorUnassigned { occurrence: at(0, 1), state: None });
             // a constraint raises on a successor TLC counted, which no emission lists
             for (stage, constraint) in [(FAULT_CONSTRAINT, ConstraintKind::State), (FAULT_ACTION_CONSTRAINT, ConstraintKind::Action)] {
                 for site in [0, 3, warpspec_abi::GENERATED_SITE] {

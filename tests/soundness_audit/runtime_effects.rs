@@ -465,13 +465,8 @@ Next == x < 2 /\ x' = x + 1 /\ {guard}TLCSet(1, 0) /\ N /\ TLCGet(1) = 5
         for backend in crate::harness::active_backends(&[AUTO_COLD, "interp", "jit", "rustc"]) {
             let (code, v) = check(&tla, &cfg, backend, &[]);
             let at = format!("named {named} on {backend}");
-            if forced(backend) {
-                // the compiled search fixes no order for a register's reads
-                let why = if named {
-                    Decline::Runner("unsupported construct in compiled model")
-                } else {
-                    Decline::Effects
-                };
+            if forced(backend) && named {
+                let why = Decline::Runner("unsupported construct in compiled model");
                 assert_declined(&at, code, &v, why);
             } else {
                 Answer::new(0, (3, 3, 3)).assert(&at, code, &v);
@@ -527,7 +522,7 @@ mod compiled_slots {
         m.func("rt_start", word.clone(), false, |f| {
             f.body().ret(V::host(
                 HostFn::RegSet,
-                vec![V::bool(true), V::u64(0), V::i64(1), V::i64(4)],
+                vec![V::bool(true), V::u64(0), V::u64(0), V::i64(1), V::i64(4)],
             )?)
         })
         .unwrap();
@@ -538,7 +533,7 @@ mod compiled_slots {
         .unwrap();
         m.func("invariants_hold", code.clone(), false, |f| {
             f.param("s", state.clone(), Pass::Ref)?;
-            let v = V::host(HostFn::RegGet, vec![V::u64(0), V::i64(1)])?;
+            let v = V::host(HostFn::RegGet, vec![V::u64(0), V::u64(0), V::i64(1)])?;
             f.body().ret(v.ne(V::i64(7))?.cast(Int::U32)?)
         })
         .unwrap();
@@ -549,7 +544,10 @@ mod compiled_slots {
         .unwrap();
         m.func("advance", word, false, |f| {
             let mut b = f.body();
-            let old = b.let_val("old", V::host(HostFn::RegGet, vec![V::u64(1), V::i64(1)])?)?;
+            let old = b.let_val(
+                "old",
+                V::host(HostFn::RegGet, vec![V::u64(1), V::u64(0), V::i64(1)])?,
+            )?;
             let draw = b.let_val("index", V::host(HostFn::Draw, vec![V::u64(2), V::u32(10)])?)?;
             b.if_then(draw.get().eq(V::u32(u32::MAX))?, |b| {
                 b.ret(V::u64(u64::MAX))
@@ -561,9 +559,9 @@ mod compiled_slots {
             let next = b.let_val("next", next)?;
             b.host_stmt(
                 HostFn::RegSet,
-                vec![V::bool(true), V::u64(3), V::i64(1), next.get()],
+                vec![V::bool(true), V::u64(3), V::u64(0), V::i64(1), next.get()],
             )?;
-            let t = V::host(HostFn::PrBegin, vec![V::bool(true), V::u64(4)])?;
+            let t = V::host(HostFn::PrBegin, vec![V::bool(true), V::u64(4), V::u64(0)])?;
             let t = V::host(HostFn::PrInt, vec![t, V::bool(true), old.get()])?;
             let t = V::host(HostFn::PrNext, vec![t, V::bool(true)])?;
             let t = V::host(HostFn::PrInt, vec![t, V::bool(true), next.get()])?;
@@ -697,7 +695,7 @@ mod compiled_slots {
             let saved = ExpansionReads::current();
             rt::expand_begin();
             rt::set_level(6);
-            rt::reg_set(true, 0, 1, 99);
+            rt::reg_set(true, 0, 0, 1, 99);
             let after = rt::effects();
             saved.replay(search).unwrap();
             let mut rows = Rows::default();
@@ -728,7 +726,7 @@ mod compiled_slots {
             assert_eq!(saved.replay(|| rt::draw(2, 11)), None);
             assert_eq!(rt::effects(), after);
             assert_eq!(
-                (rt::reg_get(0, 1), rt::level(), rt::draw(2, 10)),
+                (rt::reg_get(0, 0, 1), rt::level(), rt::draw(2, 10)),
                 (99, 6, 9)
             );
         }
@@ -744,11 +742,11 @@ mod compiled_slots {
         std::fs::write(&path, emitted.code + r#"
 mod rt {
     pub fn expand_begin() -> u64 { println!("begin"); 0 }
-    pub fn reg_get(fx: u64, i: i64) -> i64 { println!("read {fx} {i}"); 4 }
+    pub fn reg_get(fx: u64, at: u64, i: i64) -> i64 { assert_eq!(at, 0); println!("read {fx} {i}"); 4 }
     pub fn draw(fx: u64, bound: u32) -> u32 { println!("draw {fx} {bound}"); 2 }
     pub fn level() -> i64 { println!("level"); 1 }
-    pub fn reg_set(on: bool, fx: u64, i: i64, v: i64) -> u64 { assert!(on); println!("set {fx} {i} {v}"); 0 }
-    pub fn pr_begin(on: bool, fx: u64) -> u64 { assert!(on); fx }
+    pub fn reg_set(on: bool, fx: u64, at: u64, i: i64, v: i64) -> u64 { assert!(on && at == 0); println!("set {fx} {i} {v}"); 0 }
+    pub fn pr_begin(on: bool, fx: u64, at: u64) -> u64 { assert!(on); fx + at }
     pub fn pr_int(t: u64, on: bool, v: i64) -> u64 { assert!(on); print!("{v}"); t }
     pub fn pr_next(t: u64, on: bool) -> u64 { assert!(on); print!("  "); t }
     pub fn pr_end(t: u64, on: bool) -> u64 { assert!(on); println!(); t }
@@ -908,9 +906,9 @@ Next == x < 3 /\ TLCSet(1, x) /\ x' = x + 1
 }
 
 /// Every CPU backend gives TLC's verdict, counts, trace and prints for a search that prints or
-/// reads registers without writing one, or stops with no part of an answer
+/// reads registers without writing one
 #[test]
-fn prints_and_reads_answer_as_tlc_or_stop() {
+fn prints_and_reads_answer_as_tlc() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
     let xs = |v: &serde_json::Value| -> Vec<serde_json::Value> {
@@ -930,26 +928,15 @@ fn prints_and_reads_answer_as_tlc_or_stop() {
         let (tla, cfg) = write_spec(dir.path(), name, tla, cfg);
         for backend in crate::harness::active_backends(&[AUTO_COLD, "interp", "jit", "rustc"]) {
             let (code, v) = check(&tla, &cfg, backend, &["--threads".into(), "1".into()]);
-            if matches!(backend, AUTO_COLD | "interp") {
-                assert_eq!(code, Some(12), "{name} {backend}: {v}");
-                assert_eq!(v["result"], "violation", "{name} {backend}: {v}");
-                assert_eq!(counts(&v), (3, 3, 3), "{name} {backend}: {v}");
-                assert_eq!(xs(&v), [0, 1, 2], "{name} {backend}: {v}");
-                assert_eq!(
-                    v["prints"],
-                    serde_json::json!(prints),
-                    "{name} {backend}: {v}"
-                );
-            } else {
-                // the compiled backends do not run these effects yet
-                assert_eq!(code, Some(1), "{name} {backend}: {v}");
-                assert_eq!(v["result"], "stopped", "{name} {backend}: {v}");
-                assert!(
-                    v["stats"].is_null() && v["trace"].is_null(),
-                    "{name} {backend}: {v}"
-                );
-                assert_eq!(v["prints"], serde_json::json!([]), "{name} {backend}: {v}");
-            }
+            assert_eq!(code, Some(12), "{name} {backend}: {v}");
+            assert_eq!(v["result"], "violation", "{name} {backend}: {v}");
+            assert_eq!(counts(&v), (3, 3, 3), "{name} {backend}: {v}");
+            assert_eq!(xs(&v), [0, 1, 2], "{name} {backend}: {v}");
+            assert_eq!(
+                v["prints"],
+                serde_json::json!(prints),
+                "{name} {backend}: {v}"
+            );
         }
     }
 }

@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 #[cfg(unix)]
 use std::process::Command;
 use warpspec_abi::search_counts::{ClosingTotals, DfidCounts, InitPrefix, WalkStats};
+use warpspec_abi::wire::ProposedEffects;
 use warpspec_abi::wire::claim::{
     Completion, DfidExit, EngineStop, ExitClaim, Progress, Request, Search, SearchExit,
     SimulationExit, Stop, VERSION as CLAIM_VERSION, WalkEnd, WalkRequest,
@@ -47,9 +48,10 @@ fn walks() -> HostExit {
     });
     HostExit::admit(
         ExitClaim::new(request, outcome).unwrap(),
-        Registers::Recorded {
-            entries: vec![(7, -9), (11, 42)],
-        },
+        Registers::Recorded(ProposedEffects {
+            registers: vec![(7, -9), (11, 42)],
+            ..Default::default()
+        }),
         SeenStates::NotTracked {},
     )
     .unwrap()

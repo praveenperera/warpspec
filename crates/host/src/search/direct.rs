@@ -28,7 +28,8 @@ impl<P: Spec> Direct<P> {
         Self { parents: Vec::new(), row: Vec::new(), entries: Vec::new(), bits }
     }
 
-    /// Settles `rows` up to the first that may fail or that the store has no room for
+    /// Settles `rows` up to the first that may fail, that the store has no room for or, where
+    /// the model is `lent` what it reads of the run, that asks for more
     pub(super) fn settle(
         &mut self,
         pool: &mut Pool<'_, '_>,
@@ -36,6 +37,7 @@ impl<P: Spec> Direct<P> {
         visited: &mut Visited,
         lineage: &mut Lineage,
         rows: Range<usize>,
+        lent: bool,
         checks: Checks,
     ) -> Result<Settled<P::St>, IndexStop> {
         let room = visited.room(states.len());
@@ -55,6 +57,9 @@ impl<P: Spec> Direct<P> {
                     }
                     self.row.clear();
                     self.entries.clear();
+                    if lent {
+                        crate::rt::expand_begin();
+                    }
                     let mut sink = Sink::<P> {
                         visited,
                         parent,
@@ -68,7 +73,8 @@ impl<P: Spec> Direct<P> {
                         no_room: false,
                     };
                     let n = P::successors(parent, false, &mut sink);
-                    let (generated, kept, suspect, no_room) = (sink.generated, sink.kept, sink.suspect, sink.no_room);
+                    let (generated, kept, no_room) = (sink.generated, sink.kept, sink.no_room);
+                    let suspect = sink.suspect || (lent && crate::rt::refused());
                     let inserted = self.row.len() as u64;
                     if no_room && !suspect && inserted <= room.row && counts.inserted + inserted <= room.states {
                         visited.leave(&self.entries);

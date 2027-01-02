@@ -973,7 +973,7 @@ fn settle_past_limit_drops_host_register_snapshots() {
         }
         fn successors<K: GenSink<Self::St>>(s: &Self::St, _: bool, sink: &mut K) -> u32 {
             if s[0] < 64 {
-                crate::rt::reg_set(true, 0, 1, s[0] as i64);
+                crate::rt::reg_set(true, 0, 0, 1, s[0] as i64);
                 sink.generated();
                 sink.emit(&[s[0] + 1]);
                 1

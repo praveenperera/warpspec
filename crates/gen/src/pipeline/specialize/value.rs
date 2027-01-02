@@ -83,7 +83,7 @@ impl Demand {
 
 impl<'a> Spec<'a> {
     /// Specializes the value of `e` in `env`, reading the state as `st` says
-    pub(super) fn value(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<CoreVal> {
+    pub(super) fn value(&mut self, e: &'a Expr, env: &Env<'a>, st: &St<'a>) -> R<CoreVal> {
         self.value_by(e, env, st, Demand::Value)
     }
 
@@ -92,7 +92,7 @@ impl<'a> Spec<'a> {
         &mut self,
         e: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         what: &'static str,
     ) -> R<CoreVal> {
         // no set a test builds outlives it
@@ -104,7 +104,12 @@ impl<'a> Spec<'a> {
 
     /// Specializes an invariant body as a Boolean, declining or trapping non-boolean values
     /// because the compiled invariant error bit cannot claim `NotBoolean` during replay
-    pub(super) fn invariant_truth(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<CoreVal> {
+    pub(super) fn invariant_truth(
+        &mut self,
+        e: &'a Expr,
+        env: &Env<'a>,
+        st: &St<'a>,
+    ) -> R<CoreVal> {
         let entries = self.entries;
         let v = self.value_by(e, env, st, Demand::Invariant);
         self.entries = entries;
@@ -115,7 +120,7 @@ impl<'a> Spec<'a> {
         &mut self,
         e: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         d: Demand,
     ) -> R<CoreVal> {
         Ok(self.evaluated(e, env, st, d)?.value)
@@ -125,7 +130,7 @@ impl<'a> Spec<'a> {
         &mut self,
         e: &'a Expr,
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         d: Demand,
     ) -> R<Evaluated> {
         self.charge(1)?;
@@ -156,7 +161,7 @@ impl<'a> Spec<'a> {
     }
 
     /// The value of a form that has it whole, before the demand
-    fn form_value(&mut self, e: &'a Expr, env: &Env<'a>, st: &St, d: Demand) -> R<Evaluated> {
+    fn form_value(&mut self, e: &'a Expr, env: &Env<'a>, st: &St<'a>, d: Demand) -> R<Evaluated> {
         let id = Some(e.id());
         let made = match &e.kind {
             ExprKind::Label(_)
@@ -221,7 +226,10 @@ impl<'a> Spec<'a> {
                 .and_then(|vs| self.make_seq(vs, id)),
             ExprKind::Record(fs) => self.record(fs, env, st, id),
             ExprKind::Except(f, ups) => self.except(f, ups, env, st, e),
-            ExprKind::Field(r, n) => self.field(r, *n, env, st, id),
+            ExprKind::Field(r, n) => match self.input.setting(e) {
+                Some(setting) => self.setting(setting, id),
+                None => self.field(r, *n, env, st, id),
+            },
             ExprKind::FuncSet(d, r) => self.func_set(d, r, id, env, st, false),
             ExprKind::RecordSet(fs) => self.record_set(fs, id, env, st),
             ExprKind::Product(xs) => self.product_set(xs, id, env, st),
@@ -229,10 +237,8 @@ impl<'a> Spec<'a> {
             ExprKind::SquareAct(a, v) => self.square(a, v, env, st),
             ExprKind::AngleAct(a, v) => self.angle(a, v, env, st),
             ExprKind::Enabled(a) => self.enabled_value(a, env, st),
-            ExprKind::Lambda(_)
-            | ExprKind::OpRef(_)
-            | ExprKind::Compose(..)
-            | ExprKind::Temporal(..) => unsupported(
+            ExprKind::Compose(a, b) => self.composed_value(a, b, env, st),
+            ExprKind::Lambda(_) | ExprKind::OpRef(_) | ExprKind::Temporal(..) => unsupported(
                 DeclineRule::UnsupportedActionEntry,
                 "an action-level or temporal form as a value",
             ),
@@ -241,7 +247,12 @@ impl<'a> Spec<'a> {
     }
 
     /// `made` with its value as demand `d` asks for it
-    fn demanded(&mut self, made: Evaluated, d: Demand, id: Option<ExprId>) -> R<Evaluated> {
+    pub(super) fn demanded(
+        &mut self,
+        made: Evaluated,
+        d: Demand,
+        id: Option<ExprId>,
+    ) -> R<Evaluated> {
         Ok(Evaluated {
             value: self.demand(made.value, d, id)?,
             ..made
@@ -254,7 +265,7 @@ impl<'a> Spec<'a> {
         owned: (OpId, OpId),
         (key, body): (&'a Expr, &'a Expr),
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         d: Demand,
         id: Option<ExprId>,
     ) -> R<Evaluated> {
@@ -268,7 +279,7 @@ impl<'a> Spec<'a> {
         b: BuiltinId,
         args: &'a [Expr],
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         d: Demand,
         e: &'a Expr,
     ) -> R<Evaluated> {
@@ -291,7 +302,7 @@ impl<'a> Spec<'a> {
         self.demanded(made?, d, id)
     }
 
-    fn each_value(&mut self, xs: &'a [Expr], env: &Env<'a>, st: &St) -> R<Vec<CoreVal>> {
+    fn each_value(&mut self, xs: &'a [Expr], env: &Env<'a>, st: &St<'a>) -> R<Vec<CoreVal>> {
         xs.iter().map(|x| self.value(x, env, st)).collect()
     }
 
@@ -299,7 +310,7 @@ impl<'a> Spec<'a> {
         &mut self,
         xs: &'a [Expr],
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         call: ExprId,
     ) -> R<Evaluated> {
         let vs = self.each_value(xs, env, st)?;
@@ -329,7 +340,7 @@ impl<'a> Spec<'a> {
         }
     }
 
-    fn angle(&mut self, a: &'a Expr, v: &'a Expr, env: &Env<'a>, st: &St) -> R<CoreVal> {
+    fn angle(&mut self, a: &'a Expr, v: &'a Expr, env: &Env<'a>, st: &St<'a>) -> R<CoreVal> {
         let a = self.truth(a, env, st, "an action")?;
         self.short(true, a, |s| {
             let same = s.unchanged_value(v, env, st)?;
@@ -352,6 +363,14 @@ impl<'a> Spec<'a> {
         let name = self.ranked_name(self.input.program.names.text(n))?;
         self.tree
             .str(name)
+            .map_err(|d| Halt::from(decline(d, None)))
+    }
+
+    /// The string `text`, ranked after startup's strings where it is none of them, as TLC ranks
+    /// one it makes while it searches
+    pub(super) fn made_string(&self, text: &str) -> R<CanonValue> {
+        self.tree
+            .str(self.tree.names().name(text))
             .map_err(|d| Halt::from(decline(d, None)))
     }
 

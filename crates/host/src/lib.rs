@@ -9,7 +9,7 @@
 //! compiled once here. Without the `sweep` feature the library lists the repository's
 //! models (model/gen) itself, as [`generated::Models`], when it is built in a checkout
 
-pub use checkpoint::CheckpointArgs;
+pub use checkpoint::{CheckpointArgs, lines_shown};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
@@ -888,7 +888,7 @@ pub const EXIT_REQUEST_ENV: &str = "WARPSPEC_EXIT_REQUEST";
 pub const EXIT_MODEL_ENV: &str = "WARPSPEC_EXIT_MODEL";
 
 /// Version of the host context, independent of the embedded search ABI
-pub const HOST_VERSION: u64 = 4;
+pub const HOST_VERSION: u64 = 5;
 
 /// An invariant raised during a compiled walk. Only replay can establish the error class.
 #[derive(Debug, PartialEq, Eq)]
@@ -898,13 +898,13 @@ pub struct WalkFault {
     pub generated: u64,
 }
 
-/// Register evidence at the original stop, before any diagnostic evaluation
+/// What the search proposes its run printed and left in TLC's registers, before any diagnostic
+/// evaluation. None of it has happened: the check that accepts the exit makes it
 #[derive(Debug, PartialEq, Eq)]
 pub enum Registers {
-    /// The model has no runtime register operations
+    /// The model has no runtime operations
     Unchanged {},
-    /// Numbered runtime slots in ascending order
-    Recorded { entries: Vec<(i64, i64)> },
+    Recorded(warpspec_abi::wire::ProposedEffects),
     /// No search result to finalize
     Unavailable {},
 }
@@ -1032,23 +1032,21 @@ impl HostExit {
         use color_eyre::eyre::ensure;
         use warpspec_abi::search_counts::ClosingTotals;
         use warpspec_abi::wire::claim::{BfsExit, SearchExit};
-        let stopped = matches!(
-            claim.outcome(),
-            SearchExit::Startup(_) | SearchExit::Stopped(_) | SearchExit::Bfs(BfsExit::Paused(_))
-        );
+        let stopped = matches!(claim.outcome(), SearchExit::Startup(_) | SearchExit::Stopped(_));
+        let paused = matches!(claim.outcome(), SearchExit::Bfs(BfsExit::Paused(_)));
         ensure!(
-            matches!(registers, Registers::Unavailable {}) == stopped,
+            matches!(registers, Registers::Unavailable {}) == (stopped && !claim.ran_out()),
             "wrong register provenance"
         );
-        if let Registers::Recorded { entries } = &registers {
+        if let Registers::Recorded(effects) = &registers {
             ensure!(
-                entries.windows(2).all(|pair| pair[0].0 < pair[1].0),
+                effects.registers.windows(2).all(|pair| pair[0].0 < pair[1].0),
                 "unordered register slots"
             );
         }
         let walk = matches!(claim.outcome(), SearchExit::Simulate(_));
         ensure!(
-            matches!(seen_states, SeenStates::Unavailable {}) == stopped
+            matches!(seen_states, SeenStates::Unavailable {}) == (stopped || paused)
                 && matches!(seen_states, SeenStates::NotTracked {}) == walk,
             "wrong seen-state provenance"
         );
@@ -1148,7 +1146,7 @@ impl HostExit {
             claim: &serde_json::to_string(&self.claim)?,
             registers: match &self.registers {
                 Registers::Unchanged {} => envelope::Registers::Unchanged {},
-                Registers::Recorded { entries } => envelope::Registers::Recorded { entries },
+                Registers::Recorded(effects) => envelope::Registers::Recorded(effects),
                 Registers::Unavailable {} => envelope::Registers::Unavailable {},
             },
             seen_states: match &self.seen_states {

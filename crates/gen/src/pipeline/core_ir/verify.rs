@@ -7,8 +7,8 @@
 //! step reads the successor through a primed read; an ENABLED's search ends in witnesses alone
 //! and a successor's walk in none; every fault site exists and belongs to the stage of the
 //! region that raises it; every effect carries the phase of its region, and the successor
-//! effects are numbered 1, 2, ... in walk order with none inside a run-time loop; every
-//! candidate has one value per variable; and every code the ABI packs fits its field
+//! effects are numbered 1, 2, ... in walk order; every candidate has one value per variable;
+//! and every code the ABI packs fits its field
 
 #![deny(clippy::wildcard_enum_match_arm)]
 
@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use warpspec_abi::trace_recovery::ALL_NUMBERED_EFFECTS;
-use warpspec_abi::{CHECK_EFFECT, FaultStage};
+use warpspec_abi::{CHECK_EFFECT, FaultStage, RunRegister};
 use warpspec_sema::hir::Expr;
 use warpspec_sema::startup::{
     ActiveCheck, CompilerInput, Compound, ModelPurpose, TemporalAtom, TemporalTest,
@@ -27,7 +27,7 @@ use warpspec_value::canon::{CanonValue, Node, Read, Reader, Tree};
 use super::{
     Action, AtomSource, Block, Collect, CoreBinOp, CoreExpr, CoreProgram, CoreUnOp, CoreVal, Def,
     Domain, EffectPhase, EffectSite, End, FaultSiteId, FoldPlan, FoldSource, Generated, IterPlan,
-    Judge, SetSource, SiteCause, Sort, StateValue, Stmt, TempId, each_operand,
+    Judge, LevelOf, SetSource, SiteCause, Sort, StateValue, Stmt, TempId, each_operand,
 };
 use crate::pipeline::analysis::{has_properties, temporal_plan, uncompiled_checks};
 use crate::pipeline::schema::Layout;
@@ -93,15 +93,21 @@ pub enum CoreVerifyError {
         expected: EffectPhase,
         found: EffectPhase,
     },
-    /// A print or register write in an invariant or the VIEW, which TLC does on every check of
-    /// a state: neither the runtime's numbered effects nor a trace's recovery replays it
+    /// A call of the checker's runtime in the VIEW, a liveness atom or an ENABLED, which the
+    /// search evaluates as often as it likes
     StateEffect,
+    /// A read of the expanded state's level where the search expands none
+    NoExpandedState,
     /// A successor effect whose number is not the next in walk order, or a number where the
     /// runtime counts none
     EffectNumber {
         expected: Option<u64>,
         found: Option<u64>,
     },
+    /// A walk made again that gives an effect the number of another
+    RepeatedEffect(u64),
+    /// An effect without a number that the iterations of a loop share
+    SharedEffect,
     /// A candidate with another number of values than the state has variables, or an
     /// incomplete one that assigns every variable
     Candidate(String),
@@ -160,11 +166,13 @@ enum Region {
     InitJudge(Option<usize>),
     NextBody,
     NextJudge,
+    Invariant,
+    /// The VIEW or a liveness atom of one state
     State,
     /// A liveness atom over a step, which reads both its states
     Edge,
-    /// The search for an ENABLED's witness from the current state
-    Witness,
+    /// A `[][A]_v` PROPERTY on a step, which reads both its states
+    Property,
 }
 
 impl Region {
@@ -173,7 +181,8 @@ impl Region {
             Region::InitBody => EffectPhase::Init,
             Region::InitJudge(_) => EffectPhase::InitCheck,
             Region::NextBody | Region::NextJudge => EffectPhase::Successor,
-            Region::State | Region::Edge | Region::Witness => EffectPhase::State,
+            Region::Invariant | Region::State | Region::Edge => EffectPhase::State,
+            Region::Property => EffectPhase::Step,
         }
     }
 
@@ -181,9 +190,10 @@ impl Region {
         match self {
             Region::InitBody
             | Region::NextBody
+            | Region::Invariant
             | Region::State
             | Region::Edge
-            | Region::Witness => stage == FaultStage::Next,
+            | Region::Property => stage == FaultStage::Next,
             Region::InitJudge(index) => index.is_some() && stage == FaultStage::Constraint,
             Region::NextJudge => {
                 matches!(stage, FaultStage::Constraint | FaultStage::ActionConstraint)
@@ -196,9 +206,10 @@ impl Region {
             Region::InitBody | Region::InitJudge(_) => false,
             Region::NextBody
             | Region::NextJudge
+            | Region::Invariant
             | Region::State
             | Region::Edge
-            | Region::Witness => true,
+            | Region::Property => true,
         }
     }
 
@@ -207,14 +218,25 @@ impl Region {
             Region::InitBody | Region::InitJudge(_) => Region::InitJudge(None),
             Region::NextBody
             | Region::NextJudge
+            | Region::Invariant
             | Region::State
             | Region::Edge
-            | Region::Witness => Region::NextJudge,
+            | Region::Property => Region::NextJudge,
         }
     }
 }
 
 type V<T = ()> = Result<T, CoreVerifyError>;
+
+/// What a successor effect does, which every walk that gives its number again must do too
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NumberedEffect {
+    Print,
+    PrintT,
+    Write(RunRegister),
+    Read(RunRegister),
+    IsSet(RunRegister),
+}
 
 struct Verifier<'p> {
     p: &'p CoreProgram,
@@ -222,10 +244,13 @@ struct Verifier<'p> {
     /// The node each pure temporary binds, which a guard is read through
     defs: HashMap<TempId, CoreExpr>,
     scopes: Vec<HashSet<TempId>>,
-    /// The number of the last successor effect met in walk order
-    effects: u64,
-    /// How many run-time loops enclose the point
-    loops: u32,
+    /// Each successor effect in walk order, by number from 1, with how many loops tell its
+    /// occurrences apart
+    effects: Vec<(NumberedEffect, u32)>,
+    /// How many of them come before the slot being walked
+    slot_effects: usize,
+    /// Whether the region is inside the search for a witness, which generates nothing
+    searching: bool,
     /// Proves an operation with no check before it total on what its operands may be
     total: Total<'p>,
 }
@@ -246,8 +271,9 @@ fn verify_regions(p: CoreProgram, total: Total<'_>) -> Result<VerifiedProgram, C
         defined: HashSet::new(),
         defs: HashMap::new(),
         scopes: vec![HashSet::new()],
-        effects: 0,
-        loops: 0,
+        effects: Vec::new(),
+        slot_effects: 0,
+        searching: false,
         total,
     };
     if p.invariants.len() > MAX_INVARIANTS {
@@ -264,11 +290,12 @@ fn verify_regions(p: CoreProgram, total: Total<'_>) -> Result<VerifiedProgram, C
     v.scoped(|v| v.action(&p.init, Region::InitBody))?;
     let mut effect_cuts = Vec::with_capacity(p.next.len());
     for slot in &p.next {
+        v.slot_effects = v.effects.len();
         v.scoped(|v| v.action(&slot.body, Region::NextBody))?;
-        effect_cuts.push(v.effects);
+        effect_cuts.push(v.effects.len() as u64);
     }
     for inv in &p.invariants {
-        v.scoped(|v| v.block(&inv.body, &Sort::Bool, Region::State))?;
+        v.scoped(|v| v.block(&inv.body, &Sort::Bool, Region::Invariant))?;
     }
     if let Some(view) = &p.view {
         v.scoped(|v| v.block_any(view, Region::State))?;
@@ -293,8 +320,12 @@ fn verify_regions(p: CoreProgram, total: Total<'_>) -> Result<VerifiedProgram, C
                 StateValue::Compound(_) => {}
             }
         }
-        for step in &live.step {
-            v.scoped(|v| v.block(&step.eval.body, &Sort::Bool, Region::Edge))?;
+        for (at, step) in live.step.iter().enumerate() {
+            let region = match at < live.first_action {
+                true => Region::Edge,
+                false => Region::Property,
+            };
+            v.scoped(|v| v.block(&step.eval.body, &Sort::Bool, region))?;
         }
     }
     drop(v);
@@ -538,7 +569,7 @@ pub fn verify_core<'i, 's>(
     })
 }
 
-impl Verifier<'_> {
+impl<'p> Verifier<'p> {
     fn scoped<T>(&mut self, f: impl FnOnce(&mut Self) -> V<T>) -> V<T> {
         self.scopes.push(HashSet::new());
         let r = f(self);
@@ -632,16 +663,45 @@ impl Verifier<'_> {
         Ok(())
     }
 
-    fn effect_site(&mut self, site: EffectSite, r: Region) -> V {
+    /// Whether a statement of `r` may call the checker's runtime
+    fn calls_runtime(&self, r: Region) -> V {
+        match r {
+            Region::InitBody | Region::InitJudge(_) | Region::Invariant if self.searching => {
+                Err(CoreVerifyError::StateEffect)
+            }
+            Region::InitBody
+            | Region::InitJudge(_)
+            | Region::NextBody
+            | Region::NextJudge
+            | Region::Invariant
+            | Region::Property => Ok(()),
+            Region::State | Region::Edge => Err(CoreVerifyError::StateEffect),
+        }
+    }
+
+    fn effect_site(&mut self, site: EffectSite, effect: NumberedEffect, r: Region) -> V {
         if site.phase != r.phase() {
             return Err(CoreVerifyError::WrongPhase {
                 expected: r.phase(),
                 found: site.phase,
             });
         }
-        let expected =
-            (site.phase == EffectPhase::Successor && self.loops == 0).then_some(self.effects + 1);
-        if site.number != expected {
+        if site.number.is_none() && site.loops.shared != 0 {
+            return Err(CoreVerifyError::SharedEffect);
+        }
+        let counted = site.loops.counted();
+        if let (true, Some(n)) = (site.again, site.number) {
+            // a search that takes one action alone does the numbers of its slots alone
+            let first = (usize::try_from(n).ok().and_then(|n| n.checked_sub(1)))
+                .filter(|first| *first >= self.slot_effects);
+            return match first.and_then(|first| self.effects.get(first)) {
+                Some(first) if *first == (effect, counted) => Ok(()),
+                Some(_) | None => Err(CoreVerifyError::RepeatedEffect(n)),
+            };
+        }
+        let next = self.effects.len() as u64 + 1;
+        let expected = (site.phase == EffectPhase::Successor).then_some(next);
+        if site.number != expected || site.again {
             return Err(CoreVerifyError::EffectNumber {
                 expected,
                 found: site.number,
@@ -653,12 +713,12 @@ impl Verifier<'_> {
                     "effect number {n} past the runtime's"
                 )));
             }
-            self.effects = n;
+            self.effects.push((effect, counted));
         }
         Ok(())
     }
 
-    fn stmts(&mut self, stmts: &[Stmt], r: Region) -> V {
+    fn stmts(&mut self, stmts: &'p [Stmt], r: Region) -> V {
         for (i, s) in stmts.iter().enumerate() {
             match s {
                 Stmt::Let { dst, sort, def } => {
@@ -683,15 +743,24 @@ impl Verifier<'_> {
                             }
                             self.defs.insert(*dst, e.clone());
                         }
-                        Def::ReadRegister { site, .. } => {
-                            self.effect_site(*site, r)?;
-                            if *sort != Sort::Int {
-                                return Err(CoreVerifyError::SortMismatch {
-                                    temp: *dst,
-                                    declared: sort.clone(),
-                                    used: Sort::Int,
-                                });
+                        Def::ReadRegister { key, site } => {
+                            self.calls_runtime(r)?;
+                            self.effect_site(*site, NumberedEffect::Read(*key), r)?;
+                            runtime_sort(*dst, sort, Sort::Int)?;
+                        }
+                        Def::RegisterSet { key, site } => {
+                            self.calls_runtime(r)?;
+                            self.effect_site(*site, NumberedEffect::IsSet(*key), r)?;
+                            runtime_sort(*dst, sort, Sort::Bool)?;
+                        }
+                        Def::ReadLevel(of) => {
+                            self.calls_runtime(r)?;
+                            let expands =
+                                matches!(r.phase(), EffectPhase::Successor | EffectPhase::Step);
+                            if *of != LevelOf::Checked && !expands {
+                                return Err(CoreVerifyError::NoExpandedState);
                             }
+                            runtime_sort(*dst, sort, Sort::Int)?;
                         }
                     }
                     self.define(*dst, sort)?;
@@ -704,20 +773,29 @@ impl Verifier<'_> {
                     }
                 }
                 Stmt::Effect { effect, site } => {
-                    if r.phase() == EffectPhase::State {
-                        return Err(CoreVerifyError::StateEffect);
-                    }
-                    match effect {
+                    self.calls_runtime(r)?;
+                    let numbered = match effect {
                         super::Effect::Print { label, value } => {
-                            self.operand(label)?;
-                            self.operand(value)?;
+                            for v in label.values() {
+                                self.operand(v)?;
+                            }
+                            for v in value.values() {
+                                self.operand(v)?;
+                            }
+                            NumberedEffect::Print
                         }
-                        super::Effect::PrintT { value }
-                        | super::Effect::WriteRegister { value, .. } => {
-                            self.operand(value)?;
+                        super::Effect::PrintT { value } => {
+                            for v in value.values() {
+                                self.operand(v)?;
+                            }
+                            NumberedEffect::PrintT
                         }
-                    }
-                    self.effect_site(*site, r)?;
+                        super::Effect::WriteRegister { key, value } => {
+                            self.operand(value)?;
+                            NumberedEffect::Write(*key)
+                        }
+                    };
+                    self.effect_site(*site, numbered, r)?;
                 }
                 Stmt::If {
                     cond,
@@ -763,15 +841,15 @@ impl Verifier<'_> {
                                 sort
                             }
                         };
-                        v.loops += 1;
-                        let res = v.block(body, sort, r);
-                        v.loops -= 1;
-                        res.map(|()| sort)
+                        v.block(body, sort, r)?;
+                        Ok(sort)
                     })?;
                     self.define(*acc, sort)?;
                 }
                 Stmt::Witness { dst, search } => {
-                    self.scoped(|v| v.action(&search.body, Region::Witness))?;
+                    let around = std::mem::replace(&mut self.searching, true);
+                    self.scoped(|v| v.action(&search.body, r))?;
+                    self.searching = around;
                     self.define(*dst, &search.seek.sort())?;
                 }
             }
@@ -909,7 +987,7 @@ impl Verifier<'_> {
         }
     }
 
-    fn set_expr(&mut self, dst: TempId, sort: &Sort, e: &CoreExpr, r: Region) -> V {
+    fn set_expr(&mut self, dst: TempId, sort: &Sort, e: &'p CoreExpr, r: Region) -> V {
         let bad = || CoreVerifyError::InvalidSet(dst);
         let elem = |v: &CoreVal| {
             let Sort::Set(x) = sorts::of(v) else {
@@ -980,10 +1058,7 @@ impl Verifier<'_> {
                         };
                         self.scoped(|v| {
                             v.plan(plan)?;
-                            v.loops += 1;
-                            let result = v.block(body, want, r);
-                            v.loops -= 1;
-                            result
+                            v.block(body, want, r)
                         })?;
                         true
                     }
@@ -1039,7 +1114,7 @@ impl Verifier<'_> {
 
     fn expr(&self, e: &CoreExpr, r: Region) -> V {
         match e {
-            CoreExpr::ReadPrime(_) if r != Region::Edge => {
+            CoreExpr::ReadPrime(_) if !matches!(r, Region::Edge | Region::Property) => {
                 return Err(CoreVerifyError::PrimedRead);
             }
             CoreExpr::ReadVar(_) if !r.reads_state() => return Err(CoreVerifyError::StateRead),
@@ -1068,7 +1143,7 @@ impl Verifier<'_> {
     }
 
     /// A block yielding a value of `want`
-    fn block(&mut self, b: &Block, want: &Sort, r: Region) -> V {
+    fn block(&mut self, b: &'p Block, want: &Sort, r: Region) -> V {
         self.stmts(&b.stmts, r)?;
         match &b.end {
             End::Yield(v) => {
@@ -1091,7 +1166,7 @@ impl Verifier<'_> {
     }
 
     /// A block yielding a value of any one sort (the VIEW)
-    fn block_any(&mut self, b: &Block, r: Region) -> V {
+    fn block_any(&mut self, b: &'p Block, r: Region) -> V {
         let want = yielded_sort(b);
         self.block(b, &want, r)
     }
@@ -1143,11 +1218,11 @@ impl Verifier<'_> {
         Ok(())
     }
 
-    fn action(&mut self, a: &Action, r: Region) -> V {
+    fn action(&mut self, a: &'p Action, r: Region) -> V {
         match a {
             Action::Disabled => Ok(()),
-            Action::Found if r == Region::Witness => Ok(()),
-            Action::Generate(_) if r == Region::Witness => Err(CoreVerifyError::Witness),
+            Action::Found if self.searching => Ok(()),
+            Action::Generate(_) if self.searching => Err(CoreVerifyError::Witness),
             Action::Found => Err(CoreVerifyError::Witness),
             Action::Raise(site) => self.site(*site, r),
             Action::Do(stmts, rest) => {
@@ -1170,10 +1245,7 @@ impl Verifier<'_> {
                     return Err(CoreVerifyError::FactoredGuard);
                 }
                 v.plan(plan)?;
-                v.loops += 1;
-                let res = v.action(body, r);
-                v.loops -= 1;
-                res
+                v.action(body, r)
             }),
             Action::Generate(Generated::Intermediate) if r == Region::NextBody => Ok(()),
             Action::Generate(Generated::Intermediate) => Err(CoreVerifyError::Candidate(
@@ -1209,7 +1281,7 @@ impl Verifier<'_> {
         }
     }
 
-    fn judge(&mut self, j: &Judge, r: Region) -> V {
+    fn judge(&mut self, j: &'p Judge, r: Region) -> V {
         match j {
             Judge::Constraint { index, check } => {
                 if !matches!(r, Region::InitJudge(previous) if previous.is_none_or(|p| p < *index))
@@ -1347,10 +1419,24 @@ fn total_on(e: &CoreExpr) -> bool {
     }
 }
 
+fn runtime_sort(temp: TempId, declared: &Sort, used: Sort) -> Result<(), CoreVerifyError> {
+    if *declared == used {
+        return Ok(());
+    }
+    Err(CoreVerifyError::SortMismatch {
+        temp,
+        declared: declared.clone(),
+        used,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pipeline::core_ir::{Bound, LoopPlan, Seek, WitnessPlan};
+    use crate::pipeline::core_ir::{
+        AtomEval, Bound, Effect, LiveProgram, LoopPlan, Loops, Seek, StateAtom, StepAtom,
+        WitnessPlan,
+    };
     use warpspec_value::canon::NameTable;
 
     #[test]
@@ -1398,6 +1484,73 @@ mod tests {
         assert_eq!(
             verify_program(program(CoreVal::Dynamic(TempId(0), Sort::Int))).err(),
             Some(CoreVerifyError::FactoredGuard)
+        );
+    }
+
+    /// The search evaluates a VIEW and a liveness atom as often as it likes, where a `[][A]_v`
+    /// PROPERTY is evaluated once for each step
+    #[test]
+    fn an_effect_is_refused_where_the_search_evaluates_again() {
+        let tree = Tree::new(NameTable::new([]));
+        let block = |phase| Block {
+            stmts: vec![Stmt::Effect {
+                effect: Effect::PrintT {
+                    value: CoreVal::Static(tree.int(1)).into(),
+                },
+                site: EffectSite {
+                    phase,
+                    number: None,
+                    again: false,
+                    loops: Loops::default(),
+                },
+            }],
+            end: End::Yield(CoreVal::Static(tree.bool(true))),
+        };
+        let program = |view, live| CoreProgram {
+            vars: 1,
+            init: Action::Disabled,
+            next: vec![],
+            invariants: vec![],
+            view,
+            live,
+            sites: vec![],
+            temps: vec![],
+        };
+        let eval = |phase| AtomEval {
+            source: AtomSource::Property(Expr::bool(true).id()),
+            body: block(phase),
+        };
+        let state = LiveProgram {
+            state: vec![StateAtom {
+                name: "P".into(),
+                value: StateValue::Eval(eval(EffectPhase::State)),
+            }],
+            step: vec![],
+            first_init: 1,
+            first_action: 0,
+        };
+        let step = |phase, first_action| LiveProgram {
+            state: vec![],
+            step: vec![StepAtom {
+                name: "P".into(),
+                eval: eval(phase),
+                guard: None,
+            }],
+            first_init: 0,
+            first_action,
+        };
+        for refused in [
+            program(Some(block(EffectPhase::State)), None),
+            program(None, Some(state)),
+            program(None, Some(step(EffectPhase::State, 1))),
+        ] {
+            let verified = verify_program(refused).err();
+            assert_eq!(verified, Some(CoreVerifyError::StateEffect));
+        }
+        let property = program(None, Some(step(EffectPhase::Step, 0)));
+        assert_eq!(
+            verify_program(property.clone()).unwrap().program(),
+            &property
         );
     }
 

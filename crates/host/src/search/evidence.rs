@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use color_eyre::eyre::{Report, Result, bail, ensure, eyre};
 use warpspec_abi::{CapacityKind, StopReason};
 use warpspec_abi::walk::EmissionCounter;
+use warpspec_abi::wire::RowInputs;
 use warpspec_abi::wire::claim::{
     Acceptance, Admission, Candidate, Edge, Emission, EngineStop, Expansion, History, Initial, Lasso, Later, Node,
     Passed, Path, Progress, RaisedStep, SearchExit, Standing, Step, Stop, StopPath, Visit,
@@ -12,7 +13,7 @@ use warpspec_abi::wire::claim::{
 
 use super::Discoveries;
 use super::frontier::Discovered;
-use super::lineage::{self, Lineage};
+use super::lineage::{self, Lineage, Stem};
 use super::row::{ACTIONS_OUT_OF_ORDER, RowStop, check_ordered_walk, named_check, occurrence, raised_atom};
 use super::visited::{IndexStop, Visited};
 use crate::check_order::{AtomOn, AtomRaised};
@@ -103,6 +104,60 @@ pub(crate) fn later_successors<P: Spec>(
         .collect()
 }
 
+/// Replays the path to discovery `row`, and keeps what its rows started from for the check
+/// that walks it again. Returns what `row` started from
+pub(crate) fn stem_to<P: Spec>(
+    lineage: &Lineage,
+    visited: &Visited,
+    row: u64,
+    expected: Option<&P::St>,
+) -> Result<(Stem<P>, Option<RowInputs>)> {
+    let path = lineage.path(row)?;
+    let inputs = path.inputs::<P>(lineage)?;
+    let stem = lineage::replay::<P>(&path, &inputs, visited, expected)?;
+    let last = inputs.last().cloned();
+    if last.is_some() {
+        crate::rt::propose_path(inputs);
+    }
+    Ok((stem, last))
+}
+
+/// What the rows on the path to the last row of `history` started from, which a depth-first
+/// search lists. Nothing for a model that reads nothing of the run
+pub(crate) fn listed_inputs<P: Spec>(history: &History) -> Result<Vec<RowInputs>> {
+    let Some(runtime) = P::meta().runtime else { return Ok(Vec::new()) };
+    let roots = history.roots.iter().filter(|root| root.admission == Admission::New).count() as u64;
+    // the discoveries before each row's own, which the rows number in order
+    let found = |row: &Expansion| row.emissions.iter().filter(|e| e.candidate.admission == Admission::New).count() as u64;
+    let firsts: Vec<u64> = history.rows.iter().scan(roots, |next, row| {
+        let first = *next;
+        *next += found(row);
+        Some(first)
+    }).collect();
+
+    let mut row = history.rows.len().checked_sub(1).ok_or_else(|| eyre!("a depth-first stop of no row"))?;
+    let mut path = vec![(row as u64, Vec::new())];
+    while history.rows[row].parent >= roots {
+        let id = history.rows[row].parent;
+        let by = firsts.partition_point(|&first| first <= id) - 1;
+        ensure!(by < row, "a depth-first row before the row that found its state");
+        let kept = history.rows[by].emissions.iter().filter(|e| e.candidate.admission.kept());
+        let new = (0u64..).zip(kept).filter(|(_, e)| e.candidate.admission == Admission::New);
+        let earlier = match runtime.one_worker {
+            true => new.map(|(kept, _)| kept).take((id - firsts[by]) as usize).collect(),
+            false => Vec::new(),
+        };
+        path.push((by as u64, earlier));
+        row = by;
+    }
+    path.reverse();
+    let rows: Vec<u64> = path.iter().map(|&(row, _)| row).collect();
+    let registers = crate::rt::registers_before(&rows);
+    Ok(registers.into_iter().zip(path)
+        .map(|(registers, (_, earlier))| RowInputs { registers: registers.into_iter().collect(), earlier })
+        .collect())
+}
+
 /// Builds a [`StopPath`] to `parent` by replaying its lineage stem and attaching `emissions`
 pub(crate) fn stop_path<P: Spec>(
     lineage: &Lineage,
@@ -112,8 +167,7 @@ pub(crate) fn stop_path<P: Spec>(
     (intermediates, emissions): (u64, Vec<Emission>),
     before: Passed,
 ) -> Result<StopPath> {
-    let path = lineage.path(parent)?;
-    let stem = lineage::replay::<P>(&path, visited, expected_parent)?;
+    let (stem, _) = stem_to::<P>(lineage, visited, parent, expected_parent)?;
     Ok(StopPath {
         root: stem.root,
         root_state: stem.root_state,
@@ -125,13 +179,17 @@ pub(crate) fn stop_path<P: Spec>(
 
 /// Replays `state`'s ordered builds for a completed row that discovered no new states (every
 /// kept successor is already in the visited set)
-pub(crate) fn emissions_all_visited<P: Spec>(state: &P::St, level: u64) -> Result<(u64, Vec<Emission>)> {
+pub(crate) fn emissions_all_visited<P: Spec>(
+    state: &P::St,
+    inputs: Option<&RowInputs>,
+    level: u64,
+) -> Result<(u64, Vec<Emission>)> {
     let meta = P::meta();
     let mut counter = EmissionCounter::default();
     let mut emissions = Vec::new();
     let mut built = 0u64;
     let mut bad: Option<&'static str> = None;
-    let walked = lineage::at_replay_level::<P, _>(level, || {
+    let walked = lineage::rehearse_row(inputs, level, || {
         P::ordered_builds(state, &mut |b| {
             if b.copies == 0 {
                 bad = Some("malformed original build evidence");
@@ -202,13 +260,18 @@ fn edge_in(emissions: &[Emission], from: &[u64], words: &[u64]) -> Option<Edge> 
 }
 
 /// Replays `from` via `ordered_builds` to locate the first kept occurrence reaching `to_words`
-fn edge_from_state<P: Spec>(from: &P::St, to_words: &[u64], level: u64) -> Result<Option<Edge>> {
+fn edge_from_state<P: Spec>(
+    from: &P::St,
+    inputs: Option<&RowInputs>,
+    to_words: &[u64],
+    level: u64,
+) -> Result<Option<Edge>> {
     let meta = P::meta();
     let mut counter = EmissionCounter::default();
     let mut found: Option<Edge> = None;
     let mut built = 0u64;
     let mut bad: Option<&'static str> = None;
-    let walked = lineage::at_replay_level::<P, _>(level, || {
+    let walked = lineage::rehearse_row(inputs, level, || {
         P::ordered_builds(from, &mut |b| {
             if b.copies == 0 {
                 bad = Some("malformed original build evidence");
@@ -402,7 +465,8 @@ pub(crate) fn finite_path_from_lineage<P: Spec>(
     for pair in ids.windows(2) {
         let (from_state, from_level) = nodes[&u64::from(pair[0])];
         let to_words = words(&nodes[&u64::from(pair[1])].0);
-        let Some(Edge::Real { occurrence }) = edge_from_state::<P>(&from_state, &to_words, from_level)? else {
+        let inputs = lineage::inputs_of::<P>(lineage, u64::from(pair[0]), None)?;
+        let Some(Edge::Real { occurrence }) = edge_from_state::<P>(&from_state, inputs.as_ref(), &to_words, from_level)? else {
             bail!("a finite temporal counterexample leaves the search");
         };
         steps.push(Step { occurrence, state: to_words });
@@ -462,7 +526,8 @@ pub(crate) fn lasso_from_lineage<P: Spec>(
             Edge::Stutter {}
         } else {
             let to_words = words(&recovered[&u64::from(to_id)].0);
-            edge_from_state::<P>(&from_state, &to_words, from_level)?
+            let inputs = lineage::inputs_of::<P>(lineage, u64::from(id), None)?;
+            edge_from_state::<P>(&from_state, inputs.as_ref(), &to_words, from_level)?
                 .ok_or_else(|| eyre!("a temporal counterexample leaves the search"))?
         };
         nodes.push(Node { state: words(&from_state), tableau, edge });

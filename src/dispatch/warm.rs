@@ -25,7 +25,7 @@ use warpspec_abi::wire::claim::{
 use warpspec_host::{Registers, SeenStates};
 use warpspec_interp::{
     CheckMessages, Draws, FinalReport, Finalized, InitCount, PackedModel, PendingWrites,
-    Postconditions, PrintLog, Report, SimStats, Simulation, Stats, Transcript, UnderSymmetry,
+    Postconditions, PrintLog, Report, SimStats, Simulation, Stats, Stop, Transcript, UnderSymmetry,
     Verdict, WalkKind, WitnessOutcome,
 };
 
@@ -158,7 +158,7 @@ pub(super) fn try_run(
             output.generated_cached(&jit.model);
             output.ran(path, started);
             output.cached(Some(jit.code));
-            let stop = output.capacity_stop(*limit);
+            let stop = output.capacity_stop(*limit, || Stop::TableFull(PrintLog::default()));
             return WarmRun::Done(output.show(Err(stop), Vec::new(), effects));
         }
         return fallthrough(output);

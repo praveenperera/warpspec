@@ -1471,8 +1471,40 @@ pub enum Visit {
     Iteration {
         limit: NonZeroU64,
         depth: NonZeroU64,
-        unchecked: u64,
+        unchecked: Unchecked,
     },
+}
+
+/// The successors TLC generated of the action a check failed in, after the one it failed on
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    deny_unknown_fields,
+    tag = "kind",
+    content = "data",
+    rename_all = "snake_case"
+)]
+pub enum Unchecked {
+    Exactly(u64),
+    /// The walk left the action at a check that raised, so the replay counts the rest
+    AtLeast(u64),
+}
+
+impl Unchecked {
+    /// The ones the search generated
+    pub fn known(self) -> u64 {
+        match self {
+            Self::Exactly(n) | Self::AtLeast(n) => n,
+        }
+    }
+
+    /// How many more than [`Self::known`] the `counted` ones are, none where that contradicts
+    /// the search
+    pub fn missed(self, counted: u64) -> Option<u64> {
+        match self {
+            Self::Exactly(n) => (counted == n).then_some(0),
+            Self::AtLeast(n) => counted.checked_sub(n),
+        }
+    }
 }
 /// A single copy of a build
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1605,7 +1637,8 @@ pub enum ExpansionFault {
     /// Incomplete emission after the complete prefix
     SuccessorUnassigned {
         occurrence: Occurrence,
-        state: PartialState,
+        /// The state as built, from a search that keeps one. The replay builds it again
+        state: Option<PartialState>,
     },
     /// A constraint raised on the state this occurrence generated, which TLC counts and no
     /// emission lists: the build that failed kept its site in place of the state
@@ -1870,6 +1903,16 @@ impl ExitClaim {
     /// Claimed history for model replay
     pub fn outcome(&self) -> &SearchExit {
         &self.0.outcome
+    }
+    /// Whether the search stopped because a store it was given took no more states
+    pub fn ran_out(&self) -> bool {
+        matches!(
+            self.outcome(),
+            SearchExit::Stopped(EngineStop {
+                reason: Stop::Capacity { .. },
+                ..
+            })
+        )
     }
     /// Bound model and execution options
     pub fn request(&self) -> &Request {

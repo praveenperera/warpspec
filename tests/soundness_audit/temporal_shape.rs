@@ -373,11 +373,6 @@ fn safety_temporal_view_order_effects_and_label_edge_cases_match_tlc() {
         "SPECIFICATION Spec\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n",
     );
     for backend in BACKENDS.into_iter().chain(["interp"]) {
-        if forces_compiled(backend) {
-            let (code, v) = crate::support::check(&tla_p, &cfg_p, backend, &[]);
-            assert_declined("SafetyTemporalPrintOnce", code, &v, Decline::Effects);
-            continue;
-        }
         let out = run(&[
             "check",
             arg(&tla_p),
@@ -970,7 +965,7 @@ Prop == {prop}
 }
 
 const INTERPRETED_WALK: Decline = Decline::Generation(
-    "this walk requires the interpreter for TLC runtime operations, properties or seeded draws",
+    "this walk requires the interpreter for random or host values, properties or seeded draws",
 );
 const NO_PLAN: Decline =
     Decline::Generation("the temporal property Prop, which startup gave no liveness plan");

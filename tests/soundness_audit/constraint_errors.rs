@@ -6,7 +6,7 @@
 use serde_json::Value;
 use tempfile::tempdir;
 
-use crate::gen_error_class::{Answer, Decline, EVERY_BACKEND, forced};
+use crate::gen_error_class::{Answer, EVERY_BACKEND, forced};
 use crate::harness::{AUTO_COLD, counts, json, run};
 use crate::support::{BACKENDS, arg, write_spec};
 
@@ -66,8 +66,7 @@ fn a_constraint_error_after_a_violating_initial_state_reports_the_violation() {
 }
 
 /// Prints emitted inside a CONSTRAINT before an assertion error on the first or a later
-/// initial state must be preserved alongside exit 75 (`init_evaluation`), as TLC prints them.
-/// A compiled search asked for by name is granted no effects, so it declines
+/// initial state must be preserved alongside exit 75 (`init_evaluation`), as TLC prints them
 #[test]
 fn a_constraint_error_preserves_pre_error_prints() {
     let first = "---- MODULE CP1 ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 1\nNext == UNCHANGED x\nCon == PrintT(x) /\\ Assert(FALSE, \"constraint failed\")\n====\n";
@@ -91,10 +90,6 @@ fn a_constraint_error_preserves_pre_error_prints() {
             ]);
             let v = json(&out);
             let at = format!("{name} on {b}");
-            if forced(b) {
-                Decline::Effects.assert(&at, out.status.code(), &v);
-                continue;
-            }
             want.assert(&at, out.status.code(), &v);
             assert_eq!(v["error"]["kind"], "init_evaluation", "{name} on {b}: {v}");
         }
@@ -264,15 +259,6 @@ fn a_later_constraint_error_refuses_modes_that_compute_all_of_init() {
                     ("LateError", "simulate") if forced(b) => Some(Decline::Generation(
                         "compiled walks require safety checks and a complete initial vector without VIEW",
                     )),
-                    ("LateCut", "simulate") if forced(b) => Some(Decline::Generation(
-                        "this walk requires the interpreter for TLC runtime operations, properties or seeded draws",
-                    )),
-                    ("LateCut", "continue") if forced(b) => Some(Decline::Generation(
-                        "continued checks with properties or runtime effects require the interpreter",
-                    )),
-                    ("LateCut", _) if forced(b) || mode.contains(&"--compact") => {
-                        Some(Decline::Effects)
-                    }
                     _ => None,
                 };
                 if let Some(why) = decline {

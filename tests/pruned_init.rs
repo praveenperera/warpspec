@@ -271,19 +271,21 @@ Inv == PrintT(30+x) /\ x # 1
 }
 
 #[test]
-fn unrepresentable_initial_depth_uses_the_interpreter() {
+fn an_init_without_kept_states_counts_its_level() {
     let dir = tempfile::tempdir().unwrap();
     let spec = dir.path().join("Empty.tla");
     let cfg = spec.with_extension("cfg");
     std::fs::write(&cfg, "INIT Init\nNEXT Next\nCONSTRAINT Keep\n").unwrap();
-    for (domain, flags, generated, depth) in [
-        ("{}", &["--continue"][..], 0, 0),
-        ("0..3", &["--dfid", "3"], 4, 1),
+    // a continued replay of no initial state has no compiled answer
+    for (domain, flags, generated, depth, compiled) in [
+        ("{}", &["--continue"][..], 0, 0, false),
+        ("0..3", &["--dfid", "3"], 4, 1, true),
+        ("0..3", &["--dfid", "2"], 4, 1, true),
     ] {
         std::fs::write(&spec, format!("---- MODULE Empty ----\nEXTENDS Naturals\nVARIABLE x\nInit == x \\in {domain}\nNext == x' = 0\nKeep == x < 0\n====\n")).unwrap();
         for backend in crate::harness::active_backends(&["interp", "auto", "jit", "rustc"]) {
             let r = check(&spec, &cfg, &harness::cache_dir(), backend, flags);
-            if matches!(backend, "jit" | "rustc") {
+            if matches!(backend, "jit" | "rustc") && !compiled {
                 assert_eq!(r["exit_code"], 1, "{r}");
                 assert_eq!(r["error"]["reason"], "unsupported", "{r}");
                 assert!(r["stats"].is_null() && r["trace"].is_null(), "{r}");

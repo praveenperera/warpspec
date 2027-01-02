@@ -6,9 +6,9 @@ use super::{
     image::{CacheOutcome, ImageEntry, StoredImage, TraceCode, VerdictPackage},
     key::{self, Key},
     lease::SharedLayout,
-    meta::cached_request,
     model::{CachedModel, WarmJit},
 };
+use crate::dispatch::CPU_REQUEST;
 use std::path::{Path, PathBuf};
 use warpspec_abi::wire::claim::StartupId;
 use warpspec_cranelift::wscode::Artifact;
@@ -140,7 +140,7 @@ impl<'s> InputKey<'s> {
         if !self.store.limits.serves_images(opts)
             || self.successor_sink != jit_plan.successor_sink
             || input.identity.id != self.startup
-            || input.request != cached_request()
+            || input.request != CPU_REQUEST
         {
             return WarmLookup::Miss;
         }

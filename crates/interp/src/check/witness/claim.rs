@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use warpspec_abi::RaisedKind;
 use warpspec_abi::search_counts::ClosingTotals;
-use warpspec_abi::wire::claim;
+use warpspec_abi::wire::{ProposedPrints, claim};
 
 use crate::error::{Fault, R};
 use crate::eval::{Deferral, Machine, St};
@@ -27,8 +27,37 @@ use crate::check::witness::words::{StateWords, replay_matches};
 use crate::check::witness::{RowStanding, WitnessMismatch, check};
 
 pub(crate) struct Lookups {
-    pub registers: Option<HashMap<crate::eval::Register, Value>>,
+    pub done: SearchedEffects,
     pub seen: SeenInput,
+}
+
+/// What the claimed search did to TLC's shared state
+#[derive(Default)]
+pub(crate) struct SearchedEffects {
+    /// The registers it left, where a finalizer of the run may read one
+    pub registers: Option<HashMap<crate::eval::Register, Value>>,
+    /// The registers as Init left them, none where it stopped in Init
+    pub after_init: Option<HashMap<crate::eval::Register, Value>>,
+    /// What it printed, which accepting its claim prints
+    pub prints: ProposedPrints,
+    pub rows: ClaimedRows,
+}
+
+/// What the rows of the claim's path started from ([`warpspec_abi::wire::PathRows`])
+#[derive(Default)]
+pub(crate) enum ClaimedRows {
+    #[default]
+    Unsaid,
+    Alike,
+    Each(Vec<ClaimedRow>),
+}
+
+/// The registers a row of the claimed search started from
+pub(crate) struct ClaimedRow {
+    pub registers: HashMap<crate::eval::Register, Value>,
+    /// The kept successors, in ascending order, whose invariants TLC checks before it comes to
+    /// the path's own
+    pub earlier: Vec<u64>,
 }
 
 pub(crate) enum SeenInput {
@@ -59,7 +88,7 @@ impl Lookups {
     }
 
     pub(super) fn verify(self, s: &Search<'_, '_, Claimed>) -> R<()> {
-        if let Some(regs) = &self.registers {
+        if let Some(regs) = &self.done.registers {
             check(*regs == *s.m.registers.values.borrow(), || {
                 WitnessMismatch::RegistersMismatch
             })?;
@@ -77,7 +106,20 @@ impl Lookups {
             )?;
             *s.m.seen_states.borrow_mut() = seen;
         }
-        Ok(())
+        if let Some(left) = s.m.output.proposed.take() {
+            return check(left.len() == 0, || WitnessMismatch::UnmadePrints {
+                count: left.len(),
+            });
+        }
+        // only a search that failed in Init printed nothing after it
+        let init = matches!(s.evidence.0.terminal()?, Terminal::Init(_));
+        let prints = if init {
+            self.done.prints
+        } else {
+            self.done.prints.past_init()
+        };
+        let _accepted = s.m.run_effects();
+        s.m.print_proposed(prints)
     }
 }
 
@@ -311,7 +353,7 @@ impl WireReplay {
                 source_states(source, &mut add);
                 match failure {
                     claim::ExpansionFault::SuccessorUnassigned { state, .. } => {
-                        partial(state, &mut add);
+                        state.iter().for_each(|state| partial(state, &mut add));
                     }
                     claim::ExpansionFault::Check(claim::SuccessorCheck::Unclassified {
                         later,
@@ -473,12 +515,53 @@ impl WireReplay {
     }
 
     /// Checks what the claim looked up against the search `s` that confirmed the rest of it
+    /// Has the run make a continued claim's lines as it confirms them, between what TLC prints
+    /// recovering each trace
+    pub(crate) fn confirm_prints(&self, m: &Machine<'_>) {
+        if self.continued.is_some()
+            && let Some(lookups) = self.pending.borrow_mut().as_mut()
+        {
+            m.confirm_prints(std::mem::take(&mut lookups.done.prints));
+        }
+    }
+
     pub(super) fn confirm_lookups(&self, s: &Search<'_, '_, Claimed>) -> R<()> {
         let lookups = self
             .pending
             .take()
             .ok_or_else(|| WitnessMismatch::LookupsAlreadyConfirmed.into_fault())?;
         lookups.verify(s)
+    }
+
+    /// What each of the path's `len` rows started from, which a path through rows whose
+    /// registers depend on others cannot do without. None where they all start from the same
+    pub(super) fn rows(&self, len: usize, written: bool) -> R<Option<Vec<ClaimedRow>>> {
+        let mut pending = self.pending.borrow_mut();
+        let rows = pending.as_mut().map(|l| std::mem::take(&mut l.done.rows));
+        match rows {
+            Some(ClaimedRows::Each(rows)) => {
+                check(rows.len() == len, || WitnessMismatch::ClaimedRowCount {
+                    expected: len,
+                    actual: rows.len(),
+                })?;
+                Ok(Some(rows))
+            }
+            Some(ClaimedRows::Alike) => Ok(None),
+            Some(ClaimedRows::Unsaid) | None if written => Err(Fault::unsupported(
+                "a counterexample through states that read TLC registers other states wrote",
+            )),
+            Some(ClaimedRows::Unsaid) | None => Ok(None),
+        }
+    }
+
+    /// Refuses a path whose rows started from registers the claim does not give
+    pub(super) fn same_registers(&self, written: bool) -> R<()> {
+        match written {
+            true => Err(Fault::unsupported(
+                "a temporal counterexample of a search that writes TLC registers",
+            )),
+            false => Ok(()),
+        }
     }
 
     /// Whether a run confirmed every fact of the claim

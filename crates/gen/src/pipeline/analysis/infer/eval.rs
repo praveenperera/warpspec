@@ -3,6 +3,7 @@
 use std::rc::Rc;
 
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind, Literal, PathEl};
+use warpspec_sema::run_settings::Setting;
 use warpspec_value::canon::{CanonValue, Node};
 
 use super::super::callgraph::kept;
@@ -40,6 +41,25 @@ impl<'a> Infer<'a, '_> {
 
     fn eval_kind(&mut self, e: &'a Expr, cx: Cx) -> ShapeId {
         match &e.kind {
+            ExprKind::Field(..) | ExprKind::Builtin(BuiltinId::TlcGet, _)
+                if let Some(setting) = self.input.setting(e) =>
+            {
+                match setting {
+                    Ok(Setting::Str(s)) => {
+                        let tree = self.s.tree;
+                        match tree.str(tree.names().name(&s)) {
+                            Ok(v) => self.s.value(v),
+                            Err(_) => Shapes::DYNAMIC,
+                        }
+                    }
+                    Ok(Setting::Int(n)) => match i32::try_from(n) {
+                        Ok(n) => self.s.value(self.s.tree.int(n)),
+                        Err(_) => Shapes::DYNAMIC,
+                    },
+                    Ok(Setting::Bool(b)) => self.s.bool(b),
+                    Err(_) => Shapes::DYNAMIC,
+                }
+            }
             ExprKind::Lit(Literal::Bool(b)) => self.s.bool(*b),
             ExprKind::Lit(Literal::Int(i)) => self.s.int(Span::new(*i, *i)),
             ExprKind::Lit(Literal::Str(n)) => self.string(self.input.program.names.text(*n)),
@@ -718,7 +738,7 @@ impl<'a> Infer<'a, '_> {
         if let Some(method) = FoldMethod::of(b) {
             return self.fold(method, args, cx);
         }
-        if let (B::SelectSeq, [s, _]) = (b, args) {
+        if let (B::SelectSeq | B::SortSeq, [s, _]) = (b, args) {
             let s = self.eval(s, cx);
             let (elem, len) = self.s.run(s);
             return self.s.add(Shape::Seq { elem, len });

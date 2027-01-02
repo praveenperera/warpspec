@@ -66,7 +66,7 @@ impl<'a> Spec<'a> {
         f: &'a Expr,
         ups: &'a [(Vec<PathEl>, Expr)],
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         e: &'a Expr,
     ) -> R<CoreVal> {
         let id = Some(e.id());
@@ -91,7 +91,7 @@ impl<'a> Spec<'a> {
                     "EXCEPT on a multi-bound lazy function",
                 );
             };
-            if self.facts.effects.at(b.set.id()).any() {
+            if self.effects_of(&b.set, &c.env).any() {
                 self.require_effects()?;
                 return unsupported(
                     DeclineRule::EffectPlacement,
@@ -154,7 +154,7 @@ impl<'a> Spec<'a> {
         clause: ExceptUpdate<'a>,
         keys: &[CoreVal],
         env: &Env<'a>,
-        st: &St,
+        st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let x = clause.value;

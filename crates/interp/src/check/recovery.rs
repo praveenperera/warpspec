@@ -431,12 +431,15 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     },
                     None => WitnessPlan::None,
                 };
-                // where no action gives the last step again, TLC's printer has no state to show,
-                // but the search's own path is still the counterexample
+                // where Init does not give the first state again or no action the last step,
+                // TLC's printer has no state to show, but the search's own path is still the
+                // counterexample
                 let interrupted = match &printed {
-                    finalization::DisplayEnd::Interrupted(_, failure) => {
-                        failure.kind() != tr::RecoveryFailureKind::NullSuccessor
-                    }
+                    finalization::DisplayEnd::Interrupted(_, failure) => !matches!(
+                        failure.kind(),
+                        tr::RecoveryFailureKind::NullSuccessor
+                            | tr::RecoveryFailureKind::NoMatchingInitialState
+                    ),
                     finalization::DisplayEnd::Complete(_) | finalization::DisplayEnd::Exited(_) => {
                         false
                     }
@@ -558,6 +561,12 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         };
         match decided.outcome() {
             TraceRecoveryOutcome::Succeeded => Ok(recovered(None)),
+            // TLC's printer raises before it shows a state and the verdict stands
+            TraceRecoveryOutcome::FailedLikeTlc(f)
+                if f.kind() == tr::RecoveryFailureKind::NoMatchingInitialState =>
+            {
+                Ok(recovered(None))
+            }
             TraceRecoveryOutcome::FailedLikeTlc(f)
                 if f.phase() == RecoveryPhase::FinalActionRebuild =>
             {

@@ -70,14 +70,35 @@ null, since no search ran, and a note says the interpreter checked the initial s
 A full table, a damaged runner and a compiler defect stop the check under every
 policy, since the interpreter would hide them.
 
-## Compiled code has no effects
+## A compiled search proposes its effects
 
-Every CPU and GPU model is compiled with `EffectGrant::Denied`. A model granted
-`Runtime` prints through the runner's own host runtime in `crates/host/src/rt.rs`. That
-writes to stdout as the search runs and never asks the check's gate, so a fallback could
-print a line twice and a stopped report could not hold one back. The compiler
-declines a spec whose search prints, writes a register or draws at random. Under `auto`
-the interpreter answers it. Under `jit` and `rustc` the check stops.
+A compiled search never prints a line or sets a register of the check. `crates/host/src/rt.rs`
+holds its lines and registers in the runner, and the runner's exit carries them sealed in
+`ProposedEffects`. The check's own machine makes them once, through the one gate in
+`src/dispatch/effects.rs`, when it accepts the exit. What happens to them depends only on how
+the search ended:
+
+| How the search ends | Its lines and registers |
+| --- | --- |
+| The machine accepts its claim | Made once, before any the finalizers make |
+| It traps, or its claim is refused, and the interpreter takes over | Dropped. The interpreter makes its own |
+| It starts again with a wider encoding | Dropped. The new search proposes its own |
+| Tier 0 answers first | Dropped with the compiled search |
+| It pauses at a checkpoint | Saved with the states, not shown. The run that recovers it proposes them |
+| It is stopped or killed | Dropped |
+
+A failure's path is explored again to name its states. That runs as a rehearsal, whose lines go
+nowhere, and the interpreter then prints what TLC prints while it rebuilds a trace.
+
+The workers of a search read the registers but cannot write one or print. A row that needs to
+is walked again, alone and in TLC's order, by the thread that owns them (`search/ordered.rs`).
+`search/pace.rs` decides how many rows to hand the workers next, so a spec that prints on
+every row does not pay for both walks. The answer does not depend on it.
+
+GPU models are compiled with `EffectGrant::Denied` and decline a spec that prints or uses a
+register. So does a CPU model for an effect in the `VIEW`, an `ENABLED`, a temporal check or a
+`PROPERTY` of the initial states. Under `auto` the interpreter answers those. Under `jit`,
+`rustc` and `--gpu` the check stops.
 
 ## The probe and the check
 

@@ -5,7 +5,10 @@
 //! A checkpoint is what a level boundary holds: the totals, the visited fingerprint keys, the
 //! lineage log for rebuilding traces without retaining earlier levels, and the next level's
 //! states packed in the model's own words each (`Spec::words`, without the padding a model the
-//! drivers run at a wider width has). The run that resumes restores visited keys, lineage, and
+//! drivers run at a wider width has). A model that calls TLC's runtime operators also saves the
+//! lines it printed, which the run that finishes the search shows unless the run that saved
+//! them did ([`lines_shown`]). TLC's registers are not saved, so no run resumes a model that
+//! writes them ([`REGISTERS`]). The run that resumes restores visited keys, lineage, and
 //! the current level directly, so a checkpoint does not depend on how the run that saved it
 //! kept them, and a generated model's checkpoint resumes whether rustc or Cranelift compiled
 //! the model. `DIR/manifest.json` names the one valid checkpoint; its data sits in
@@ -37,6 +40,10 @@ const VERSION: u64 = 2;
 /// The interned-value arena's snapshot in a data directory, for a model whose states hold
 /// handles into it
 const ARENA: &str = "arena.bin";
+/// A data directory holds this file once the lines it saves were shown
+const SHOWN: &str = "shown";
+/// Why `--recover` refuses a model that writes TLC's registers
+pub(crate) const REGISTERS: &str = "a checkpoint does not save TLC's registers, so a model that calls TLCSet cannot resume from one; rerun it from the start";
 /// Words one read or write of a data file moves: 8 MiB
 const BLOCK: usize = 1 << 20;
 /// Seconds between checkpoints without `--checkpoint-interval`
@@ -243,6 +250,8 @@ pub(crate) struct Stage {
     visited: Option<(Entry, Option<u64>)>,
     lineage: Option<Entry>,
     frontier: Option<(Entry, u64)>,
+    /// What the search printed, for a model that calls TLC's runtime operators
+    lines: Option<Entry>,
     /// The model's own words per state, which the frontier saves of each state
     words: usize,
 }
@@ -272,6 +281,19 @@ impl Stage {
         Ok(())
     }
 
+    /// Writes the search's lines, which no one has seen yet, as `bytes`
+    pub(crate) fn lines(&mut self, bytes: &[u8]) -> Result<()> {
+        let mut out = Out::create(&self.dir, "lines.bin".to_string())?;
+        out.put(&[bytes.len() as u64])?;
+        for chunk in bytes.chunks(8) {
+            let mut word = [0; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            out.put(&[u64::from_le_bytes(word)])?;
+        }
+        self.lines = Some(out.finish()?);
+        Ok(())
+    }
+
     /// Writes the next level's states, `w` words each, through `f`
     pub(crate) fn frontier(&mut self, w: usize, f: impl FnOnce(&mut Out) -> Result<()>) -> Result<()> {
         let own = self.words;
@@ -298,7 +320,7 @@ impl Stage {
         let (visited, visited_buckets) = self.visited.ok_or_else(|| missing("visited set"))?;
         let (frontier, states) = self.frontier.ok_or_else(|| missing("frontier"))?;
         let lineage = self.lineage.ok_or_else(|| missing("lineage log"))?;
-        Ok(Staged { visited, visited_buckets, lineage, frontier, states })
+        Ok(Staged { visited, visited_buckets, lineage, frontier, lines: self.lines, states })
     }
 }
 
@@ -308,6 +330,7 @@ struct Staged {
     visited_buckets: Option<u64>,
     lineage: Entry,
     frontier: Entry,
+    lines: Option<Entry>,
     states: u64,
 }
 
@@ -334,6 +357,7 @@ pub(crate) struct Loaded {
     visited_buckets: Option<u64>,
     lineage: Entry,
     frontier: Entry,
+    lines: Option<Entry>,
     pub(crate) states: u64,
     /// The model's own words per state, which the frontier holds of each
     words: usize,
@@ -384,6 +408,26 @@ impl Loaded {
     /// Streams the saved lineage words to `f`
     pub(crate) fn read_lineage(&self, f: impl FnMut(&[u64]) -> Result<()>) -> Result<()> {
         self.read_entry_in(&self.lineage, BLOCK, f)
+    }
+
+    /// The lines [`Stage::lines`] wrote, or none where the check that saved them showed them
+    pub(crate) fn read_lines(&self) -> Result<Option<Vec<u8>>> {
+        if self.data.join(SHOWN).try_exists()? {
+            return Ok(None);
+        }
+        let missing = || eyre!("--recover {}: the checkpoint does not say what the search printed", self.from.display());
+        let mut words = Vec::new();
+        self.read_entry_in(self.lines.as_ref().ok_or_else(missing)?, BLOCK, |block| {
+            words.extend_from_slice(block);
+            Ok(())
+        })?;
+        let (&len, words) = words.split_first().ok_or_else(missing)?;
+        let mut bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        if len.div_ceil(8) != words.len() as u64 {
+            return Err(missing());
+        }
+        bytes.truncate(usize::try_from(len)?);
+        Ok(Some(bytes))
     }
 
     /// Calls `f` with the frontier's packed states, `w` words each with the words past the
@@ -459,6 +503,8 @@ pub(crate) struct Session {
     /// The model's arena, saved with each checkpoint, when its states hold interned handles
     intern: Option<InternHooks>,
     resume: Option<Loaded>,
+    /// Whether `--recover` takes what this session saves ([`REGISTERS`])
+    resumable: bool,
     /// `--recover`'s directory and depth, for the report
     resumed: Option<(NonEmpty, u64)>,
     prior_s: f64,
@@ -778,6 +824,10 @@ fn load(dir: &Path, id: &Value) -> Result<Loaded> {
             visited_buckets,
             lineage: Entry::parse(f.get("lineage")?)?,
             frontier: Entry::parse(f)?,
+            lines: match f.get("lines") {
+                None => None,
+                Some(e) => Some(Entry::parse(e)?),
+            },
             states: f.get("states")?.as_u64()?,
             words: usize::try_from(id.get("state_words")?.as_u64()?).ok().filter(|&w| w > 0)?,
             seconds: body.milliseconds as f64 / 1000.0,
@@ -810,7 +860,7 @@ fn load(dir: &Path, id: &Value) -> Result<Loaded> {
 
     // a truncated or missing file fails here, before the run starts; contents are checked as
     // they are read
-    for e in [&l.visited, &l.lineage, &l.frontier] {
+    for e in [&l.visited, &l.lineage, &l.frontier].into_iter().chain(&l.lines) {
         let path = l.data.join(&e.name);
         let len = fs::metadata(&path).map_err(|err| bad(&format!("{}: {err}", path.display())))?.len();
         if Some(len) != e.words.checked_mul(8) {
@@ -858,11 +908,8 @@ impl Session {
         if request.seen_states {
             bail!("checkpoint recovery does not support specs that inspect seen states");
         }
-        if request.search != Search::Bfs
-            || !matches!(request.encoding, Encoding::Packed { .. })
-            || meta.runtime.is_some()
-        {
-            bail!("checkpoint recovery requires a CPU safety search without runtime effects");
+        if request.search != Search::Bfs || !matches!(request.encoding, Encoding::Packed { .. }) {
+            bail!("checkpoint recovery requires a compiled breadth-first safety search");
         }
         let mut id = json!({"state_words":words,"claim":request.encoding,"model":request.model,"check_deadlock":request.deadlock});
         if wide {
@@ -933,6 +980,7 @@ impl Session {
             resumed: recovered_from.zip(resume.as_ref().map(|l| l.tot.depth)),
             prior_s: resume.as_ref().map_or(0.0, |l| l.seconds),
             resume,
+            resumable: true,
             _locks: locks,
             _signals: signals,
         }))
@@ -989,9 +1037,9 @@ impl Session {
         }
 
         fs::create_dir(&tmp).map_err(|e| eyre!("--checkpoint {}: {e}", tmp.display()))?;
-        let mut st = Stage { dir: tmp.clone(), visited: None, lineage: None, frontier: None, words: self.words };
+        let mut st = Stage { dir: tmp.clone(), visited: None, lineage: None, frontier: None, lines: None, words: self.words };
         write(&mut st)?;
-        let Staged { visited, visited_buckets, lineage, frontier, states } = st.finish()?;
+        let Staged { visited, visited_buckets, lineage, frontier, lines, states } = st.finish()?;
         // the saved states name values by handle, so the arena goes with them; at a level
         // boundary no thread interns
         let arena = match self.intern {
@@ -1015,6 +1063,9 @@ impl Session {
         let mut fr = frontier.to_json();
         fr["states"] = json!(states);
         fr["lineage"] = lineage.to_json();
+        if let Some(lines) = lines {
+            fr["lines"] = lines.to_json();
+        }
         let mut vis = visited.to_json();
         if let Some(nb) = visited_buckets {
             vis["buckets"] = json!(nb);
@@ -1054,16 +1105,38 @@ impl Session {
         self.committed.map(|c| c.seq).ok_or_else(|| eyre!("pause without a checkpoint"))
     }
 
+    /// Records that the search writes registers, which no checkpoint holds ([`REGISTERS`])
+    pub(crate) fn loses_registers(&mut self) {
+        self.resumable = false;
+    }
+
     /// The checkpointing report of a search that ended with its visited set in `index`
     pub(crate) fn summary(&self, index: VisitedIndex) -> warpspec_abi::wire::CheckpointReport {
         warpspec_abi::wire::CheckpointReport {
             dir: self.report_dir.clone(), saves: Some(self.saves), save_s: Some(self.save_s),
-            depth: self.committed.map(|c| c.depth), mode: Some(mode(index).into()),
+            depth: self.committed.map(|c| c.depth), resumable: self.resumable, mode: Some(mode(index).into()),
             recovered_from: self.resumed.as_ref().map(|(d, _)| d.clone()),
             recovered_depth: self.resumed.as_ref().map(|(_, d)| *d),
             seconds_total: Some(self.prior_s + self.started.elapsed().as_secs_f64()),
         }
     }
+}
+
+/// Records that the lines of the run `saved` reports were shown, so a run that recovers the
+/// checkpoint it wrote, or the one it recovered, prints only what follows
+pub fn lines_shown(saved: &warpspec_abi::wire::CheckpointReport) -> Result<()> {
+    let written = saved.depth.map(|depth| (&saved.dir, depth));
+    let recovered = saved.recovered_from.as_ref().zip(saved.recovered_depth);
+    for (dir, depth) in written.into_iter().chain(recovered) {
+        let dir = Path::new(dir.as_str());
+        let manifest: CheckpointManifest = serde_json::from_slice(&fs::read(dir.join(MANIFEST))?)?;
+        if manifest.totals.depth == depth && manifest.frontier.get("lines").is_some() {
+            let data = dir.join(manifest.data.as_str());
+            File::create(data.join(SHOWN))?.sync_all()?;
+            sync_dir(&data)?;
+        }
+    }
+    Ok(())
 }
 
 /// Whether two paths name one directory
@@ -1197,7 +1270,7 @@ mod tests {
         seen_req.seen_states = false;
         seen_req.search = warpspec_abi::wire::claim::Search::Continue;
         let err = Session::claim::<P>(&ck, &seen_req, false).err().expect("continue refused");
-        assert_eq!(err.to_string(), "checkpoint recovery requires a CPU safety search without runtime effects");
+        assert_eq!(err.to_string(), "checkpoint recovery requires a compiled breadth-first safety search");
     }
 
     /// Older v1 checkpoints are refused cleanly by version, never guessed at, and missing or
