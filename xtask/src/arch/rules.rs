@@ -903,31 +903,31 @@ pub const TEST_HELPERS: &[TestHelper] = &[
     },
 ];
 
+/// Direct normal workspace dependencies of the product crate and the `rustc` reference crate
+const PRODUCT_EDGES: &[&str] = &[
+    "warpspec-abi",
+    "warpspec-cachefile",
+    "warpspec-cranelift",
+    "warpspec-cuda",
+    "warpspec-gen",
+    "warpspec-gpu",
+    "warpspec-host",
+    "warpspec-intern",
+    "warpspec-interp",
+    "warpspec-lir",
+    "warpspec-metal",
+    "warpspec-modules",
+    "warpspec-pcal",
+    "warpspec-store",
+    "warpspec-syntax",
+    "warpspec-trace",
+    "warpspec-value",
+];
+
 // Direct normal edges, including target-specific and optional dependencies.
 // No crate may take a workspace build dependency.
 pub(super) const LAYERS: &[(&str, &[&str])] = &[
-    (
-        "warpspec",
-        &[
-            "warpspec-abi",
-            "warpspec-cachefile",
-            "warpspec-cranelift",
-            "warpspec-cuda",
-            "warpspec-gen",
-            "warpspec-gpu",
-            "warpspec-host",
-            "warpspec-intern",
-            "warpspec-interp",
-            "warpspec-lir",
-            "warpspec-metal",
-            "warpspec-modules",
-            "warpspec-pcal",
-            "warpspec-store",
-            "warpspec-syntax",
-            "warpspec-trace",
-            "warpspec-value",
-        ],
-    ),
+    ("warpspec", PRODUCT_EDGES),
     ("warpspec-abi", &[]),
     ("warpspec-cachefile", &[]),
     (
@@ -1004,28 +1004,7 @@ pub(super) const LAYERS: &[(&str, &[&str])] = &[
     ("warpspec-pcal", &[]),
     ("warpspec-ptx", &["warpspec-abi", "warpspec-lir"]),
     // compiles the product's modules, so it has the product's edges; nothing may depend on it
-    (
-        "warpspec-reference",
-        &[
-            "warpspec-abi",
-            "warpspec-cachefile",
-            "warpspec-cranelift",
-            "warpspec-cuda",
-            "warpspec-gen",
-            "warpspec-gpu",
-            "warpspec-host",
-            "warpspec-intern",
-            "warpspec-interp",
-            "warpspec-lir",
-            "warpspec-metal",
-            "warpspec-modules",
-            "warpspec-pcal",
-            "warpspec-store",
-            "warpspec-syntax",
-            "warpspec-trace",
-            "warpspec-value",
-        ],
-    ),
+    ("warpspec-reference", PRODUCT_EDGES),
     (
         "warpspec-sema",
         &[
