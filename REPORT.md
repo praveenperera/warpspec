@@ -1,4 +1,4 @@
-WORKING
+DONE: 5e7762be3c9aa8a5253e3cb2a891647ec1326d8e
 
 # CLI losses: report
 
@@ -106,13 +106,6 @@ Other tests that went:
 
 `results/release-inventory.json` needs its lists refreshed on each platform: `soundness_audit` gained, lost and renamed tests in `conformance`, `init_order`, `intern_order`, `interacting_failures` and `sim_order`. I did not edit it.
 
-## Status
-
-- **Done:** all tasks in the brief are committed and pushed, at `5e7762be`.
-- **Now:** the last 59 tests of `check` are running, with a limit of 45 minutes.
-- **Left:** their result and the final report.
-- **Slowed it down:** the rustc runner for `specs/regress/TraceValues.tla` was still compiling after 12 minutes, while the other tests waited for its lock. The Rust that WarpSpec writes for it is the same byte for byte on `7e32ce302`, so this is not new.
-
 ## Checks
 
 All at `5e7762be`, unless a row says otherwise.
@@ -135,7 +128,7 @@ All at `5e7762be`, unless a row says otherwise.
 | 8 interp tests in `community`, `parity` and `scoped_corpus` | fail: the example corpus is not on this machine |
 | 9 lir tests in `diff_fuzz` | fail: clang's AddressSanitizer library is not on this machine. My change in that crate is one message |
 | `view_identity` | 43 of 45 passed when I stopped it. It builds a rustc runner for each case |
-| `check`, 228 tests | 163 passed, 4 failed and 59 are running. I did not finish `cpu_backends_agree_on_liveness` and `cpu_backends_agree_with_each_other_and_tlc`, which build the slow runner above |
+| `check`, 228 tests | 222 passed and 4 failed. I did not finish `cpu_backends_agree_on_liveness` and `cpu_backends_agree_with_each_other_and_tlc`, which build the rustc runner for `specs/regress/TraceValues.tla`. It was still compiling after 12 minutes. WarpSpec writes the same Rust for it, byte for byte, on `7e32ce302` |
 
 The four failures in `check` are the same on `7e32ce302`:
 
