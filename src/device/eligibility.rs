@@ -273,7 +273,7 @@ enum Refusal {
     /// The device met a failure that only a CPU search names as TLC would
     Unsettled(Unsettled),
     /// Neither CUDA compiler makes kernels for the model
-    Unbuilt([Blocker; 2]),
+    Unbuilt(Box<[Blocker; 2]>),
     /// The model has no GPU search, found before a device ran any of its code
     Uncompiled(Blockers),
     /// Broken evidence or an internal device or claim defect, which the CPU never covers for
@@ -307,7 +307,7 @@ impl Refusal {
                 });
             }
             Self::Declined(why) => (Blockers::from(why), Stage::Run),
-            Self::Unbuilt(why) => (Blockers::from(why), Stage::Run),
+            Self::Unbuilt(why) => (Blockers::from(*why), Stage::Run),
             Self::Uncompiled(why) => (why, Stage::Compile),
         };
         let blockers = blockers.or_cpu();
@@ -742,7 +742,7 @@ fn with_kernels<T>(
                  PROPERTIES unchecked",
             );
             let ptx = Blocker::new(ptx.kind, ptx.reason, or_arch(hint));
-            Err(Refusal::Unbuilt([ptx, skip]))
+            Err(Refusal::Unbuilt(Box::new([ptx, skip])))
         }
         NvrtcRemedy::None => Err(Refusal::Declined(ptx)),
     }
@@ -795,7 +795,7 @@ fn refused_by_both(
     let nvrtc = match stop {
         DeviceStop::Nvrtc(missing) => {
             ptx.hint = or_arch(&missing.hint);
-            return Err(Refusal::Unbuilt([*missing, ptx]));
+            return Err(Refusal::Unbuilt(Box::new([*missing, ptx])));
         }
         DeviceStop::Load(why) => cpu_blocker(Kind::KernelCompile, why),
         DeviceStop::Arch(why) => cpu_blocker(Kind::Device, why),
@@ -813,7 +813,7 @@ fn refused_by_both(
         | DeviceStop::Unsettled(_)
         | DeviceStop::Claim(_)) => return Ok(stop),
     };
-    Err(Refusal::Unbuilt([ptx, nvrtc]))
+    Err(Refusal::Unbuilt(Box::new([ptx, nvrtc])))
 }
 
 /// The temporal PROPERTY that keeps random walks off the GPU, if any: the liveness pass checks the
@@ -1177,14 +1177,14 @@ fn none_visible() -> Blocker {
 
 /// Device `device` of `names`, the GPUs the CUDA driver lists
 fn pick_device(
-    names: impl ExactSizeIterator<Item = String>,
+    mut names: impl ExactSizeIterator<Item = String>,
     device: u16,
 ) -> Result<String, Blocker> {
     let count = names.len();
     if count == 0 {
         return Err(none_visible());
     }
-    names.skip(device.into()).next().ok_or_else(|| {
+    names.nth(device.into()).ok_or_else(|| {
         let gpus = if count == 1 { "GPU" } else { "GPUs" };
         Blocker::new(
             Kind::Device,
@@ -1618,7 +1618,7 @@ mod tests {
             let Err(Refusal::Unbuilt(both)) = refusal else {
                 panic!("both compilers refuse the model")
             };
-            both
+            *both
         };
         let missing = Blocker::new(Kind::Device, "no NVRTC", "pass --install-nvrtc")
             .about(SubjectKind::Flag, "--install-nvrtc");
