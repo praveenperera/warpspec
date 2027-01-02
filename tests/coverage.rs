@@ -45,6 +45,10 @@ fn rows(report: &Value) -> BTreeMap<String, String> {
     .collect()
 }
 
+/// The checks a forced JIT stops before an answer on, without `--coverage` too: a successor
+/// that leaves a variable unassigned. The automatic choice answers them on the interpreter
+const JIT_REFUSES: [&str; 2] = ["loose", "looselive"];
+
 /// What `engine` gets wrong of TLC's answer `want`
 fn differences(dir: &Path, want: &Value, engine: &[&str]) -> Option<String> {
     let text = |field: &str| want[field].as_str().expect("a text").to_owned();
@@ -58,6 +62,12 @@ fn differences(dir: &Path, want: &Value, engine: &[&str]) -> Option<String> {
     args.extend(["--coverage", "--dump-states", list.to_str().unwrap()]);
     args.extend(engine);
     let out = run(&args);
+    if engine.contains(&"jit") && JIT_REFUSES.contains(&text("name").as_str()) {
+        let report = json(&out);
+        let stopped = report["result"] == "stopped" && report["error"]["reason"] == "unsupported";
+        return (!stopped || out.status.code() != Some(1))
+            .then(|| format!("an answer a forced JIT used to refuse: {report}"));
+    }
     let exit = want["exit"].as_i64().map(|exit| exit as i32);
     if out.status.code() != exit {
         return Some(format!("exit {:?}, not {exit:?}: {out:?}", out.status));
@@ -115,6 +125,12 @@ fn a_liveness_check_counts_what_tlc_generates_again() {
 #[test]
 fn a_failure_counts_what_tlc_generates_again() {
     agree("CoverAgain.tla");
+}
+
+/// A VIEW, a constraint or an invariant that raises on a successor Next gave
+#[test]
+fn a_raising_check_counts_the_successor_it_raised_on() {
+    agree("CoverRaise.tla");
 }
 
 /// TLC steps its graph over the states a SYMMETRY or a VIEW keeps

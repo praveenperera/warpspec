@@ -77,6 +77,7 @@ pub(super) fn unreduced_liveness<'p>(
         full: false,
         past_slots: false,
         since_measured: 0,
+        unprinted: None,
         live: Some(Recorder::new(plan, false, &exec)),
         unrecorded: None,
         exec,

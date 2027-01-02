@@ -6,7 +6,7 @@ use warpspec_sema::hir::Expr;
 
 use crate::action::{Sink, Succ, action_states, enumerate_init};
 use crate::check::failure::recovery;
-use crate::check::recovery::recovered_fault;
+use crate::check::recovery::{Step, recovered_fault};
 use crate::check::search::Search;
 use crate::check::witness::Evidence;
 use crate::early::Known;
@@ -51,6 +51,26 @@ impl<E: Evidence> Search<'_, '_, E> {
     }
 }
 
+impl<E: Evidence> Search<'_, '_, E> {
+    /// Counts the step from the end of `path` to its successor `to`, which TLC finds again by
+    /// equality
+    pub(in crate::check) fn regenerate_step(&self, path: &[Step], to: &List<Value>) -> R<()> {
+        let m = self.m;
+        if !m.prog.coverage {
+            return Ok(());
+        }
+        let states: Vec<_> = path.iter().map(|step| step.0.clone()).collect();
+        let kept = kept_tuple(to, m.budget())?;
+        let mut same = |t: &List<Value>| Ok(kept_tuple(t, m.budget())? == kept);
+        let found = m.unobserved(|| step(m, &states, &mut same));
+        *m.search.trace_prefix.borrow_mut() = None;
+        match found? {
+            true => Ok(()),
+            false => Err(recovery("a successor Next does not give again")),
+        }
+    }
+}
+
 /// Counts the states TLC generates recovering `trace`, for a run whose coverage shows them:
 /// all of Init, then of each step every action through the one that gives its state, which is
 /// known by its `view` where the spec has one. The run has shown that the walk changes
@@ -85,51 +105,63 @@ fn walk<'p>(
         .regenerated
         .of_init(true, || enumerate_init(m, init, &mut buf, &mut sink, None))
         .map_err(|f| recovered_fault(f.fault))?;
-    let actions = m
-        .next_actions()
-        .map_err(|_| recovery("the actions of a temporal counterexample"))?
-        .len();
     let closing = back.and_then(|to| states.get(to));
-    let steps = states.iter().zip(states.iter().skip(1).chain(closing));
-    for (level, (from, to)) in (1..).zip(steps) {
-        if m.prog.uses_trace {
-            let shown = states.iter().take(level as usize);
-            let prefix = shown.map(|s| m.state_record(s)).collect::<R<_>>()?;
-            *m.search.trace_prefix.borrow_mut() = Some(prefix);
-        }
+    for (from, to) in (1..).zip(states.iter().skip(1).chain(closing)) {
         let kept = kept_tuple(to, m.budget())?;
-        let want = view.map(|view| view(to, level + 1)).transpose()?;
-        let _level = m.at_level(level);
-        if m.prog.uses_random_search {
-            m.seed_state_rng(from);
-        }
-        let mut found = false;
-        for index in 0..actions {
-            let mut rebuilt = Rebuilt::new(m, true);
-            let mut emit = |t: Succ<'_>, act: &crate::action::Act, _: &Known| -> R<bool> {
-                rebuilt.next(act);
-                if !found {
-                    let t = t.to_list();
-                    found = match (view, &want) {
-                        (Some(view), Some(want)) => view(&t, level + 1)? == *want,
-                        _ => kept_tuple(&t, m.budget())? == kept,
-                    };
-                }
-                Ok(true)
-            };
-            buf.fill(None);
-            action_states(m, from, &mut buf, index, &mut Sink::new(&mut emit))
-                .map_err(|f| recovered_fault(f.fault))?;
-            rebuilt.ended();
-            if found {
-                break;
-            }
-        }
-        if !found {
+        let want = (view.map(|view| view(to, from as u64 + 1))).transpose()?;
+        let mut same = |t: &List<Value>| {
+            Ok(match (view, &want) {
+                (Some(view), Some(want)) => view(t, from as u64 + 1)? == *want,
+                _ => kept_tuple(t, m.budget())? == kept,
+            })
+        };
+        if !step(m, &states[..from], &mut same)? {
             return Err(recovery(
                 "a step of a temporal counterexample Next does not give again",
             ));
         }
     }
     Ok(())
+}
+
+/// Generates the successors of the last state of `trace`, every action through the one that
+/// gives a state that is the `same`, if any does
+fn step(
+    m: &Machine<'_>,
+    trace: &[List<Value>],
+    same: &mut dyn FnMut(&List<Value>) -> R<bool>,
+) -> R<bool> {
+    let Some(from) = trace.last() else {
+        return Ok(false);
+    };
+    let actions = m
+        .next_actions()
+        .map_err(|_| recovery("the actions of a counterexample"))?
+        .len();
+    if m.prog.uses_trace {
+        let prefix = trace.iter().map(|s| m.state_record(s)).collect::<R<_>>()?;
+        *m.search.trace_prefix.borrow_mut() = Some(prefix);
+    }
+    let _level = m.at_level(trace.len() as u64);
+    if m.prog.uses_random_search {
+        m.seed_state_rng(from);
+    }
+    let mut buf = vec![None; m.prog.hir.vars.len()];
+    let mut found = false;
+    for index in 0..actions {
+        let mut rebuilt = Rebuilt::new(m, true);
+        let mut emit = |t: Succ<'_>, act: &crate::action::Act, _: &Known| -> R<bool> {
+            rebuilt.next(act);
+            found = found || same(&t.to_list())?;
+            Ok(true)
+        };
+        buf.fill(None);
+        action_states(m, from, &mut buf, index, &mut Sink::new(&mut emit))
+            .map_err(|f| recovered_fault(f.fault))?;
+        rebuilt.ended();
+        if found {
+            break;
+        }
+    }
+    Ok(found)
 }

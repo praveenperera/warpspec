@@ -208,6 +208,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                         failure_end(f),
                     );
                 }
+                if let Some(to) = &b.unprinted {
+                    self.regenerate_step(&path, to)?;
+                }
                 TraceFailure::EvalError(EvalErrorSite::Expansion(expanded(path.len()), deadlock))
             }
             Failure::Invariant(_, _, Breach::False) => {
