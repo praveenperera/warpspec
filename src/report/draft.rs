@@ -330,6 +330,12 @@ fn envelope<'a>(
             };
             out["backend"] = json!("cpu");
             out["cpu_backend"] = json!(cpu);
+            if r.frontier {
+                note(
+                    &mut out,
+                    "--frontier sizes the buffers of a GPU search, so the CPU search ignored it",
+                );
+            }
             if output.dfid.is_some() {
                 out["threads"] = json!(1);
                 if r.workers > 1 {
@@ -365,6 +371,7 @@ mod tests {
                 cfg: "S.cfg".into(),
                 mode: "exhaustive",
                 workers: 1,
+                frontier: false,
                 requested: "CPU (auto)".into(),
                 started: Instant::now(),
             }),
@@ -474,6 +481,7 @@ mod tests {
                 cfg: "S.cfg".into(),
                 mode: "exhaustive",
                 workers: 1,
+                frontier: false,
                 requested: "CPU (jit)".into(),
                 started: Instant::now(),
             }),
@@ -513,6 +521,7 @@ mod tests {
                 cfg: "S.cfg".into(),
                 mode: "exhaustive",
                 workers: 1,
+                frontier: false,
                 requested: "auto".into(),
                 started: Instant::now(),
             }),

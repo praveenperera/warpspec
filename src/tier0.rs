@@ -27,8 +27,8 @@
 //! `--cpu-backend jit` and `rustc`, which start no probe; `--cpu-backend interp` runs the
 //! interpreter alone. Only a plain breadth-first check starts one: `--continue`, `--dfid`,
 //! random walks, checkpoints, dumps, coverage, user-requested compile budgets (`--max-temps`,
-//! `--max-code-mb`) and the storage only a compiled search has (`--compact`, `--spill`,
-//! `--frontier`) do not. A probe that stopped otherwise, was given up or refused an effect
+//! `--max-code-mb`) and the storage only a compiled search has (`--compact`, `--spill`)
+//! do not. A probe that stopped otherwise, was given up or refused an effect
 //! leaves no part of an answer, so a stopped report never carries one
 //!
 //! Both `--cpu` and default automatic mode race the probe beside model compilation with no

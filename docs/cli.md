@@ -102,7 +102,7 @@ Automatic selection can use a GPU for simulation or generation. On the CPU it tr
 
 On Linux, the generator checks the process address-space limit before it expands a set into action branches. If there is not enough space, it stops generation rather than return a partial set of successors.
 
-The automatic CPU backend tries the JIT and can use the interpreter when the model cannot be compiled. `--cpu-backend jit` and `--cpu-backend rustc` require the selected compiler. The interpreter compares whole states. It accepts `--slots`, `--fp128` and `--no-dense-bitmap`. A compact index, a fixed frontier or a spill budget needs a compiled CPU search. If a register read prevents compilation, the interpreter can still report an initial invariant failure before any successor search. Otherwise, if no compatible engine can run, the check stops without an answer.
+The automatic CPU backend tries the JIT and can use the interpreter when the model cannot be compiled. `--cpu-backend jit` and `--cpu-backend rustc` require the selected compiler. The interpreter compares whole states. It accepts `--slots`, `--fp128` and `--no-dense-bitmap`. A compact index or a spill budget needs a compiled CPU search. If a register read prevents compilation, the interpreter can still report an initial invariant failure before any successor search. Otherwise, if no compatible engine can run, the check stops without an answer.
 
 When the initial check finds an error or violation before a search backend runs, the JSON report leaves `cpu_backend` null.
 
@@ -120,7 +120,7 @@ A check with `--cpu-backend auto` (the default) also starts the interpreter as a
 - A warm check whose code cache already holds a validated native `.wscode` JIT image (and, whenever `--max-temps` is active, paired validated `.wsmeta` proving the image fits the budget, with no `--max-code-mb` ceiling) gives the probe up before lowering starts so it never races tier 0 or hits `WARPSPEC_COMPILE_MAX_MS` to degrade to the interpreter (running on the GPU when usable and eligible, or on the cached CPU JIT image otherwise). When paired validated `.wsmeta` metadata is also present, a warm CPU JIT check skips lowering and compilation completely (compiling the verified module lazily only when a trace, overflow diagnostic, or pruned decoder is needed). When a check lazily compiles trace walks (such as row 0 of an interned-value arena breadth-first search) and the upgraded `.wscode` and `.wsmeta` pair fits the cache limits, `warpspec` saves those trace walks into `.wscode` so subsequent warm checks reuse them without recompiling; passing interned-value breadth-first checks with saved trace walks also write a `.wswarm` pre-startup manifest to skip startup on warm hits, while an image without saved trace walks falls through cleanly to full startup. A `.wscode`-only hit (or corrupt/missing `.wsmeta`) lowers once to verify the module's digest and writes `.wsmeta`. A corrupt, truncated, or other-target `.wscode` file is treated as a cold check.
 - If the compiled pipeline declines the spec, such as for a variable over `Nat` or `Seq(S)`, the check waits for the probe. If the probe gave no answer, the check runs the interpreter itself.
 
-Only a plain breadth-first check starts a probe. `--continue`, `--dfid`, `--simulate`, `--generate`, checkpoints, `--coverage`, `--dump-dot`, `--dump-states`, trace dumps, `--compact`, `--spill`, `--frontier`, user-requested compile limits (`--max-temps N`, `--max-code-mb N`), `--cpu-backend jit` or `rustc`, and `--gpu` do not. `WARPSPEC_TIER0=off` turns the probe off.
+Only a plain breadth-first check starts a probe. `--continue`, `--dfid`, `--simulate`, `--generate`, checkpoints, `--coverage`, `--dump-dot`, `--dump-states`, trace dumps, `--compact`, `--spill`, user-requested compile limits (`--max-temps N`, `--max-code-mb N`), `--cpu-backend jit` or `rustc`, and `--gpu` do not. `WARPSPEC_TIER0=off` turns the probe off.
 
 `WARPSPEC_TIER0_POLICY` selects the tier-0 coordination policy explicitly (`first-wins`, `tier0-only`, `compiled-only`, or `compare-both`) and rejects invalid values as usage errors. `first-wins` is the default race. `tier0-only` runs the interpreter directly without compiling, in every search mode, and stops where an option such as `--checkpoint` or `--spill` needs a compiled search. `compiled-only` runs the compiled pipeline without starting a probe. `compare-both` runs both the effect-free tier-0 probe and the compiled engine to completion without cancelling either early, records both outcomes in `tier0.compare`, and stops the check with a mismatch fault if they disagree on verdict, full-space counts, postconditions, or whether one engine answered while the other did not.
 
@@ -152,7 +152,7 @@ Other checks have no `fallback_kind`: a compiled answer, `--cpu-backend interp`,
 
 <a id="sizing-a-gpu-search"></a>
 
-`--slots`, `--frontier`, `--compact`, `--compact` with `--spill`, and `--no-dense-bitmap` also size a GPU search, on Metal and on both CUDA compilers:
+`--slots`, `--compact`, `--compact` with `--spill`, and `--no-dense-bitmap` also size a GPU search, on Metal and on both CUDA compilers. `--frontier` sizes only a GPU search: a CPU search ignores it and says so in `notes`, and it cannot be given with `--cpu`.
 
 - Without them, the table and the frontiers grow as the search needs. `--slots N` and `--frontier N` fix them. Metal rounds the slots up to a power of two, at least 2^18.
 - `--compact BUCKETS` keeps the visited set in GPU memory at about 6 bytes a state. `--slots` then sizes the table of one level, and `--frontier` the buffer of new states. `--spill DIR` moves what the set cannot hold into host memory, up to `--spill-ram` bytes, and then into files.
@@ -266,7 +266,7 @@ If a user log or a pending file write fails, the check restores the previous sta
 
 If a specification calls `JsonSerialize` in a postcondition, denied access fails that postcondition. Earlier writes still take effect when the check returns a verdict.
 
-`--dump-dot`, `--dump-states` and `--coverage` run on the CPU and follow the search order of one TLC worker. Automatic selection normally uses the interpreter, which writes the dump as it searches. With a spill budget or a fixed frontier it uses the JIT. The JIT and rustc runner retain the graph in memory and write it after the search. A compiled dump can show an interval such as `1..3` as the equal set `{1, 2, 3}`. Use `--cpu-backend interp` to preserve interval notation.
+`--dump-dot`, `--dump-states` and `--coverage` run on the CPU and follow the search order of one TLC worker. Automatic selection normally uses the interpreter, which writes the dump as it searches. With a spill budget it uses the JIT. The JIT and rustc runner retain the graph in memory and write it after the search. A compiled dump can show an interval such as `1..3` as the equal set `{1, 2, 3}`. Use `--cpu-backend interp` to preserve interval notation.
 
 None of the three takes `--compact`, `--slots`, `--continue`, `--dfid`, `--simulate`, `--generate`, `--checkpoint` or `--recover`. A check writes one of the two dumps, and `--coverage` runs beside either.
 
@@ -346,7 +346,7 @@ On the CPU, `SYMMETRY` compares the contents of interned sequences, sets, record
 | `--no-dense-bitmap` | Use a narrow fingerprint table even when a bitmap can represent every packed state. Incompatible with `--compact` |
 | `--spill DIR` | Move the visited index into sorted runs under DIR once the resident index reaches its share of the budget or a compact set fills, and the oldest states the search keeps into files there. `--spill-ram BYTES` sets the budget, which defaults to half the available memory |
 | `--auto-ram BYTES` | Set the same budget on a growing table and use the system temporary directory. Incompatible with `--slots`, `--compact` and `--spill` |
-| `--frontier N` | Limit discoveries on one CPU breadth-first level to N, including the initial level. On a GPU, fix the frontier buffers at N states |
+| `--frontier N` | Fix the frontier buffers of a GPU search at N states ([sizing a GPU search](#sizing-a-gpu-search)). A CPU search ignores it. Incompatible with `--cpu` |
 | `--coverage`, `--dump-dot PATH`, `--dump-states PATH` | Per-action generated and new state counts, as TLC's `-coverage` reports them, the state graph as Graphviz DOT, or every state as TLC's `-dump` writes them ([below](#dumps-and-coverage)) |
 | `--dump-trace-json PATH`, `--dump-trace-tla PATH` | Write the counterexample as TLC's `-dumpTrace json` or `-dumpTrace tla` does ([below](#dumps-and-coverage)) |
 | `--diff-trace` | Print each trace state after the first with only the variables that changed, as TLC's `-difftrace` does |

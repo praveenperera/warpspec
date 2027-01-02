@@ -799,7 +799,6 @@ fn ordered_runner_counts_each_depth_and_keeps_the_shortest_failure_path() {
                 let storage = Storage {
                     table,
                     slots: matches!(table, Table::Compact(_)).then(|| width.try_into().unwrap()),
-                    frontier: Some(width.try_into().unwrap()),
                     spill,
                     ..Default::default()
                 };
@@ -861,26 +860,19 @@ fn ordered_runner_counts_each_depth_and_keeps_the_shortest_failure_path() {
             }
         }
         if width == 2 {
-            let one = Some(std::num::NonZeroU64::MIN);
-            for (slots, frontier, limit) in [
-                (one, None, CapacityKind::TableFull),
-                (None, one, CapacityKind::FrontierFull),
-            ] {
-                let storage = Storage {
-                    table: Table::Compact(16.try_into().unwrap()),
-                    slots,
-                    frontier,
-                    ..Default::default()
-                };
-                let stopped = run.search_with(&storage).unwrap();
-                assert!(
-                    matches!(stopped.claim().outcome(), SearchExit::Stopped(e) if e.reason == Stop::Capacity { limit })
-                );
-                assert_eq!(
-                    stopped.claim().unverified_totals(),
-                    ClosingTotals::Unavailable
-                );
-            }
+            let storage = Storage {
+                table: Table::Compact(16.try_into().unwrap()),
+                slots: Some(std::num::NonZeroU64::MIN),
+                ..Default::default()
+            };
+            let stopped = run.search_with(&storage).unwrap();
+            assert!(
+                matches!(stopped.claim().outcome(), SearchExit::Stopped(e) if e.reason == Stop::Capacity { limit: CapacityKind::TableFull })
+            );
+            assert_eq!(
+                stopped.claim().unverified_totals(),
+                ClosingTotals::Unavailable
+            );
         }
     }
 }

@@ -53,7 +53,7 @@ impl MayInterpret {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NeedsCompiled {
     Checkpoint,
-    /// A compact table, a spill budget or a fixed frontier
+    /// A compact table or a spill budget
     Storage,
     /// A temporal graph under `WARPSPEC_LIVE_SPILL_RAM`
     GraphSpill,
@@ -63,9 +63,7 @@ impl NeedsCompiled {
     pub(super) fn why(self) -> &'static str {
         match self {
             Self::Checkpoint => "checkpoint recovery requires a compiled CPU search",
-            Self::Storage => {
-                "compact tables, spill budgets and fixed frontiers require a compiled CPU search"
-            }
+            Self::Storage => "compact tables and spill budgets require a compiled CPU search",
             Self::GraphSpill => {
                 "WARPSPEC_LIVE_SPILL_RAM requires a compiled CPU search, whose graph can spill"
             }
@@ -79,7 +77,6 @@ fn needs_compiled(asked: &Asked<'_>) -> Option<NeedsCompiled> {
         checkpoint,
         recover,
         auto_ram,
-        frontier,
         ..
     } = asked.features;
     let compact = match asked.storage.table {
@@ -88,11 +85,7 @@ fn needs_compiled(asked: &Asked<'_>) -> Option<NeedsCompiled> {
     };
     if checkpoint.is_some() || recover.is_some() {
         Some(NeedsCompiled::Checkpoint)
-    } else if compact
-        || asked.storage.spill.is_some()
-        || auto_ram.is_some()
-        || frontier.is_some_and(|states| states > 0)
-    {
+    } else if compact || asked.storage.spill.is_some() || auto_ram.is_some() {
         Some(NeedsCompiled::Storage)
     } else {
         None
@@ -336,7 +329,6 @@ pub(super) fn preflight(r: &Request) -> Result<Plan, Refusal> {
         Table::Fixed(n) => (plain, Some(n)),
         Table::Growing => (plain, None),
     };
-    let frontier = frontier.and_then(NonZeroU64::new);
     let slots = slots.and_then(NonZeroU64::new);
     let gpu = SearchOptions {
         visited: match r.storage.table {
@@ -353,7 +345,7 @@ pub(super) fn preflight(r: &Request) -> Result<Plan, Refusal> {
                 bitmap: !no_dense_bitmap,
             },
         },
-        frontier,
+        frontier: frontier.and_then(NonZeroU64::new),
         threads: NonZeroUsize::new(r.options.workers as usize).unwrap_or(NonZeroUsize::MIN),
         trace_limit: TraceLimit::asked(*trace_limit),
     };
@@ -408,7 +400,6 @@ pub(super) fn preflight(r: &Request) -> Result<Plan, Refusal> {
         Storage {
             table,
             slots,
-            frontier,
             workers: NonZeroUsize::new(workers as usize),
             spill: None,
             checkpoint,

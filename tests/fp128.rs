@@ -337,7 +337,7 @@ Inv == x < 3
             },
         ),
     ] {
-        let mut storage = policy(
+        let storage = policy(
             Storage {
                 table,
                 workers: std::num::NonZeroUsize::new(2),
@@ -358,10 +358,5 @@ Inv == x < 3
         assert_eq!(e.path.steps.len(), 1);
         assert_eq!(e.path.last.parent, 1);
         assert_eq!(e.path.last.emissions[0].candidate.state, [3]);
-        storage.frontier = std::num::NonZeroU64::new(1);
-        let stopped = search(&run, &storage).unwrap();
-        assert!(
-            matches!(stopped.claim().outcome(),SearchExit::Stopped(e) if e.reason == Stop::Capacity {limit:CapacityKind::FrontierFull})
-        );
     }
 }

@@ -972,7 +972,7 @@ reason = "The option is back, so the test asks the command for its answer again,
 
 [[replaced]]
 test = "warpspec/cli_surface::cpu_storage_and_depth_are_resolved_before_device_selection"
-change = { weakened = "9276c968f41fcd002ea0701a89fb8b1a98652f735842ff87f2c7cf1ab1ea1d95" }
+change = { weakened = "ad6732ba4d02ac7a731ccbe1257f3d538f723ebe7b0a10c7c5ed3bae814b8f39" }
 protected_by = ["warpspec/cli_surface::cpu_storage_and_depth_are_resolved_before_device_selection"]
 reason = "Every flag still gets the same answer from each CPU backend. Those a GPU takes again reach the machine's GPU under --gpu, and the others are refused before it"
 
@@ -1209,3 +1209,9 @@ protected_by = [
     "warpspec/device_walks::honest_walks_settle_into_the_cpu_s_claim",
 ]
 reason = "It checks the initial states the constraints prune beside the kept ones, in Init's order, and leaves an invariant that raises on one to the CPU. It declines only a model that does not record them"
+
+[[replaced]]
+test = "warpspec/cli_surface::storage_preserves_a_violation_on_a_pruned_successor"
+change = { weakened = "9e5555ffb3c653f7a5495fecabbcfc383fdcb2828b155379d78f41fc9f76195b" }
+protected_by = ["warpspec/cli_surface::a_cpu_search_ignores_the_frontier_of_a_gpu_search"]
+reason = "It also required --frontier to stop a CPU search. The option sizes a GPU search alone, as in v0.4.0, so a level wider than it passes"

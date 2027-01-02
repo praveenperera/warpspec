@@ -96,8 +96,8 @@ fn a_constant_false_constraint_is_refused_at_startup() {
                             out.status.code(),
                             &v,
                             &format!(
-                                "compact tables, spill budgets and fixed frontiers require a \
-                                 compiled CPU search. Compilation stopped because {NO_ACTIONS}"
+                                "compact tables and spill budgets require a compiled CPU \
+                                 search. Compilation stopped because {NO_ACTIONS}"
                             ),
                             &[],
                         );

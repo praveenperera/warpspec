@@ -74,7 +74,7 @@ Each of these rules crosses several crates but has one owner. Other code takes t
 
 - **Must hold:** one budget covers the visited index, the queue, the trace log and the liveness graph, and no cache entry is removed while a program in it runs.
 - **Owners:** `Storage::resolve` in `crates/host/src/storage.rs` turns a request and one memory reading (`crates/store/src/memory.rs`) into a `ResolvedStorage`. `src/cache/lease.rs` holds the cache rights, such as `ArtifactLease`.
-- **On failure:** a full fixed table or frontier stops with a capacity error and no verdict. A spill file that cannot be written is a runner fault. Neither starts a new search with other settings. Trimming skips a leased entry.
+- **On failure:** a full fixed table stops with a capacity error and no verdict. A spill file that cannot be written is a runner fault. Neither starts a new search with other settings. Trimming skips a leased entry.
 - **Affects:** `src/runner/storage.rs`, `crates/host/src/search.rs`, `crates/store/src/spill.rs` and every command that reads or trims the cache.
 - **Tests:** `tests/live_spill.rs`, `crates/host/tests/spill.rs`, `tests/cache_eviction.rs` and `tests/code_cache.rs`.
 
@@ -1169,7 +1169,7 @@ In memory the live frontier levels are packed (`crates/store/src/packed.rs`): ea
 
 A run's spill directory goes when the run ends. When the runner cannot remove it, because it was killed or `warpspec` got Ctrl-C, SIGTERM, SIGHUP or SIGQUIT (on Unix; a `--checkpoint` run pauses on the first two), `warpspec check` removes the runner's directory, under `spill/` or `--spill`'s directory, before it exits, by the same signal if it got one.
 
-A frontier limit counts distinct discoveries at one depth, including the initial states. Depth-first iterative deepening resets the level count when it increases the depth limit, not when it revisits a parent. Reaching the limit with new states is a bounded result. A full iteration with no new states proves exhaustion.
+Under `--compact`, `--slots` counts distinct discoveries at one depth, including the initial states. Depth-first iterative deepening resets the count when it increases the depth limit, not when it revisits a parent. Reaching the depth limit with new states is a bounded result. A full iteration with no new states proves exhaustion.
 
 `crates/host/src/search/tests.rs` compares whole claims, byte for byte, across thread counts, span sizes and storage kinds. `tests/parallel_search.rs` does so through `warpspec check` under VIEW, SYMMETRY, constraints and deadlocks, and `tests/emission_order.rs` checks that a model's `successors` and `ordered_builds` list the same states in the same order under the JIT and the LIR interpreter, as the host's own tests do for rustc.
 

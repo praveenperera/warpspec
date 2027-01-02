@@ -919,7 +919,7 @@ fn cpu_storage_and_depth_are_resolved_before_device_selection() {
                 _ if r["cpu_backend"] == "interp" => assert!(kind.is_null(), "{r}"),
                 ["--compact", ..] => assert_eq!(kind, "compact", "{r}"),
                 ["--fp128"] => assert_eq!(kind, "wide", "{r}"),
-                ["--threads", ..] => assert_eq!(kind, "bitmap", "{r}"),
+                ["--threads" | "--frontier", ..] => assert_eq!(kind, "bitmap", "{r}"),
                 ["--slots", ..] | ["--no-dense-bitmap"] => assert_eq!(kind, "narrow", "{r}"),
                 ["--auto-ram", "0"] | ["--spill", _, "--spill-ram", "0"] => {
                     assert_eq!(kind, "spill", "{r}")
@@ -1007,9 +1007,45 @@ fn storage_preserves_a_violation_on_a_pruned_successor() {
             );
         }
     }
-    let full = run(check(&dir).args(["--frontier", "1"]), 1);
-    assert_eq!(full["error"]["kind"], "capacity", "{full}");
-    assert!(full["stats"].is_null());
+}
+
+/// `--frontier` sizes a GPU search alone, so a level wider than it passes on a CPU, whatever the
+/// engine and its storage, and the report says the search ignored it
+#[test]
+fn a_cpu_search_ignores_the_frontier_of_a_gpu_search() {
+    let dir = model();
+    fs::write(
+        dir.path().join("Ring.tla"),
+        "---- MODULE Ring ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' \\in 1..9\n====\n",
+    )
+    .unwrap();
+    let note = json!("--frontier sizes the buffers of a GPU search, so the CPU search ignored it");
+    let noted = |r: &Value| r["notes"].as_array().unwrap().contains(&note);
+    for cpu in crate::harness::active_backends(&["auto", "interp", "jit", "rustc"]) {
+        for flags in [
+            &[][..],
+            &["--threads", "4"],
+            &["--no-dense-bitmap"],
+            &["--fp128"],
+            &["--compact", "1024"],
+            &["--spill", "disk", "--spill-ram", "0"],
+        ] {
+            if cpu == "interp" && matches!(flags, ["--compact" | "--spill", ..]) {
+                continue;
+            }
+            let mut cmd = check(&dir);
+            cmd.env("WARPSPEC_NO_GPU", "1")
+                .args(["--cpu-backend", cpu])
+                .args(flags);
+            assert!(!noted(&run(&mut cmd, 0)), "{cpu} {flags:?}");
+            let r = run(cmd.args(["--frontier", "4"]), 0);
+            assert_answered_by(&r, cpu);
+            assert_eq!(harness::counts(&r), (10, 91, 2), "{cpu} {flags:?}: {r}");
+            assert!(noted(&r), "{cpu} {flags:?}: {r}");
+        }
+    }
+    let r = run(check(&dir).args(["--cpu", "--frontier", "4"]), 1);
+    assert_eq!(r["error"]["kind"], "usage", "{r}");
 }
 
 #[test]

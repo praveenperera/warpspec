@@ -125,6 +125,8 @@ struct Invocation {
     cfg: String,
     mode: &'static str,
     workers: u32,
+    /// Whether `--frontier` sized the buffers of a GPU search
+    frontier: bool,
     requested: String,
     started: Instant,
 }
@@ -564,6 +566,7 @@ impl Output {
                 cfg: r.cfg.display().to_string(),
                 mode,
                 workers: r.options.workers.max(1),
+                frontier: r.features.frontier.is_some(),
                 requested,
                 started: Instant::now(),
             }),

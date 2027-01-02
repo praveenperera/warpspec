@@ -197,12 +197,20 @@ impl SearchOptions {
         };
         let hint = match hint {
             "" => String::new(),
-            hint => format!("{hint}, or run with --cpu"),
+            hint => format!("{hint}, or {}", self.on_cpu()),
         };
         let full = Blocker::new(Kind::Capacity, reason, hint);
         match sized_by {
             Some(name) => full.about(SubjectKind::Flag, name),
             None => full,
+        }
+    }
+
+    /// How to run the check on the CPU, which takes no `--frontier`
+    fn on_cpu(&self) -> &'static str {
+        match self.frontier {
+            Some(_) => "run with --cpu and without --frontier",
+            None => "run with --cpu",
         }
     }
 
@@ -213,8 +221,8 @@ impl SearchOptions {
                 return flag(
                     Kind::Capacity,
                     why,
-                    "lower --num-traces, which bounds the walks the GPU holds at once, or run \
-                     with --cpu"
+                    "lower --num-traces, which bounds the walks the GPU holds at once, or run with \
+                     --cpu"
                         .into(),
                     "--num-traces",
                 );
@@ -235,8 +243,8 @@ impl SearchOptions {
         };
         let ways: Vec<&str> = sizes.into_iter().chain(compact).collect();
         let hint = match ways.as_slice() {
-            [] => "run with --cpu".to_owned(),
-            ways => format!("{}, or run with --cpu", ways.join(", ")),
+            [] => self.on_cpu().to_owned(),
+            ways => format!("{}, or {}", ways.join(", "), self.on_cpu()),
         };
         Blocker::new(Kind::Capacity, why, hint)
     }
@@ -849,7 +857,9 @@ mod tests {
                 &fixed,
                 Holds::Keys,
                 None,
-                format!("lower --slots or --frontier, {compact_set}, or run with --cpu"),
+                format!(
+                    "lower --slots or --frontier, {compact_set}, or run with --cpu and without --frontier"
+                ),
             ),
             (
                 &grows,
@@ -861,7 +871,7 @@ mod tests {
                 &fixed,
                 Holds::Whole,
                 None,
-                "lower --slots or --frontier, or run with --cpu".into(),
+                "lower --slots or --frontier, or run with --cpu and without --frontier".into(),
             ),
             (&grows, Holds::Whole, None, "run with --cpu".into()),
             (
