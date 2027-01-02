@@ -10,6 +10,8 @@ import sys
 import tomllib
 import unittest
 import tempfile
+from collections import defaultdict
+from dataclasses import replace
 from pathlib import Path
 from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
@@ -473,8 +475,11 @@ def package_names():
             ["package"]["name"] for m in manifests}
 
 
-def executed(job):
-    """The (package, suite) pairs the commands of a Linux job test, with None for unit tests"""
+def executed(job, broken=lambda target: False):
+    """The (package, suite) pairs the commands of a Linux job test, with None for unit tests
+
+    A command that tests a `broken` pair fails as cargo or libtest would.
+    """
     homes = package_names()
     suites = {name: sorted(p.stem for p in (ci.ROOT / home / "tests").glob("*.rs"))
               for home, name in [*homes.items(), ("", "warpspec")]}
@@ -493,25 +498,51 @@ def executed(job):
             packages -= set(given["--exclude"])
         elif given["--manifest-path"] == ["xtask/Cargo.toml"]:
             packages = ["xtask"]
+        tested = set()
         for package in packages:
             narrowed = given["--test"] or "--bins" in args
-            ran.update((package, s) for s in (given["--test"] if narrowed else suites[package]))
+            tested.update((package, s) for s in (given["--test"] if narrowed else suites[package]))
             if not narrowed or "--bins" in args:
-                ran.add((package, None))
+                tested.add((package, None))
+        ran.update(tested)
+        if any([broken(target) for target in tested]):
+            raise subprocess.CalledProcessError(101, "cargo test")
         return ""
 
     def listed(suite):
         ran.add(("warpspec", suite))
         return binary(suite, [f"case_{i}" for i in range(100)])
 
+    def libtest(tests, names, extra):
+        if broken(("warpspec", tests.suite)):
+            sys.exit(101)
+
     def targets(package, manifest="Cargo.toml"):
         return suites[package]
 
     with patch.object(ci, "cargo", side_effect=cargo), patch.object(ci, "listed", listed), \
-            patch.object(ci, "test_targets", targets), patch.object(ci, "run_exact"), \
-            redirect_stderr(io.StringIO()):
+            patch.object(ci, "test_targets", targets), patch.object(ci, "run_exact", libtest), \
+            patch.dict(os.environ), redirect_stderr(io.StringIO()):
         ci.run(job["part"], job["shard"] or None, [], False)
     return ran
+
+
+def failing(jobs, *broken, variables=None):
+    """The names of `jobs` that fail when the `broken` pairs do"""
+    failed = []
+    for job in jobs:
+        with patch.dict(os.environ, variables or {}):
+            try:
+                executed(job, lambda target: target in broken)
+            except (subprocess.CalledProcessError, SystemExit):
+                failed.append(job["name"])
+    return failed
+
+
+def workflow_env(name):
+    """The variables a workflow sets for all its jobs"""
+    block = re.search(r"^env:\n((?:  .*\n)+)", (ci.ROOT / ".github/workflows" / name).read_text(), re.M)
+    return dict(re.findall(r'^  (WARPSPEC_\w+): "?([^"\n]+)"?$', block[1], re.M))
 
 
 class Impact(unittest.TestCase):
@@ -672,13 +703,12 @@ class RustcComparison(unittest.TestCase):
         for job in ci.linux_matrix(soundness_only=True):
             if job["part"] == "soundness_audit":
                 continue
-            with patch.dict(os.environ):
-                os.environ.pop(ci.TEST_RUSTC, None)
-                self.assertEqual(
-                    executed(job),
-                    {(t.package, t.suite)
-                     for t in ci.part_targets(self.workspace, job["part"], job["shard"])})
-                self.assertEqual(os.environ.get(ci.TEST_RUSTC), "1")
+            compared = set()
+            ran = executed(job, lambda t: os.environ.get(ci.TEST_RUSTC) == "1" and compared.add(t))
+            self.assertEqual(ran, compared)
+            self.assertEqual(
+                ran, {(t.package, t.suite)
+                      for t in ci.part_targets(self.workspace, job["part"], job["shard"])})
 
     def test_the_audit_runs_binaries_of_the_planned_commit_or_fails(self):
         audit = self.workflows["soundness-audit.yml"]
@@ -700,6 +730,14 @@ class RustcComparison(unittest.TestCase):
         self.assertEqual([j["name"] for j in ci.linux_matrix(soundness_only=True, ids="2,5")],
                          ["soundness_audit 2/18", "soundness_audit 5/18"])
 
+    def test_a_missing_job_is_refused(self):
+        jobs = ci.linux_matrix(soundness_only=True)
+        self.assertEqual(len(jobs), 27)
+        for missing in jobs:
+            with self.subTest(missing["name"]), \
+                    patch.object(ci, "linux_matrix", return_value=[j for j in jobs if j != missing]):
+                self.rejected(f"lacks the jobs {missing['name']}")
+
     def test_a_reader_without_a_job_is_refused(self):
         gated = self.workspace.gated_by(ci.TEST_RUSTC)
         with patch.object(ci, "rustc_cli_shards", return_value=[["alias"]] * 4):
@@ -717,6 +755,138 @@ class RustcComparison(unittest.TestCase):
                       release=self.workflows["release.yml"].replace(call, ""))
         self.rejected("no scheduled workflow",
                       nightly_soundness=self.workflows["nightly-soundness.yml"].replace(call, ""))
+
+
+class PlantedFailures(unittest.TestCase):
+    """A failure planted in what a change can break fails a job the change selects"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.workspace = ci.workspace_at(ci.ROOT)
+
+    def caught(self, path, *broken, workspace=None):
+        workspace = workspace or self.workspace
+        with patch.object(ci, "workspace_at", return_value=workspace), \
+                redirect_stderr(io.StringIO()):
+            plan = ci.pr_plan({path})
+        return failing(plan["matrix"]["include"], *broken), plan
+
+    def without(self, package, dependency):
+        """The workspace whose graph lacks one edge"""
+        mutant = ci_impact.Workspace(ci.ROOT)
+        owner = mutant.packages[package]
+        mutant.packages[package] = replace(owner, **{
+            kind: tuple(d for d in getattr(owner, kind) if d.name != dependency)
+            for kind in ("links", "dev")})
+        self.assertNotEqual(mutant.packages[package], owner)
+        return mutant
+
+    def test_the_planned_jobs_are_green_without_a_failure(self):
+        self.assertEqual(self.caught("docs/schema/check-v1.json")[0], [])
+
+    def test_an_edited_suite(self):
+        failed, plan = self.caught("tests/tier0.rs", ("warpspec", "tier0"))
+        self.assertRegex(failed[0], r"^cli \d/\d$")
+        self.assertEqual(failed, [job["name"] for job in plan["matrix"]["include"]])
+
+    def test_a_runtime_crate(self):
+        for path, broken in [
+            ("crates/store/src/lib.rs", ("warpspec-store", None)),
+            ("crates/tableau/src/lib.rs", ("warpspec-tableau", None)),
+            ("crates/cuda/src/lib.rs", ("warpspec-cuda", "nvrtc")),
+        ]:
+            with self.subTest(path):
+                self.assertEqual(self.caught(path, broken)[0], ["crates"])
+
+    def test_a_report_schema(self):
+        schemas = sorted(ci.ROOT.glob("docs/schema/*.json"))
+        self.assertTrue(schemas)
+        for schema in schemas:
+            failed, plan = self.caught(schema.relative_to(ci.ROOT).as_posix(), ("warpspec", "schema"))
+            self.assertEqual(plan["scope"], "full")
+            self.assertRegex(" ".join(failed), r"^cli \d/\d$")
+
+    def test_an_audit_module(self):
+        # xtask selects the module for its own source, which its `audit` tests hold
+        names = sorted(ci.load_timings("soundness_audit"))
+        planted = next(name for name in names if name.startswith("membership::"))
+        with tempfile.TemporaryDirectory() as tmp:
+            modules = Path(tmp) / "modules"
+            modules.write_text("membership\n")
+            with redirect_stdout(io.StringIO()) as out:
+                ci.main(["audit-matrix", str(modules)])
+            shards, selected = (json.loads(line.split("=", 1)[1])
+                                for line in out.getvalue().splitlines())
+            self.assertEqual(selected, ["membership"])
+            failed = []
+            for shard in shards:
+                with patch.object(ci, "listed", return_value=binary("soundness_audit", names)), \
+                        patch.object(ci, "run_exact", side_effect=lambda _, mine, __:
+                                     planted in mine and sys.exit(101)), \
+                        redirect_stderr(io.StringIO()):
+                    try:
+                        ci.main(["affected-audit", str(modules), shard, "--full"])
+                    except SystemExit:
+                        failed.append(shard)
+        self.assertEqual(len(failed), 1, failed)
+
+    def test_a_fault_only_the_rustc_comparison_shows(self):
+        gated = {(t.package, t.suite) for t in self.workspace.gated_by(ci.TEST_RUSTC)}
+
+        def compared(jobs, workflow):
+            found = defaultdict(set)
+            for job in jobs:
+                with patch.dict(os.environ, workflow_env(workflow)):
+                    executed(job, lambda target: os.environ.get(ci.TEST_RUSTC) == "1"
+                             and found[target].add(job["name"]))
+            return found
+
+        with patch.dict(os.environ):
+            os.environ.pop(ci.TEST_RUSTC, None)
+            # a green full batch says nothing about these
+            self.assertEqual(compared(ci.linux_matrix(), "ci.yml"), {})
+            nightly = compared(ci.linux_matrix(soundness_only=True), "soundness-audit.yml")
+        self.assertLessEqual(gated, nightly.keys())
+        self.assertEqual(nightly["warpspec", "tlc"], {"rustc-tlc 1/1"})
+        self.assertEqual(len(nightly["warpspec", "conform"]), 1)
+
+        rustc = [job for job in ci.linux_matrix(soundness_only=True) if job["part"] == "rustc-cli"]
+        failed = failing(rustc, ("warpspec", "conform"), variables=workflow_env("soundness-audit.yml"))
+        self.assertEqual(failed, sorted(nightly["warpspec", "conform"]))
+
+    def test_the_crate_graph_matches_the_lockfiles(self):
+        def edges(workspace):
+            return {(p.name, d.name) for p in workspace.packages.values()
+                    for d in (*p.links, *p.dev) if d.name in workspace.packages}
+
+        members = {p.name for p in self.workspace.packages.values() if p.member}
+        locked = set()
+        for folder, owners in [(".", members), ("crates/host", {"warpspec-host"}),
+                               ("xtask", {"xtask"}), ("xtask/fetch-corpus", {"fetch-corpus"})]:
+            lock = tomllib.loads((ci.ROOT / folder / "Cargo.lock").read_text())
+            locked |= {(p["name"], name) for p in lock["package"] if p["name"] in owners
+                       for d in p.get("dependencies", [])
+                       if (name := d.split()[0]) in self.workspace.packages}
+        self.assertGreater(len(locked), 80)
+        self.assertEqual(edges(self.workspace), locked)
+        for package, dependency in sorted(locked):
+            self.assertEqual(locked - edges(self.without(package, dependency)),
+                             {(package, dependency)})
+
+    def test_a_lost_edge_lets_a_planted_failure_through(self):
+        for package, dependency, home, broken, job in [
+            ("warpspec", "warpspec-cuda", "cuda", ("warpspec", None), f"cli 1/{ci.CLI_SHARDS}"),
+            ("warpspec-gen", "warpspec-cranelift", "cranelift", ("warpspec-gen", None), "crates-gen"),
+        ]:
+            with self.subTest(package):
+                path = f"crates/{home}/src/lib.rs"
+                self.assertEqual(self.caught(path, broken)[0], [job])
+                mutant = self.without(package, dependency)
+                self.assertEqual(self.caught(path, broken, workspace=mutant)[0], [])
+        path = "crates/tableau/src/lib.rs"
+        self.assertTrue(self.caught(path)[1]["run_host"])
+        mutant = self.without("warpspec-host", "warpspec-tableau")
+        self.assertFalse(self.caught(path, workspace=mutant)[1]["run_host"])
 
 
 class HiddenFailures(unittest.TestCase):

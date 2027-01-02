@@ -572,7 +572,12 @@ def validate_rustc(workspace: Workspace, workflows: dict[str, str]) -> None:
         fail(f"{home} must set {TEST_RUSTC} for all its jobs")
     if "ci_tests.py matrix --soundness-only" not in audit:
         fail(f"{home} must run the jobs of `matrix --soundness-only`")
-    covered = {target for job in linux_matrix(soundness_only=True)
+    jobs = linux_matrix(soundness_only=True)
+    expected = {f"{part} {k}/{n}" for part, n in {**RELEASE_ONLY_SHARDED, **RUSTC_SHARDS}.items()
+                for k in range(1, n + 1)}
+    if absent := expected - {f"{job['part']} {job['shard']}" for job in jobs}:
+        fail(f"{home} lacks the jobs {', '.join(sorted(absent))}")
+    covered = {target for job in jobs
                for target in part_targets(workspace, job["part"], job["shard"])}
     if missing := workspace.gated_by(TEST_RUSTC) - covered:
         names = sorted(f"{t.package}/{t.suite or 'unit tests'}" for t in missing)
