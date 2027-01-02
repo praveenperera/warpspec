@@ -84,8 +84,11 @@ impl<'a> Spec<'a> {
     ) -> R<CoreVal> {
         let class = self.value_class(st, set, env);
         let v = self.value_by(set, env, st, d.of_operand())?;
-        if class.class.reduces() == Some(true) {
-            let is_set = self.reduces(&v, class.basis, id)?;
+        if !d.lists() || class.class.reduces() == Some(true) {
+            let is_set = match class.class.reduces() == Some(true) {
+                true => self.reduces(&v, class.basis, id)?,
+                false => self.is_set(&v, id)?,
+            };
             self.kept_at_once(is_set, d, id)?;
         }
         self.enumerable(v, id)

@@ -114,14 +114,44 @@ impl<'a> Spec<'a> {
         }
         let mut vals = Vec::with_capacity(args.len());
         for (i, a) in args.iter().enumerate() {
-            vals.push(match b {
-                B::BigUnion => self.union_operand(a, env, st)?,
-                B::Cardinality => self.listed(a, env, st)?,
-                B::Subseteq if i == 0 => self.listed(a, env, st)?,
-                _ => self.value(a, env, st)?,
-            });
+            let val = if b == B::BigUnion {
+                self.union_operand(a, env, st)?
+            } else if b == B::Cardinality || b == B::IsFiniteSet || (b == B::Subseteq && i == 0) {
+                self.listed(a, env, st)?
+            } else {
+                self.value(a, env, st)?
+            };
+            vals.push(val);
         }
         self.builtin_of(b, args, vals, env, st, id)
+    }
+
+    /// `SUBSET set`: TLC constructs a lazy `SubsetValue` without checking whether `set` is a
+    /// set until an operation lists or tests it, so an unlisted non-set traps rather than
+    /// raising TLC's enumeration error
+    pub(super) fn power_of(
+        &mut self,
+        set: &'a Expr,
+        env: &Env<'a>,
+        st: &St,
+        d: Demand,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        let v = self.value_by(set, env, st, d.of_operand())?;
+        let is_set = self.is_set(&v, id)?;
+        self.kept_at_once(is_set, d, id)?;
+        match v {
+            CoreVal::Static(s) => self.static_power(&s, id).map(CoreVal::Static),
+            v @ CoreVal::Dynamic(_, Sort::Set(_)) => {
+                if self.most(&v).is_none_or(|n| n >= 31) {
+                    return unsupported("a powerset whose size may exceed a signed 32-bit count");
+                }
+                let sort = Sort::Set(Box::new(sorts::of(&v)));
+                self.produce(SetSource::Power(v), sort, id)
+            }
+            v @ CoreVal::Dynamic(_, Sort::Dynamic) => self.whole_power(v, id),
+            CoreVal::Dynamic(..) => unsupported("SUBSET of a non-set"),
+        }
     }
 
     /// `Permutations(set)`, which has a plan only for the empty set
@@ -219,20 +249,7 @@ impl<'a> Spec<'a> {
                 })?;
                 self.subseteq(arg(0), arg(1), id)
             }
-            B::Subset => match arg(0) {
-                CoreVal::Static(s) => self.static_power(&s, id).map(CoreVal::Static),
-                v @ CoreVal::Dynamic(_, Sort::Set(_)) => {
-                    if self.most(&v).is_none_or(|n| n >= 31) {
-                        return unsupported(
-                            "a powerset whose size may exceed a signed 32-bit count",
-                        );
-                    }
-                    let sort = Sort::Set(Box::new(sorts::of(&v)));
-                    self.produce(SetSource::Power(v), sort, id)
-                }
-                v @ CoreVal::Dynamic(_, Sort::Dynamic) => self.whole_power(v, id),
-                CoreVal::Dynamic(..) => unsupported("SUBSET of a non-set"),
-            },
+            B::Subset => unreachable!("handled by power_of"),
             B::BigUnion => self
                 .big_union(arg(0), &args[0], env, st, Demand::Value, id)
                 .map(|v| v.value),

@@ -548,20 +548,41 @@ impl<'a> Spec<'a> {
     /// A set of functions `[d -> r]`, evaluating domain and range once in order
     pub(super) fn func_set(
         &mut self,
-        d: &'a Expr,
-        r: &'a Expr,
+        [d, r]: [&'a Expr; 2],
         id: Option<ExprId>,
         env: &Env<'a>,
         st: &St,
-        normalize: bool,
+        (demand, normalize): (Demand, bool),
     ) -> R<CoreVal> {
-        let dom = self.value(d, env, st)?;
-        let rng = self.value(r, env, st)?;
+        let dom = self.value_by(d, env, st, demand.of_operand())?;
+        let dom_static_empty = matches!(
+            &dom,
+            CoreVal::Static(dc) if matches!(dc.node(), Node::Set(xs) if xs.is_empty())
+        );
+        let dom_static_nonempty = matches!(
+            &dom,
+            CoreVal::Static(dc) if matches!(dc.node(), Node::Set(xs) if !xs.is_empty())
+        );
+        let rng_demand = match dom_static_nonempty {
+            true => demand.of_operand(),
+            false => Demand::Value,
+        };
+        let rng = self.value_by(r, env, st, rng_demand)?;
+        let dom_is_set = self.is_set(&dom, id)?;
+        self.kept_at_once(dom_is_set, demand, id)?;
         let dom = self.enumerable(dom, id)?;
         // TLC's `SetOfFcnsValue` yields `{<<>>}` for an empty domain without enumerating `rng`
-        if let CoreVal::Static(dc) = &dom
-            && matches!(dc.node(), Node::Set(xs) if xs.is_empty())
-        {
+        if dom_static_empty {
+            let empty_fn = self.op(self.tree.seq(Vec::new()), id)?;
+            return self
+                .op(self.tree.set(vec![empty_fn]), id)
+                .map(CoreVal::Static);
+        }
+        let dom_empty = self.is_empty_set(&dom, id)?;
+        let rng_is_set = self.is_set(&rng, id)?;
+        let rng_ok = self.short(false, dom_empty, |_| Ok(rng_is_set.clone()))?;
+        self.kept_at_once(rng_ok, demand, id)?;
+        if static_bool(&rng_is_set) == Some(false) {
             let empty_fn = self.op(self.tree.seq(Vec::new()), id)?;
             return self
                 .op(self.tree.set(vec![empty_fn]), id)
@@ -616,7 +637,7 @@ impl<'a> Spec<'a> {
             }
         }
         let range = self.factor(rng, r, env, st);
-        self.func_set_cases(&dom, &range, &pairs, id)
+        self.func_set_cases(&dom, &range, &pairs, demand, id)
     }
 
     /// A set of records `[f1: S1, ...]`, evaluating each field set once in order
@@ -626,11 +647,16 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
         env: &Env<'a>,
         st: &St,
+        demand: Demand,
     ) -> R<CoreVal> {
+        let field_demand = match fs.len() == 1 {
+            true => demand.of_operand(),
+            false => Demand::Value,
+        };
         let mut raw = Vec::with_capacity(fs.len());
         for (n, x) in fs {
             let name = self.ranked_name(self.input.program.names.text(*n))?;
-            let value = self.value(x, env, st)?;
+            let value = self.value_by(x, env, st, field_demand)?;
             raw.push((name, (*n, x, value)));
         }
         // TLC evaluates the expressions as written, then checks the product in name order
@@ -638,9 +664,16 @@ impl<'a> Spec<'a> {
         let mut names = Vec::with_capacity(fields.len());
         let mut keys = Vec::with_capacity(fields.len());
         let mut vals = Vec::with_capacity(fields.len());
+        let mut earlier_empty = self.bool(false);
         for (_, (n, x, value)) in fields.iter() {
             names.push(*n);
             keys.push(self.string(*n)?);
+            let is_set = self.is_set(value, id)?;
+            let ok = self.short(false, earlier_empty.clone(), |_| Ok(is_set.clone()))?;
+            self.kept_at_once(ok, demand, id)?;
+            if static_bool(&is_set) == Some(false) {
+                return self.op(self.tree.set(Vec::new()), id).map(CoreVal::Static);
+            }
             let v = self.enumerable(value.clone(), id)?;
             // TLC's `SetOfRcdsValue` stops enumerating once a field set is empty
             if let CoreVal::Static(c) = &v
@@ -648,6 +681,7 @@ impl<'a> Spec<'a> {
             {
                 return self.op(self.tree.set(Vec::new()), id).map(CoreVal::Static);
             }
+            earlier_empty = self.short(false, earlier_empty, |s| s.is_empty_set(&v, id))?;
             vals.push(self.factor(v, x, env, st));
         }
         if let Some(choices) = vals.iter().map(Factor::constant).collect() {
@@ -668,6 +702,7 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
         env: &Env<'a>,
         st: &St,
+        demand: Demand,
     ) -> R<CoreVal> {
         let mut keys = Vec::with_capacity(xs.len());
         let mut raw = Vec::with_capacity(xs.len());
@@ -676,10 +711,21 @@ impl<'a> Spec<'a> {
                 return unsupported("a product of more sets than 32-bit indices");
             };
             keys.push(self.tree.int(i));
-            raw.push(self.value(x, env, st)?);
+            let factor_demand = match i == 1 {
+                true => demand.of_operand(),
+                false => Demand::Value,
+            };
+            raw.push(self.value_by(x, env, st, factor_demand)?);
         }
         let mut vals = Vec::with_capacity(raw.len());
+        let mut earlier_empty = self.bool(false);
         for (v, x) in raw.into_iter().zip(xs) {
+            let is_set = self.is_set(&v, id)?;
+            let ok = self.short(false, earlier_empty.clone(), |_| Ok(is_set.clone()))?;
+            self.kept_at_once(ok, demand, id)?;
+            if static_bool(&is_set) == Some(false) {
+                return self.op(self.tree.set(Vec::new()), id).map(CoreVal::Static);
+            }
             let v = self.enumerable(v, id)?;
             // TLC's `SetOfTuplesValue` stops enumerating once a factor is empty
             if let CoreVal::Static(c) = &v
@@ -687,6 +733,7 @@ impl<'a> Spec<'a> {
             {
                 return self.op(self.tree.set(Vec::new()), id).map(CoreVal::Static);
             }
+            earlier_empty = self.short(false, earlier_empty, |s| s.is_empty_set(&v, id))?;
             vals.push(self.factor(v, x, env, st));
         }
         if let Some(choices) = vals.iter().map(Factor::constant).collect() {
@@ -773,6 +820,7 @@ impl<'a> Spec<'a> {
         dom: &CoreVal,
         range: &Factor<CoreVal>,
         pairs: &[(CanonValue, CanonValue)],
+        demand: Demand,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let Some(((di, rj), rest)) = pairs.split_first() else {
@@ -802,12 +850,22 @@ impl<'a> Spec<'a> {
         self.cond(
             hit,
             |s| {
-                let keys = s.set_members(di, id)?.to_vec();
+                let Node::Set(keys) = di.node() else {
+                    return s.not_at_once(demand, id);
+                };
+                if keys.is_empty() {
+                    let empty_fn = s.op(s.tree.seq(Vec::new()), id)?;
+                    return s.op(s.tree.set(vec![empty_fn]), id).map(CoreVal::Static);
+                }
+                if !matches!(rj.node(), Node::Set(_)) {
+                    return s.not_at_once(demand, id);
+                }
+                let keys = keys.to_vec();
                 let choices = vec![range.known_as(rj.clone()); keys.len()];
                 s.build_static_product(keys, choices, "a set of functions", id)
                     .map(CoreVal::Static)
             },
-            |s| s.func_set_cases(dom, range, rest, id),
+            |s| s.func_set_cases(dom, range, rest, demand, id),
         )
     }
 }

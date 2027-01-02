@@ -142,7 +142,7 @@ impl<'a> Spec<'a> {
             self.check_listed(rows.len() as u64, id)?;
             CoreVal::Static(self.op(self.tree.set(rows), id)?)
         } else if let ExprKind::FuncSet(d, r) = &b.set.kind {
-            self.func_set(d, r, Some(b.set.id()), env, st, true)?
+            self.func_set([d, r], Some(b.set.id()), env, st, (Demand::Listed, true))?
         } else {
             self.domain_set(&b.set, env, st, Demand::Listed, id)?
         };

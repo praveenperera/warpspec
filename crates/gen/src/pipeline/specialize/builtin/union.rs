@@ -131,7 +131,9 @@ impl<'a> Spec<'a> {
                 let outer = self.listed_most(&v, id)?;
                 let shape = self.shape(&v);
                 let member = self.shapes.elem(shape);
-                let fails = d.lists() || self.holds_sets(member) == Some(true);
+                let fails = d.lists()
+                    || (self.holds_sets(shape) == Some(true)
+                        && self.holds_sets(member) == Some(true));
                 let all = match fails {
                     true => self.on_arena(ArenaOp::Flatten, [v], id)?,
                     false => self.on_arena_or_trap(ArenaOp::Flatten, [v], id)?,

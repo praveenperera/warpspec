@@ -37,7 +37,9 @@ impl<'a> Spec<'a> {
         // entries), but wrap their checks at the site like any other operand
         let first = self.b.sites().len();
         let start = self.b.top_stmts().len();
-        let result = self.raising(self.raising.caught(), |s| s.operand(operand, env, st));
+        let result = self.raising(self.raising.caught(), |s| {
+            s.operand_by(operand, env, st, super::super::value::Demand::Listed)
+        });
         // ordinary demotion leaves undefined identifiers unchanged. only a
         // terminal raise can be replaced without changing the operand's branches
         let wraps = |site: &FaultSite| {

@@ -244,9 +244,9 @@ impl<'a> Spec<'a> {
             ExprKind::Record(fs) => self.record(fs, env, st, id),
             ExprKind::Except(f, ups) => self.except(f, ups, env, st, e),
             ExprKind::Field(r, n) => self.field(r, *n, env, st, id),
-            ExprKind::FuncSet(d, r) => self.func_set(d, r, id, env, st, false),
-            ExprKind::RecordSet(fs) => self.record_set(fs, id, env, st),
-            ExprKind::Product(xs) => self.product_set(xs, id, env, st),
+            ExprKind::FuncSet(dom, rng) => self.func_set([dom, rng], id, env, st, (d, false)),
+            ExprKind::RecordSet(fs) => self.record_set(fs, id, env, st, d),
+            ExprKind::Product(xs) => self.product_set(xs, id, env, st, d),
             ExprKind::Unchanged(x) => self.unchanged_value(x, env, st),
             ExprKind::SquareAct(a, v) => self.square(a, v, env, st),
             ExprKind::AngleAct(a, v) => self.angle(a, v, env, st),
@@ -297,6 +297,7 @@ impl<'a> Spec<'a> {
                 self.combine_sets(b, [x, y], env, st, d, id)
             }
             (BuiltinId::BigUnion, [sets]) => self.union_of(sets, env, st, d, id),
+            (BuiltinId::Subset, [set]) => self.power_of(set, env, st, d, id).map(Evaluated::from),
             _ if let Some(method) = FoldMethod::of(b) => self.fold(method, args, env, st, e.id()),
             (BuiltinId::TlcEval, [operand]) => self.tlc_eval(operand, env, st),
             // TLCGetEval evaluates the key inside EvaluatingValue's exception boundary

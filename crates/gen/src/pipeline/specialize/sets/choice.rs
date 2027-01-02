@@ -41,14 +41,16 @@ pub(in crate::pipeline::specialize) enum Arm<'a> {
 
 impl<'a> Choice<'a> {
     pub(super) fn of(e: &'a Expr, env: Env<'a>) -> Option<Self> {
-        let branches = match &e.kind {
-            ExprKind::If(test, yes, no) => Branches::If { test, yes, no },
-            ExprKind::Case(arms, other) => Branches::Case {
+        let branches = if let ExprKind::If(test, yes, no) = &e.kind {
+            Branches::If { test, yes, no }
+        } else if let ExprKind::Case(arms, other) = &e.kind {
+            Branches::Case {
                 case: e,
                 arms,
                 other: other.as_deref(),
-            },
-            _ => return None,
+            }
+        } else {
+            return None;
         };
         Some(Self { branches, env })
     }
