@@ -771,11 +771,6 @@ fn both_tiers_agree_with_tlc_on_the_review_repros() {
             let out = tier0(&args).output().expect("run warpspec");
             let v = json(&out);
             let at = format!("{cfg} under {backend}: {v}");
-            // the generator refuses a label whose name TLC resolves again at each use
-            if (module, backend) == ("LabelUnusedPass", "jit") {
-                assert_refused(&out, &v, &at);
-                continue;
-            }
             assert_eq!(out.status.code(), Some(code), "{at}");
             match code {
                 0 => assert_eq!(counts(&v), (3, 8, 1), "{at}"),
@@ -973,14 +968,14 @@ fn every_tier_gives_tlcs_verdict_or_refuses_on_the_r9_repros() {
             &[],
             Violation("Inv", &["0", "1", "2"]),
             Violation("Inv", &["0", "1", "2"]),
-            Refused,
+            Violation("Inv", &["0", "1", "2"]),
         ),
         (
             "NextEffectsPass",
             &[],
             Pass((2, 3, 2)),
             Pass((2, 3, 2)),
-            Refused,
+            Pass((2, 3, 2)),
         ),
         (
             "NextAfterPlain",
@@ -1131,14 +1126,13 @@ fn every_tier_gives_tlcs_verdict_or_refuses_on_the_r9_repros() {
             Error(75, &["0", "1"]),
             Error(75, &["0", "1"]),
         ),
-        // TLC traces the successor Next left incomplete, which the compiled tiers, with no
-        // null in a state, refuse
+        // TLC traces the successor Next left incomplete
         (
             "ImpliedAssign",
             &[],
             Error(75, &["0", "1", "2", "null"]),
             Error(75, &["0", "1", "2", "null"]),
-            Refused,
+            Error(75, &["0", "1", "2", "null"]),
         ),
         // a cfg value outranks the invariant it names
         (

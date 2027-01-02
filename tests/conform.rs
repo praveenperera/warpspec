@@ -1630,7 +1630,7 @@ fn auto_cold_falls_back_to_interp() {
             assert!(v["cpu_backend"].is_null(), "{v}");
             assert_eq!(
                 v["error"]["message"],
-                "unsupported feature: a print of a set that TLC may hold, and print, as an interval"
+                "identity-sensitive: a print of a set that TLC may hold, and print, as an interval"
             );
         } else {
             assert_eq!(code, 0, "{backend}: {v}");

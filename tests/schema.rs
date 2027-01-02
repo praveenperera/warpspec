@@ -1340,7 +1340,8 @@ Late == x # 4
         ];
         args.extend_from_slice(flags);
         let report = check(&v, &args, 1, "stopped");
-        // the forced compiler declines before it can publish a search or ordered failures
+        // the compiler declines the model, or its search stops at the write and publishes none of
+        // the failures before it
         assert_closed_stop(&report, 0);
         assert_eq!(report["error"]["reason"], "unsupported", "{report}");
         assert_eq!(report["cpu_backend"], serde_json::json!(backend));
@@ -1360,7 +1361,7 @@ Late == x # 4
         &["--continue", "--no-trace"],
         &["--continue", "--trace-limit", "1"],
     ] {
-        stopped(continued, flags, None);
+        stopped(continued, flags, Some("jit"));
     }
     stopped("INIT Init\nNEXT Exit\n", &[], None);
     stopped("INIT Init\nNEXT Next\nINVARIANT Quit\n", &[], Some("jit"));

@@ -1147,11 +1147,11 @@ Next == PrintT("search") /\ x' = (x + 1) % 3
     );
     let gpu = run(check(&dir).arg("--gpu"), 1);
     assert_eq!(gpu["prints"], json!(["\"startup\""]));
-    let forced_jit = run(check(&dir).args(["--cpu-backend", "jit"]), 1);
-    assert_eq!(forced_jit["result"], "stopped");
-    assert_eq!(forced_jit["prints"], json!(["\"startup\""]));
-    let spill = run(check(&dir).args(["--spill", "disk"]), 1);
-    assert_eq!(spill["prints"], json!(["\"startup\""]));
+    for flags in [&["--cpu-backend", "jit"][..], &["--spill", "disk"]] {
+        let compiled = run(check(&dir).args(flags), 0);
+        assert_eq!(compiled["cpu_backend"], "jit");
+        assert_eq!(compiled["prints"], control["prints"]);
+    }
 
     // --gpu still preserves startup prints when startup settles on a false ASSUME
     fs::write(

@@ -451,18 +451,18 @@ fn grid(dir: &std::path::Path, n: u32) -> std::path::PathBuf {
     spec
 }
 
-/// A chain with one new state on each step, which the generator refuses for `ToString`
+/// A chain with one new state on each step, which the generator refuses for a Java method
 fn refused(dir: &std::path::Path, n: u32) -> std::path::PathBuf {
     let spec = dir.join("MixedArms.tla");
     std::fs::write(
         &spec,
         "---- MODULE MixedArms ----
-EXTENDS Naturals, TLC
+EXTENDS Naturals, TLC, SequencesExt
 CONSTANT N
 VARIABLES q, x
 Init == q = <<1>> /\\ x = 0
 Next == x < N /\\ x' = x + 1 /\\ q' = IF x % 2 = 0 THEN <<1>> ELSE [a |-> 1]
-TypeOK == x \\in 0..N /\\ Assert(TRUE, ToString(x))
+TypeOK == x \\in 0..N /\\ ReplaceFirstSubSeq(<<1>>, <<x>>, <<x>>) = <<1>>
 ====
 ",
     )
@@ -985,7 +985,7 @@ mod interrupted {
                 let request = CompileRequest::verdict(CompileTarget::Cpu(EffectGrant::Denied));
                 let input = snapshot.compiler_input(request).unwrap();
                 let err = pipeline::compile(&input, Default::default())
-                    .expect_err("the generator refuses the arms' shapes");
+                    .expect_err("the generator refuses the Java method");
                 assert!(
                     matches!(&err, LowerError::Declined(_)),
                     "expected a decline, got {err:?}"

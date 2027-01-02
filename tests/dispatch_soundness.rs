@@ -41,7 +41,8 @@ fn check(dir: &Path, body: &str, cfg: &str, cpu: &str, options: &[&str], exit: i
 #[test]
 fn initial_errors_before_a_search_name_no_backend() {
     let dir = tempfile::tempdir().unwrap();
-    for (body, cfg, total) in [
+    // a compiled check walks Init before its search, which then checks the states Init gave
+    for (body, cfg, total, searched) in [
         (
             r#"EXTENDS TLC
 VARIABLE x
@@ -49,6 +50,7 @@ Init == x = 0 /\ Assert(FALSE, "bad")
 Next == UNCHANGED x"#,
             "",
             0,
+            false,
         ),
         (
             r#"EXTENDS Naturals, TLC
@@ -61,20 +63,24 @@ Right == IF TLCGet(1) = x THEN Nat ELSE {"a"}
 Inv == "a" \in (Left \cup Right)"#,
             "INVARIANT Inv",
             1,
+            true,
         ),
     ] {
         for cpu in crate::harness::active_backends(&["jit", "rustc"]) {
             for flags in [&[][..], &["--compact", "32", "--skip-liveness"]] {
                 let v = check(dir.path(), body, cfg, cpu, flags, 75);
                 assert_eq!(v["result"], "error");
-                assert!(v["cpu_backend"].is_null(), "{v}");
+                let engine = searched.then_some(cpu);
+                assert_eq!(v["cpu_backend"], json!(engine), "{v}");
                 assert_eq!(counts(&v), (total, total, total));
                 assert!(v["tier0"].is_null(), "{v}");
             }
         }
         for cpu in ["auto", "interp"] {
             let v = check(dir.path(), body, cfg, cpu, &[], 75);
-            assert_eq!(v["cpu_backend"], "interp");
+            let compiled = searched && cpu == "auto";
+            let engine = if compiled { "jit" } else { "interp" };
+            assert_eq!(v["cpu_backend"], engine, "{v}");
             assert_eq!(v["result"], "error");
             assert_eq!(counts(&v), (total, total, total));
             assert!(v["trace"].is_null(), "{v}");

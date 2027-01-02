@@ -164,6 +164,10 @@ fn both_transports_reject_corruption_and_noncanonical_options() {
     let expected = run.claim().request();
     let bytes = run.encode().unwrap();
     let original: Value = serde_json::from_slice(&bytes).unwrap();
+    // a register may have one value
+    let mut twice = original["registers"].clone();
+    assert_eq!(twice["registers"], json!([[7, -9], [11, 42]]));
+    twice["registers"] = json!([[7, 5], [7, 7]]);
     let mut inner: Value = serde_json::from_str(original["claim"].as_str().unwrap()).unwrap();
     let walk = inner["request"]["search"]["data"].as_object_mut().unwrap();
     assert_eq!(walk.remove("selected_walk"), Some(Value::Null));
@@ -179,10 +183,7 @@ fn both_transports_reject_corruption_and_noncanonical_options() {
         ),
         ("version", json!(99)),
         ("report", json!("passed")),
-        (
-            "registers",
-            json!({"kind":"recorded","entries":[[3,5],[3,7]]}),
-        ),
+        ("registers", twice),
         ("registers", json!({"kind":"unchanged","extra":1})),
         ("seen_states", json!({"kind":"verify"})),
         ("seen_states", json!({"kind":"not_tracked","states":[]})),
@@ -208,13 +209,14 @@ fn registers_and_seen_states_decode_only_from_objects() {
     let run = walks();
     let expected = run.claim().request();
     let original: Value = serde_json::from_slice(&run.encode().unwrap()).unwrap();
-    assert_eq!(
-        original["registers"],
-        json!({"kind":"recorded","entries":[[7,-9],[11,42]]})
-    );
+    let registers = original["registers"].as_object().unwrap();
+    assert_eq!(registers["kind"], "recorded");
+    assert_eq!(registers["registers"], json!([[7, -9], [11, 42]]));
+    let positional: Vec<Value> = registers.values().cloned().collect();
+    assert_eq!(positional[0], "recorded");
     assert_eq!(original["seen_states"], json!({"kind":"not_tracked"}));
     for (key, value) in [
-        ("registers", json!(["recorded", [[7, -9], [11, 42]]])),
+        ("registers", json!(positional)),
         ("seen_states", json!(["not_tracked"])),
     ] {
         let mut bad = original.clone();

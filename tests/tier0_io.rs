@@ -715,16 +715,10 @@ Inv == (x = 0 /\ TLCGet(1) = 4) \/ (x = 1 /\ TLCGet(1) = 5)
     for backend in crate::harness::active_backends(&["auto", "jit", "rustc"]) {
         let out = check(d, "Main", &[], &["--cpu-backend", backend, "--json"]);
         let v = json(&out);
-        if backend == "auto" {
-            assert_eq!(out.status.code(), Some(0), "{v}");
-            assert_eq!(v["cpu_backend"], "interp");
-            assert_eq!(v["stats"]["distinct"], 1);
-            assert_eq!(v["stats"]["generated"], 3);
-        } else {
-            assert_eq!(out.status.code(), Some(1), "{v}");
-            assert_eq!(v["result"], "stopped");
-            assert_eq!(v["error"]["reason"], "unsupported");
-            assert!(v["stats"].is_null());
-        }
+        let engine = if backend == "auto" { "jit" } else { backend };
+        assert_eq!(out.status.code(), Some(0), "{v}");
+        assert_eq!(v["cpu_backend"], engine, "{v}");
+        assert_eq!(v["stats"]["distinct"], 1, "{v}");
+        assert_eq!(v["stats"]["generated"], 3, "{v}");
     }
 }

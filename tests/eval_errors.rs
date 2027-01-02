@@ -173,8 +173,7 @@ fn an_assert_is_one_wherever_tlc_evaluates_it() {
     let tlc = |f: &str| format!("tests/specs/tlc/{f}");
     for (spec, cfg, flags, kind) in [
         ("PrunedAssert.tla", None, &[][..], "action_property_assert"),
-        // a simulation checks the step to the pruned successor as the search does, and only the
-        // interpreter walks one with a property
+        // a simulation checks the step to the pruned successor as the search does
         (
             "PrunedAssert.tla",
             None,
@@ -202,13 +201,6 @@ fn an_assert_is_one_wherever_tlc_evaluates_it() {
             let out = run(&args);
             let v = json(&out);
             let simulated = flags.contains(&"--simulate");
-            if simulated && matches!(backend, "jit" | "rustc") {
-                assert_eq!(out.status.code(), Some(1), "{args:?}: {v}");
-                assert_eq!(v["result"], "stopped", "{args:?}: {v}");
-                assert_eq!(v["error"]["reason"], "unsupported", "{args:?}: {v}");
-                assert_eq!(v["trace"], Value::Null, "{args:?}: {v}");
-                continue;
-            }
             assert_eq!(
                 out.status.code(),
                 Some(if simulated { 13 } else { 14 }),
@@ -231,21 +223,19 @@ fn an_error_a_constraint_may_raise_is_tier_0s() {
     #[derive(Clone, Copy, PartialEq)]
     enum Raiser {
         Constraint,
-        /// A constraint whose operators only the interpreter runs
-        InterpretedConstraint,
         Next,
     }
     /// A spec, its cfg, the Assert's second argument, TLC's trace of x and what raised the error
     type Case<'a> = (&'a str, Option<&'a str>, &'a str, &'a [i64], Raiser);
     let tlc = |f: &str| format!("tests/specs/tlc/{f}");
     let cases: [Case; 4] = [
-        // an Assert in a CONSTRAINT that runs TLC's operators as the CPU explores
+        // an Assert in a CONSTRAINT that prints and sets registers as the CPU explores
         (
             "RuntimeAssert.tla",
             None,
             "state check",
             &[0, 1],
-            Raiser::InterpretedConstraint,
+            Raiser::Constraint,
         ),
         (
             "ConstraintAssert.tla",
@@ -303,13 +293,6 @@ fn an_error_a_constraint_may_raise_is_tier_0s() {
             let args = [&args[..], &["--cpu-backend", backend]].concat();
             let out = run(&args);
             let v = json(&out);
-            if raiser == Raiser::InterpretedConstraint {
-                assert_eq!(out.status.code(), Some(1), "{args:?}: {v}");
-                assert_eq!(v["result"], "stopped", "{args:?}: {v}");
-                assert_eq!(v["error"]["reason"], "unsupported", "{args:?}: {v}");
-                assert_eq!(v["trace"], Value::Null, "{args:?}: {v}");
-                continue;
-            }
             expect(&args, &out, &v, message, trace, pruned);
             assert_eq!(v["cpu_backend"], backend, "{args:?}: {v}");
         }
@@ -322,16 +305,7 @@ fn an_error_a_constraint_may_raise_is_tier_0s() {
         let v = json(&out);
         expect(&args, &out, &v, message, trace, pruned);
         assert_eq!(v["cpu_backend"], "interp", "{args:?}: {v}");
-        let how = v["tier0"]["outcome"].as_str();
-        match raiser {
-            Raiser::Constraint | Raiser::Next => {
-                assert_eq!(how, Some("checked"), "{args:?}: {v}");
-            }
-            // the compiler's refusal can arrive before or after the interpreter's answer
-            Raiser::InterpretedConstraint => {
-                assert!(matches!(how, Some("checked" | "fallback")), "{args:?}: {v}");
-            }
-        }
+        assert_eq!(v["tier0"]["outcome"], "checked", "{args:?}: {v}");
     }
 }
 

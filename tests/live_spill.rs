@@ -491,38 +491,24 @@ fn a_compact_search_spills_its_graph_where_the_user_says() {
 }
 
 /// A state the spilled map moved to a run is still known, so the cycle back to x = 0 closes on
-/// the state the search found first. No compiled search reads a level, which an invariant that
-/// held only on a new state would need, so that check stops with no answer
+/// the state the search found first, whether or not an invariant reads the level it was found at
 #[test]
 fn an_ordered_search_knows_states_in_spilled_runs() {
     let dir = fresh_dir("ordered");
     let d = dir.to_str().expect("utf-8 path");
-    let level = ("LiveRuntimeReturn", "LiveRuntimeReturn");
-    let known = ("LiveRuntimeReturn", "LiveRuntimeReturnTyped");
     for backend in crate::harness::active_backends(&["jit", "rustc"]) {
-        let on = |(spec, cfg): (&str, &str)| {
-            let (spec, cfg) = (
-                format!("specs/regress/{spec}.tla"),
-                format!("specs/regress/{cfg}.cfg"),
+        for cfg in ["LiveRuntimeReturn", "LiveRuntimeReturnTyped"] {
+            let out = check(
+                "specs/regress/LiveRuntimeReturn.tla",
+                &format!("specs/regress/{cfg}.cfg"),
+                &["--cpu-backend", backend, "--spill", d, "--spill-ram", "0"],
             );
-            let args = ["--cpu-backend", backend, "--spill", d, "--spill-ram", "0"];
-            check(&spec, &cfg, &args)
-        };
-        let out = on(level);
-        let v = json(&out);
-        assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
-        assert_eq!(v["result"], "stopped", "{backend}: {v}");
-        assert_eq!(v["error"]["reason"], "unsupported", "{backend}: {v}");
-        assert!(v["stats"].is_null(), "{backend}: {v}");
-
-        let out = on(known);
-        let v = json(&out);
-        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
-        assert_eq!(counts(&v), (101, 102, 101), "{backend}: {v}");
-        assert_eq!(
-            v["runner"]["extra"]["liveness"]["spilled"], true,
-            "{backend}: {v}"
-        );
+            let v = json(&out);
+            let at = format!("{cfg} {backend}: {v}");
+            assert_eq!(out.status.code(), Some(0), "{at}");
+            assert_eq!(counts(&v), (101, 102, 101), "{at}");
+            assert_eq!(v["runner"]["extra"]["liveness"]["spilled"], true, "{at}");
+        }
     }
     assert_eq!(left_in(&dir), Vec::<String>::new());
 }

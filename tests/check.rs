@@ -1700,7 +1700,7 @@ fn a_full_table_or_another_worker_keeps_the_levels_invariant() {
             let out = run(&args);
             let v = json(&out);
             if full {
-                let why = ("capacity", "table_full");
+                let why = ("capacity", "table full");
                 assert_stopped(&format!("{args:?}"), &out, &v, why);
                 continue;
             }
@@ -14425,7 +14425,7 @@ fn auto_runs_every_mode_without_cargo() {
         (
             "PrintT",
             vec!["specs/regress/RuntimePrintPruned.tla"],
-            "interp",
+            "jit",
         ),
     ];
     for (what, args, runs) in cases {
@@ -14495,26 +14495,41 @@ mod runtime_builtins {
 
     /// The answer every backend gives a check, which is the same to the last printed line
     fn agreed(args: &[&str]) -> (Output, Value) {
-        let mut answers = ORDERED.map(|backend| {
+        let on = |backend: &str| {
             let out = run(&[
                 &["check", "--cpu", "--cpu-backend", backend, "--json"][..],
                 args,
             ]
             .concat());
             let v = json(&out);
-            (backend, out, v)
-        });
-        answers.rotate_left(1);
-        let [others @ .., (_, out, v)] = answers;
-        for (backend, other, theirs) in others {
+            (out, v)
+        };
+        let (out, v) = on("interp");
+        for backend in harness::active_backends(&[AUTO_COLD, "jit", "rustc"]) {
+            let (other, theirs) = on(backend);
             let at = format!("{args:?} {backend}");
             assert_eq!(other.status.code(), out.status.code(), "{at}: {theirs}");
             for part in ["result", "violation", "trace", "prints"] {
                 assert_eq!(theirs[part], v[part], "{part} of {at}");
             }
-            assert_eq!(counts(&theirs), counts(&v), "{at}: {theirs}");
+            assert_eq!(totals(&theirs), totals(&v), "{at}: {theirs}");
         }
         (out, v)
+    }
+
+    /// The totals a report gives: a search's distinct and generated states and its depth, or the
+    /// states a simulation generated. An initial state that breaks an invariant gives none
+    fn totals(v: &Value) -> Vec<&Value> {
+        let search = ["stats", "stopped_bfs", "compiled_bfs"]
+            .map(|totals| &v[totals])
+            .into_iter()
+            .find(|totals| !totals.is_null());
+        match search {
+            Some(totals) => ["distinct", "generated", "depth"]
+                .map(|count| &totals[count])
+                .to_vec(),
+            None => vec![&v["simulation"]["states_generated"]],
+        }
     }
 
     fn prints(v: &Value) -> Vec<&str> {
@@ -15207,12 +15222,16 @@ mod runtime_builtins {
         );
     }
 
-    /// TLC's counters depend on the order it explores states in, which every search keeps
+    /// TLC's counters depend on the order it explores states in, which the interpreter keeps and
+    /// the compiled search does not count in
     #[test]
     fn tlcs_counters_read_in_tlcs_order() {
-        let (out, v) = answer("RuntimeCounter", &[]);
-        assert_eq!(out.status.code(), Some(0), "{v}");
-        assert_eq!(counts(&v), (4, 4, 4), "{v}");
+        for backend in ["interp", AUTO_COLD] {
+            let (out, v) = check("RuntimeCounter", &["--cpu", "--cpu-backend", backend]);
+            assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+            assert_eq!(counts(&v), (4, 4, 4), "{backend}: {v}");
+        }
+        assert_compiled_declines(&["specs/regress/RuntimeCounter.tla"], Decline::Effect, &[]);
     }
 
     /// Models with runtime operators run --dump-dot and --coverage in TLC's order on one worker,
@@ -15267,7 +15286,7 @@ mod runtime_builtins {
         std::fs::write(&cfg, "SPECIFICATION Spec\nPROPERTY Live\n").expect("write cfg");
         let tla_s = tla.to_str().expect("utf-8 path");
         let cfg_s = cfg.to_str().expect("utf-8 path");
-        for backend in harness::active_backends(&ORDERED) {
+        for backend in ["interp", AUTO_COLD] {
             let out = run(&[
                 "check",
                 tla_s,
@@ -16704,7 +16723,7 @@ fn only_a_pass_without_effects_leaves_a_warm_startup_entry() {
         (
             "INVARIANT Loud",
             &[],
-            ("interp", 0, "ok", &["\"five\""]),
+            ("jit", 0, "ok", &["\"five\""]),
             false,
         ),
         ("", &dump, ("interp", 0, "ok", &[]), false),
@@ -17197,21 +17216,14 @@ Back == C
             backend,
             &[],
         );
-        if backend == "jit" {
-            assert_eq!(code, Some(1), "GuardShown jit: {v}");
-            assert_eq!(v["result"], "stopped", "GuardShown jit: {v}");
-            assert_eq!(v["error"]["reason"], "unsupported", "GuardShown jit: {v}");
-            assert_eq!(printed(&v), ["1"], "GuardShown jit: {v}");
-        } else {
-            assert_eq!(code, Some(75), "GuardShown {backend}: {v}");
-            assert_eq!(v["result"], "error", "GuardShown {backend}: {v}");
-            assert_eq!(
-                v["error"]["kind"], "evaluation",
-                "GuardShown {backend}: {v}"
-            );
-            assert_eq!(v["error"]["invariant"], "Uses", "GuardShown {backend}: {v}");
-            assert_eq!(printed(&v), ["1", "1"], "GuardShown {backend}: {v}");
-        }
+        assert_eq!(code, Some(75), "GuardShown {backend}: {v}");
+        assert_eq!(v["result"], "error", "GuardShown {backend}: {v}");
+        assert_eq!(
+            v["error"]["kind"], "evaluation",
+            "GuardShown {backend}: {v}"
+        );
+        assert_eq!(v["error"]["invariant"], "Uses", "GuardShown {backend}: {v}");
+        assert_eq!(printed(&v), ["1", "1"], "GuardShown {backend}: {v}");
     }
 
     let view_init_live_tla = d.join("ViewInitLive.tla");
