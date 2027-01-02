@@ -313,6 +313,9 @@ pub(super) fn walk<'a>(
         return Err(invalid());
     }
     start_behaviors(m);
+    if let Some(registers) = witness.and_then(|w| w.registers.as_ref()) {
+        m.registers.values.borrow_mut().clone_from(registers);
+    }
     if init_states.is_empty() {
         return Err(Stop::Unsupported(
             "no initial state satisfies Init and the CONSTRAINT, so --simulate has no behavior to walk".into(),

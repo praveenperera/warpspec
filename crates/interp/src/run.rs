@@ -108,7 +108,7 @@ use warpspec_value::canon::{CanonValue, MadeStrings};
 use crate::capability::{RunGrant, host_of};
 use crate::check::PrintLog;
 use crate::check::{
-    BoundEvidence, ClaimedRow, Ending, Finalizing, Found, Limits, Lookups, Report, SearchInput,
+    BoundEvidence, ClaimedRow, Ending, Finalizing, Found, Limits, Lookups, Report, SearchInput, SearchedEffects,
     SeenInput, StateWords, Stop, TraceRequest, UnderSymmetry, Verdict, WireReplay, after_startup,
     conclude, settle_result, stop,
 };
@@ -568,18 +568,21 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         Ok(request)
     }
 
-    /// Verify the runner's counts and decoded counterexample on this startup before finalizing
+    /// Verify the runner's counts and decoded counterexample on this startup before finalizing.
+    /// Accepting the claim makes what the walks did, none where the model does nothing, and
+    /// nothing else makes it
     pub fn accept_walk(
         self,
         input: &BoundInput<'run, '_>,
         model: &dyn PackedModel,
         init_generated: u64,
         claim: claim::ExitClaim,
+        done: Option<(CompiledRegisters<'run>, ProposedEffects)>,
     ) -> Result<FinalReport, Stop> {
         if claim.request() != &self.walk_request(input, model)?
             || !model.matches_slots(&claim)
             || self.writes_behavior_files()
-            || self.needs_tlc_runtime()
+            || self.transcript_needs_interpreter()
         {
             return Err(self.rejected());
         }
@@ -590,7 +593,11 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             return Err(self.rejected());
         }
         let value = self.decoder(input, model.made_strings());
-        let evidence = crate::simulate::Evidence::decode(exit, |words| {
+        let done = match done {
+            Some((registers, effects)) => self.decode_effects(registers, effects, false, value)?,
+            None => SearchedEffects::default(),
+        };
+        let evidence = crate::simulate::Evidence::decode(exit, done, |words| {
             let row = model
                 .decode(&input.input.startup.tree, words)
                 .map_err(|_| self.rejected())?;
@@ -933,10 +940,10 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                     .check_pass(&self.m, &self.phase.started.props)
                     .map_err(|f| after_startup(&self.m, stop(f)))?;
                 self.m
-                    .print_proposed(lookups.prints.past_init())
+                    .print_proposed(lookups.done.prints.past_init())
                     .map_err(|f| after_startup(&self.m, stop(f)))?;
                 let mut stats = stats.install(&self.m);
-                if let Some(regs) = lookups.registers {
+                if let Some(regs) = lookups.done.registers {
                     *self.m.registers.values.borrow_mut() = regs;
                 }
                 if let SeenInput::Supplied(seen) = lookups.seen {
@@ -1272,6 +1279,43 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
         counts_witness: bool,
         value: impl Fn(&CanonValue) -> Result<Value, Stop> + Copy,
     ) -> Result<Lookups, Stop> {
+        let done = self.decode_effects(registers, effects, counts_witness, value)?;
+        if !matches!(seen, CompiledSeenStates::Unused(_))
+            && (self.prog.plan.view.is_some() || self.prog.plan.symmetry.is_some())
+        {
+            return Err(self.rejected());
+        }
+        let seen = match seen {
+            CompiledSeenStates::Unused(_) => SeenInput::Unused,
+            CompiledSeenStates::Supplied(states) => {
+                let mut decoded = RunSeenStates {
+                    brand: PhantomData,
+                    states: HashSet::with_capacity(states.len()),
+                };
+                for row in states {
+                    if row.len() != self.prog.hir.vars.len()
+                        || !decoded
+                            .states
+                            .insert(row.iter().map(value).collect::<Result<Vec<_>, _>>()?)
+                    {
+                        return Err(self.rejected());
+                    }
+                }
+                SeenInput::Supplied(decoded.states)
+            }
+        };
+        Ok(Lookups { done, seen })
+    }
+
+    /// What a compiled search printed and set, over the registers startup left. `counts_witness`
+    /// says that it counted a `_POSSIBLE` predicate
+    fn decode_effects(
+        &self,
+        registers: CompiledRegisters<'run>,
+        effects: ProposedEffects,
+        counts_witness: bool,
+        value: impl Fn(&CanonValue) -> Result<Value, Stop> + Copy,
+    ) -> Result<SearchedEffects, Stop> {
         let ProposedEffects {
             registers: written,
             prints,
@@ -1331,30 +1375,6 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
             })
             .collect();
         let registers = registers.map(|startup| over(&startup, written));
-        if !matches!(seen, CompiledSeenStates::Unused(_))
-            && (self.prog.plan.view.is_some() || self.prog.plan.symmetry.is_some())
-        {
-            return Err(self.rejected());
-        }
-        let seen = match seen {
-            CompiledSeenStates::Unused(_) => SeenInput::Unused,
-            CompiledSeenStates::Supplied(states) => {
-                let mut decoded = RunSeenStates {
-                    brand: PhantomData,
-                    states: HashSet::with_capacity(states.len()),
-                };
-                for row in states {
-                    if row.len() != self.prog.hir.vars.len()
-                        || !decoded
-                            .states
-                            .insert(row.iter().map(value).collect::<Result<Vec<_>, _>>()?)
-                    {
-                        return Err(self.rejected());
-                    }
-                }
-                SeenInput::Supplied(decoded.states)
-            }
-        };
         let impure = crate::par::search_uses_impure(&self.m);
         if !impure && !prints.is_empty() {
             return Err(self.rejected());
@@ -1374,11 +1394,10 @@ impl<'run, C: RunGrant> ReferenceMachine<'run, Ready<'run>, C> {
                 return Err(self.rejected());
             }
         }
-        Ok(Lookups {
+        Ok(SearchedEffects {
             registers,
             prints,
             rows,
-            seen,
         })
     }
 }

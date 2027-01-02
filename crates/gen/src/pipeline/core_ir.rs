@@ -52,6 +52,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::ControlFlow;
 use std::rc::Rc;
 
+use warpspec_lir::ir::CheckUses;
 use warpspec_sema::hir::{ExprId, VarId};
 use warpspec_sema::startup::{ActionArgs, CapturedScope, Compound, StartupRegister, TemporalTest};
 use warpspec_value::ResourceStop;
@@ -1490,6 +1491,34 @@ pub(super) fn action_needs_runtime(a: &Action) -> bool {
 pub(super) fn block_needs_runtime(block: &Block) -> bool {
     let mut found = false;
     each_block_stmt(block, &mut |s| found |= calls_runtime(s));
+    found
+}
+
+/// Which checks of a state print, or read or write a TLC register
+pub(super) fn checks_with_effects(p: &CoreProgram) -> CheckUses {
+    struct Judges<'f>(&'f mut dyn FnMut(&Stmt));
+    impl<'a> Visit<'a> for Judges<'_> {
+        fn judge(&mut self, j: &'a Judge) {
+            each_judge_stmt(j, self.0);
+        }
+    }
+    let shared = |s: &Stmt| {
+        matches!(
+            s,
+            Stmt::Effect { .. }
+                | Stmt::Let {
+                    def: Def::ReadRegister { .. } | Def::RegisterSet { .. },
+                    ..
+                }
+        )
+    };
+    let mut found = CheckUses::default();
+    for slot in &p.next {
+        Judges(&mut |s| found.constraints |= shared(s)).action(&slot.body);
+    }
+    for inv in &p.invariants {
+        each_block_stmt(&inv.body, &mut |s| found.invariants |= shared(s));
+    }
     found
 }
 

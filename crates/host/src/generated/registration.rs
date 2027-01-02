@@ -532,23 +532,24 @@ macro_rules! __runtime_meta {
             prints: $name::RT_PRINTS,
             recovery: {
                 #[allow(dead_code)]
-                const RT_RECOVERY: Option<(usize, bool, &[u32])> = None;
+                const RT_RECOVERY: Option<(usize, bool, &[u32], (bool, bool))> = None;
                 {
                     #[allow(unused_imports)]
                     use $name::*;
                     match RT_RECOVERY {
-                        Some((seeds, init_reads, through)) => Some($crate::rt::RecoveryEffects {
+                        Some((seeds, init_reads, through, (constraints, invariants))) => Some($crate::rt::RecoveryEffects {
                             seeds,
                             init_reads,
                             through,
+                            checks: $crate::rt::CheckUses { constraints, invariants },
                             revisits: {
                                 #[allow(dead_code)]
-                                const RT_REVISITS: Option<(bool, &[i64], &[$crate::rt::Tableau])> = None;
+                                const RT_REVISITS: Option<(&[i64], &[$crate::rt::Tableau])> = None;
                                 {
                                     #[allow(unused_imports)]
                                     use $name::*;
                                     match RT_REVISITS {
-                                        Some((invariants, counters, tableaux)) => Some($crate::rt::Revisits { invariants, counters, tableaux }),
+                                        Some((counters, tableaux)) => Some($crate::rt::Revisits { counters, tableaux }),
                                         None => None,
                                     }
                                 }

@@ -115,6 +115,11 @@ impl Machine<'_> {
         EffectScope::enter(&self.effects, Effects::Deferred(why))
     }
 
+    /// Runs the steps of a compiled search again to confirm its claim
+    pub(crate) fn rehearse_effects(&self) -> EffectScope<'_> {
+        EffectScope::enter(&self.effects, Effects::Rehearsed)
+    }
+
     /// Runs effects again inside a phase that defers them
     pub(crate) fn run_effects(&self) -> EffectScope<'_> {
         EffectScope::enter(&self.effects, Effects::Run)

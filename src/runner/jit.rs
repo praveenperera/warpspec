@@ -881,6 +881,7 @@ impl Tables {
             Some(rt) => {
                 let recovery_through = h.u32s(rt.recovery.as_ref().map_or(&[], |r| &r.through));
                 let revisits = rt.recovery.as_ref().and_then(|r| r.revisits.as_ref());
+                let checks = (rt.recovery.as_ref()).map_or_else(Default::default, |r| r.checks);
                 let tableaux: Vec<TableauAbi> = revisits
                     .map_or(&[][..], |r| &r.tableaux)
                     .iter()
@@ -916,7 +917,8 @@ impl Tables {
                     seeds: rt.recovery.as_ref().map_or(0, |r| r.seeds),
                     init_reads: rt.recovery.as_ref().is_some_and(|r| r.init_reads),
                     recovery_through,
-                    revisits_invariants: revisits.is_some_and(|r| r.invariants),
+                    constraint_effects: checks.constraints,
+                    invariant_effects: checks.invariants,
                     revisits_counters,
                     n_revisits_counters,
                     revisits_tableaux,

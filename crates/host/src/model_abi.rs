@@ -534,12 +534,15 @@ pub struct ModelRuntime {
     pub seeds: usize,
     /// Inclusive Next effect boundary by slot, empty for an effect-free Next
     pub recovery_through: U32Slice,
-    /// Whether an invariant calls the runtime, and the tableaux that decide which
-    /// states TLC's temporal checks expand again, none where doing so shows nothing
-    pub revisits_invariants: bool,
+    /// A CONSTRAINT or an ACTION_CONSTRAINT prints, or reads or writes a register
+    pub constraint_effects: bool,
+    /// An invariant does
+    pub invariant_effects: bool,
     /// Registers used only as counters
     pub revisits_counters: *const i64,
     pub n_revisits_counters: usize,
+    /// The tableaux that decide which states TLC's temporal checks expand again, none where
+    /// doing so shows nothing
     pub revisits_tableaux: *const TableauAbi,
     pub n_revisits_tableaux: usize,
 }
@@ -1122,7 +1125,6 @@ unsafe fn parse_revisits(r: &ModelRuntime, atoms: usize) -> Result<Option<crate:
         parsed.push((t.init, t.safety, Vec::leak(of)));
     }
     Ok(Some(crate::rt::Revisits {
-        invariants: r.revisits_invariants,
         counters: Vec::leak(counters.to_vec()),
         tableaux: Vec::leak(parsed),
     }))
@@ -1262,7 +1264,7 @@ unsafe fn parse_checked(
             // SAFETY: the versioned runtime table owns the slice for the library lifetime
             let cuts = unsafe { items(cuts.ptr, cuts.len, "recovery_through")? };
             ensure!(cuts.is_sorted() && cuts.windows(2).zip(ids.windows(2)).all(|(c, a)| a[0] != a[1] || c[0] == c[1]), "inconsistent TLC action effect boundaries");
-            Some(crate::rt::RecoveryEffects { seeds: r.seeds, init_reads: r.init_reads, through: Vec::leak(cuts.to_vec()), revisits: unsafe { parse_revisits(&r, live.state_atoms)? } })
+            Some(crate::rt::RecoveryEffects { seeds: r.seeds, init_reads: r.init_reads, through: Vec::leak(cuts.to_vec()), checks: crate::rt::CheckUses { constraints: r.constraint_effects, invariants: r.invariant_effects }, revisits: unsafe { parse_revisits(&r, live.state_atoms)? } })
         } else { None };
         Some((start, crate::rt::RuntimeMeta { one_worker: r.one_worker, prints: r.prints, recovery, start: dynamic_start }))
     };
@@ -3568,7 +3570,7 @@ mod tests {
         unsafe extern "C" fn noop_rt_start(_: *mut c_void) {}
         let with_runtime = |version: u32| {
             let vt = Bridge::<P>::vtable(true).cast_mut();
-            let rt = Box::leak(Box::new(ModelRuntime { install: Some(noop_rt_install), start: Some(noop_rt_start), one_worker: false, prints: true, recovery_known: false, init_reads: false, seeds: 0, recovery_through: u32s(&[]), revisits_invariants: false, revisits_counters: std::ptr::null(), n_revisits_counters: 0, revisits_tableaux: std::ptr::null(), n_revisits_tableaux: 0 }));
+            let rt = Box::leak(Box::new(ModelRuntime { install: Some(noop_rt_install), start: Some(noop_rt_start), one_worker: false, prints: true, recovery_known: false, init_reads: false, seeds: 0, recovery_through: u32s(&[]), constraint_effects: false, invariant_effects: false, revisits_counters: std::ptr::null(), n_revisits_counters: 0, revisits_tableaux: std::ptr::null(), n_revisits_tableaux: 0 }));
             unsafe {
                 (*vt).abi_version = version;
                 (*vt).runtime = rt;

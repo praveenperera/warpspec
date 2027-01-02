@@ -103,6 +103,11 @@ impl Ahead {
         self.waiting.pop_front().unwrap_or_default().lines
     }
 
+    /// Whether the checks of the last successor built did anything
+    pub(super) fn last_checked(&self) -> bool {
+        self.waiting.back().is_some_and(|c| !(c.lines.is_empty() && c.read.is_empty() && c.wrote.is_empty()))
+    }
+
     /// What the checks of each successor the walk built printed, for a search that checks them
     /// as it likes
     pub(super) fn take_lines(&mut self) -> Vec<Vec<Line>> {

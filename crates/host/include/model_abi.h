@@ -254,11 +254,12 @@ typedef struct {
     bool init_reads;
     size_t seeds;
     ws_u32_slice recovery_through; /* one inclusive cut per slot, empty for pure Next */
-    /* whether an invariant calls the runtime, and the tableaux that decide which
-       states TLC's temporal checks expand again, none where doing so shows nothing */
-    bool revisits_invariants;
+    bool constraint_effects; /* a constraint prints, or reads or writes a register */
+    bool invariant_effects;  /* an invariant does */
     const int64_t *revisits_counters; /* registers used only as counters */
     size_t n_revisits_counters;
+    /* the tableaux that decide which states TLC's temporal checks expand again, none
+       where doing so shows nothing */
     const ws_tableau *revisits_tableaux;
     size_t n_revisits_tableaux;
 } ws_model_runtime;

@@ -274,17 +274,19 @@ pub(super) fn emit_meta_consts(
         if runner.is_some() {
             let recovery = match &meta.recovery {
                 Some(r) => format!(
-                    "Some(({}, {}, {}))",
+                    "Some(({}, {}, {}, ({}, {})))",
                     r.seeds,
                     r.init_reads,
-                    nums(&r.through)
+                    nums(&r.through),
+                    r.checks.constraints,
+                    r.checks.invariants
                 ),
                 None => "None".into(),
             };
             put(
                 "RT_RECOVERY",
                 "Effects evaluated again when TLC recovers a behavior",
-                "Option<(usize, bool, &[u32])>",
+                "Option<(usize, bool, &[u32], (bool, bool))>",
                 recovery,
             );
             if let Some(r) = meta.recovery.as_ref().and_then(|r| r.revisits.as_ref()) {
@@ -300,10 +302,9 @@ pub(super) fn emit_meta_consts(
                 put(
                     "RT_REVISITS",
                     "What decides which states TLC's temporal checks expand again",
-                    "Option<(bool, &[i64], &[(usize, bool, &[(&[u32], bool, &[u32], bool)])])>",
+                    "Option<(&[i64], &[(usize, bool, &[(&[u32], bool, &[u32], bool)])])>",
                     format!(
-                        "Some(({}, &{:?}, &[{}]))",
-                        r.invariants,
+                        "Some((&{:?}, &[{}]))",
                         r.counters,
                         tableaux.join(", ")
                     ),

@@ -55,16 +55,23 @@ pub struct RecoveryEffects {
     pub init_reads: bool,
     /// Last effect number through each action, ALL_NUMBERED_EFFECTS for all, empty for pure Next
     pub through: &'static [u32],
+    pub checks: CheckUses,
     /// What decides the states TLC expands again during the search, none where doing so shows
     /// nothing
     pub revisits: Option<Revisits>,
 }
 
+/// Which checks of a state print, or read or write a register
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CheckUses {
+    /// A CONSTRAINT or an ACTION_CONSTRAINT
+    pub constraints: bool,
+    pub invariants: bool,
+}
+
 /// What decides which expanded states TLC's temporal checks expand again
 #[derive(Clone, Copy, Debug)]
 pub struct Revisits {
-    /// Whether an invariant calls the runtime
-    pub invariants: bool,
     /// Registers used only as counters, whose bumps give one value in every order
     pub counters: &'static [i64],
     /// One for each of TLC's liveness solutions that has a tableau, in evaluation order
@@ -141,8 +148,31 @@ enum ActionReplay {
     #[default]
     Search,
     Through(u32),
-    /// A depth-first search generates one action's successors: what a later action does waits
-    Generating(u32),
+    /// The search generates one action's successors: what the others do waits for their own walk
+    Generating(ActionCut),
+}
+
+/// The numbers one of TLC's actions gives its effects: those past `after`, up to `last`, which
+/// is [`ALL_NUMBERED_EFFECTS`](warpspec_abi::trace_recovery::ALL_NUMBERED_EFFECTS) for the last
+/// action that has any
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ActionCut {
+    pub(crate) after: u32,
+    pub(crate) last: u32,
+}
+
+impl ActionCut {
+    /// Every effect of Next
+    pub(crate) const ALL: Self = Self { after: 0, last: warpspec_abi::trace_recovery::ALL_NUMBERED_EFFECTS };
+
+    /// The effects of an action and of those before it, which did theirs already
+    pub(crate) fn through(last: u32) -> Self {
+        Self { after: 0, last }
+    }
+
+    fn holds(self, fx: u64) -> bool {
+        fx > u64::from(self.after) && (self.last == Self::ALL.last || fx <= u64::from(self.last))
+    }
 }
 
 /// What a model names an effect or a read by: its number, and its place among the iterations of
@@ -284,6 +314,8 @@ struct Thread {
     authority: Authority,
     /// Whether an evaluation under [`Authority::Reader`] needed what only the owner may do
     refused: bool,
+    /// Whether one read a register
+    read_lent: bool,
     mute: Mute,
     /// Effects so far, which a walk compares around a state's expansion
     effects: u64,
@@ -448,6 +480,11 @@ pub(crate) fn refused() -> bool {
     thread(|t| std::mem::take(&mut t.refused))
 }
 
+/// Whether an evaluation since the last call read a register [`Readings::lend`] lent it
+pub(crate) fn read_lent() -> bool {
+    thread(|t| std::mem::take(&mut t.read_lent))
+}
+
 struct Restore(Thread);
 
 impl Drop for Restore {
@@ -543,9 +580,9 @@ pub(crate) fn depth_first<T>(expand: impl FnOnce() -> T) -> T {
     expand()
 }
 
-/// `walk` over a state's successors, doing the effects of the action whose last is numbered
-/// `cut` and of those before it, while a later action's wait for its own walk
-pub(crate) fn through_action<T>(cut: u32, walk: impl FnOnce() -> T) -> T {
+/// `walk` over a state's successors, doing the effects `cut` holds, while every other action's
+/// wait for its own walk
+pub(crate) fn through_action<T>(cut: ActionCut, walk: impl FnOnce() -> T) -> T {
     struct Done;
     impl Drop for Done {
         fn drop(&mut self) {
@@ -589,7 +626,13 @@ pub(crate) fn checking<T>(check: impl FnOnce() -> T) -> T {
     check()
 }
 
-/// The depth-first search checks the next successor it generated
+/// Whether what the checks of the last successor the walk built did shows: a print, or a register
+/// read or written
+pub(crate) fn last_checked() -> bool {
+    ahead(|ahead, _| ahead.last_checked())
+}
+
+/// The search checks the next successor it generated
 pub(crate) fn check_next() {
     let lines = ahead(|ahead, _| ahead.check_next());
     if !lines.is_empty() {
@@ -599,7 +642,7 @@ pub(crate) fn check_next() {
 
 /// `walk` over a state's successors, doing the effects of one action as [`through_action`] does,
 /// with what the checks of each successor it called [`generated`] printed instead of printing it
-pub(crate) fn generate<T>(cut: u32, walk: impl FnOnce() -> T) -> (T, Vec<Vec<Line>>) {
+pub(crate) fn generate<T>(cut: ActionCut, walk: impl FnOnce() -> T) -> (T, Vec<Vec<Line>>) {
     depth_first(|| {
         let walked = through_action(cut, walk);
         (walked, ahead(|ahead, _| ahead.take_lines()))
@@ -684,6 +727,7 @@ pub fn rehearse<T>(f: impl FnOnce() -> T) -> T {
             Authority::Owner(owner) => Authority::Owner(owner.rehearsal()),
         },
         refused: false,
+        read_lent: false,
         mute: Mute::Prints,
         effects: t.effects,
         level: t.level,
@@ -724,10 +768,9 @@ impl Thread {
         fx == 0 || self.done.insert(site)
     }
 
-    /// Whether `fx` belongs to an action after the one being generated
+    /// Whether `fx` belongs to another action than the one being generated
     fn waits(&self, fx: u64) -> bool {
-        matches!(self.cut, ActionReplay::Generating(cut)
-            if cut != warpspec_abi::trace_recovery::ALL_NUMBERED_EFFECTS && fx > u64::from(cut))
+        matches!(self.cut, ActionReplay::Generating(cut) if fx != 0 && !cut.holds(fx))
     }
 
     /// The search the effect at `site` belongs to where it happens now, which `happens` tells from
@@ -786,6 +829,8 @@ impl Thread {
             if let Some((used, _)) = &mut owner.watched {
                 used.read(fx == 0, i);
             }
+        } else {
+            self.read_lent = true;
         }
         self.current(i)
     }
@@ -1321,7 +1366,7 @@ mod tests {
     /// Next's prints `1`, `2` and `3`
     fn two_successors() {
         expand_begin();
-        through_action(3, || {
+        through_action(ActionCut::through(3), || {
             for n in 1..=2 {
                 print(n, n as i64);
                 print(0, 10 + n as i64);
@@ -1541,7 +1586,7 @@ mod tests {
         assert_eq!(saved.replay(walk), Some([0, 1, 2]));
         assert_eq!(saved.replay(|| reg_get(1, 3, 1)), None);
         // an action's recovery does its own iterations and no later action's
-        let effects = RecoveryEffects { seeds: 0, init_reads: false, through: &[2, 5], revisits: None };
+        let effects = RecoveryEffects { seeds: 0, init_reads: false, through: &[2, 5], checks: CheckUses::default(), revisits: None };
         assert!(effects.recover_action(0, 1, || {
             walk();
             reg_set(true, 4, 1, 1, 9);

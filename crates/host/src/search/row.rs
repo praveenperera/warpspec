@@ -507,7 +507,7 @@ impl<P: Spec> Expansion<'_, P> {
         for (last, action) in ids.iter().enumerate().filter(|&(i, id)| *id != warpspec_abi::NO_SLOT && ids.get(i + 1) != Some(id)) {
             let cut = *cuts.get(last).ok_or("missing effect evidence")?;
             let mut visited = 0u64;
-            let walked = crate::rt::through_action(cut, || walk(&mut |b| {
+            let walked = crate::rt::through_action(crate::rt::ActionCut::through(cut), || walk(&mut |b| {
                 visited = visited.saturating_add(u64::from(b.copies));
                 match ids.get(b.slot as usize) {
                     Some(id) if id != action => {
@@ -802,7 +802,7 @@ impl<P: Spec> Expansion<'_, P> {
 
 /// Validates the [`OrderedWalk`] returned by `ordered_builds` against `built`, the total copies
 /// passed to the visitor, rejecting missing, malformed, saturated (`u32::MAX`), or truncated walks
-pub(super) fn check_ordered_walk(walked: OrderedWalk, built: u64) -> std::result::Result<(), &'static str> {
+pub(crate) fn check_ordered_walk(walked: OrderedWalk, built: u64) -> std::result::Result<(), &'static str> {
     match walked {
         OrderedWalk::Missing => Err("missing original build evidence"),
         OrderedWalk::Malformed => Err("malformed original build evidence"),

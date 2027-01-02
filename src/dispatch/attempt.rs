@@ -1,4 +1,5 @@
 //! A CPU attempt owns its live interpreter until an engine commits to an answer.
+use super::effects::searched;
 use super::plan::tlc_flag;
 use super::policy::{
     AfterDecline, Policy, claim_decline, initial_only, interpret, interpret_only, lower_decline,
@@ -19,7 +20,6 @@ use crate::{
 use interp::{BoundInput, CompilerInput, StartupSnapshot};
 use report::{Decline, Fallback, FallbackKind, Route};
 use std::{sync::Arc, time::Instant};
-use warpspec_abi::wire::ProposedEffects;
 use warpspec_abi::wire::claim::{BfsExit, ExitClaim, SearchExit};
 use warpspec_gen::pipeline::{
     CompileOptions, DeclineReason,
@@ -27,7 +27,7 @@ use warpspec_gen::pipeline::{
 };
 use warpspec_host::{HostExit, Registers, SeenStates};
 use warpspec_interp::{
-    self as interp, CompiledRegisters, CompiledSeenStates, LiveEffects, PackedModel, ReadyRun, Stop,
+    self as interp, CompiledSeenStates, LiveEffects, PackedModel, ReadyRun, Stop,
 };
 
 type Outcome = Result<report::Completion, Stop>;
@@ -462,34 +462,9 @@ impl<'a, 'run> Attempt<'a, 'run> {
         if let Some((_, why)) = before_decode(ready, exec_model, self.policy.may_interpret()) {
             return self.decline(why);
         }
-        let effects = match registers {
-            Registers::Unchanged {} => ProposedEffects::default(),
-            Registers::Recorded(effects) => effects,
-            Registers::Unavailable {} => {
-                return Err(Stop::Fault(format!(
-                    "the {} runner answered without its registers",
-                    engine.name()
-                )));
-            }
-        };
-        let registers = match ready.prove_unused() {
-            Some(proof) => CompiledRegisters::Unused(proof),
-            None => {
-                let Ok(entries) = input
-                    .startup
-                    .registers
-                    .iter()
-                    .map(|(k, v)| v.clone().map(|v| (k.clone(), v)))
-                    .collect::<Result<Vec<_>, _>>()
-                else {
-                    let why = Fallback::new(
-                        FallbackKind::Unsupported,
-                        "noncanonical startup register".into(),
-                    );
-                    return self.decline(why);
-                };
-                CompiledRegisters::Supplied(entries)
-            }
+        let (registers, effects) = match searched(ready, input, registers, engine)? {
+            Ok(searched) => searched,
+            Err(why) => return self.decline(why),
         };
         let tree = &input.startup.tree;
         let seen = match (ready.prove_unused(), seen_states) {

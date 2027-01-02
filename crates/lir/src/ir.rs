@@ -1084,18 +1084,27 @@ pub struct RecoveryEffects {
     pub init_reads: bool,
     /// Last visible effect number through each slot's TLC action, empty for a pure Next
     pub through: Vec<u32>,
+    /// Which checks of a state print, or read or write a register
+    pub checks: CheckUses,
     /// What decides the states TLC expands again during the search, none where doing so shows
     /// nothing
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revisits: Option<Revisits>,
 }
 
+/// Which checks of a state print, or read or write a register. A walk runs the constraints of a
+/// successor, then the invariants of one they prune, which TLC does in another order where it
+/// walks at random and only in part where it expands a state again
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckUses {
+    /// A CONSTRAINT or an ACTION_CONSTRAINT
+    pub constraints: bool,
+    pub invariants: bool,
+}
+
 /// What decides which expanded states TLC's temporal checks expand again
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Revisits {
-    /// Whether an invariant prints, or uses a register or the level. TLC checks none on a state
-    /// it expands again, while a walk checks those of a successor it prunes
-    pub invariants: bool,
     /// Registers used only as counters, whose bumps give one value in every order
     pub counters: Vec<i64>,
     /// One for each of TLC's liveness solutions that has a tableau, in evaluation order

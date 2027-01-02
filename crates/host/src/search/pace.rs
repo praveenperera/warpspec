@@ -11,7 +11,7 @@ const FEW: usize = 64;
 /// The most rows walked in order before the workers are asked again
 const MOST_ALONE: usize = 4096;
 
-pub(super) struct Pace {
+pub(crate) struct Pace {
     /// Rows to walk in order before the workers are asked again
     alone: usize,
     /// How many that is the next time a row that follows an effect has one too
@@ -30,7 +30,7 @@ impl Default for Pace {
 
 impl Pace {
     /// Whether the workers settle the next rows
-    pub(super) fn together(&self) -> bool {
+    pub(crate) fn together(&self) -> bool {
         self.alone == 0
     }
 
@@ -40,7 +40,7 @@ impl Pace {
     }
 
     /// They settled `rows` rows
-    pub(super) fn settled(&mut self, rows: usize) {
+    pub(crate) fn settled(&mut self, rows: usize) {
         self.clean = self.clean.saturating_add(rows);
         if self.clean >= self.reach {
             self.reach = self.reach.saturating_mul(2);
@@ -48,7 +48,7 @@ impl Pace {
     }
 
     /// One row was walked in order, which had effects or not
-    pub(super) fn walked(&mut self, effects: bool) {
+    pub(crate) fn walked(&mut self, effects: bool) {
         self.alone = self.alone.saturating_sub(1);
         if !effects {
             self.clean = self.clean.saturating_add(1);

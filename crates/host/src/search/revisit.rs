@@ -123,7 +123,7 @@ impl Revisits {
         let last = |&(slot, &id): &(usize, &u32)| id != warpspec_abi::NO_SLOT && ids.get(slot + 1) != Some(&id);
         Some(Self {
             counters: revisits.counters,
-            invariants: revisits.invariants,
+            invariants: recovery.checks.invariants,
             graphs: revisits.tableaux.iter().map(graph).collect(),
             actions: ids
                 .iter()
@@ -340,7 +340,7 @@ impl<P: Spec> Expand for Expansion<'_, P> {
         let Action { id, cut } = self.actions[action];
         let ids = P::meta().tlc_action_ids;
         let (mut built, mut visited, mut failed) = (Vec::new(), 0u64, false);
-        let (walked, lines) = rt::generate(cut, || {
+        let (walked, lines) = rt::generate(rt::ActionCut::through(cut), || {
             P::ordered_builds(&s.state, &mut |b| {
                 visited = visited.saturating_add(u64::from(b.copies));
                 match ids.get(b.slot as usize) {

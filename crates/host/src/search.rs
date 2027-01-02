@@ -14,7 +14,7 @@ mod frontier;
 mod init;
 pub(crate) mod lineage;
 mod ordered;
-mod pace;
+pub(crate) mod pace;
 pub(crate) mod pool;
 mod revisit;
 mod roots;
@@ -302,7 +302,6 @@ fn begin<P: Spec>(
         return Ok(SearchExit::Simulate(SimulationExit { stats, end: WalkEnd::EmptyInit }));
     }
     if let Search::Simulate(w) | Search::Generate(w) = &request.search
-        && meta.runtime.is_none()
         && checked.action.is_empty()
         && meta.init_error.is_none()
         && meta.init_generated == P::init().len() as u64

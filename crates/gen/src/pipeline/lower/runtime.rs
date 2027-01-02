@@ -7,7 +7,7 @@ use warpspec_sema::startup::{CompilerInput, StartupRegister};
 use warpspec_value::canon::{CanonValue, Node, Reader, to_tlc_string};
 
 use super::super::core_ir::{
-    CoreProgram, Effect, InitAction, Stmt, action_needs_runtime, block_needs_runtime,
+    CoreProgram, Effect, InitAction, Stmt, action_needs_runtime, checks_with_effects,
     each_search_stmt, needs_runtime,
 };
 use super::super::types::DeclineReason;
@@ -129,6 +129,7 @@ pub(in crate::pipeline) fn runtime_plan(
             // the specializer declines an Init that reads a register when the run replays it
             init_reads: false,
             through,
+            checks: checks_with_effects(program),
             revisits: revisits(program, input),
         },
     }))
@@ -159,7 +160,6 @@ fn revisits(program: &CoreProgram, input: &CompilerInput<'_>) -> Option<Revisits
         })
         .collect();
     (!tableaux.is_empty()).then(|| Revisits {
-        invariants: (program.invariants.iter()).any(|inv| block_needs_runtime(&inv.body)),
         counters: schedule.counters.clone(),
         tableaux,
     })

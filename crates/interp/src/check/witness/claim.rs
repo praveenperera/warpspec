@@ -27,12 +27,19 @@ use crate::check::witness::words::{StateWords, replay_matches};
 use crate::check::witness::{RowStanding, WitnessMismatch, check};
 
 pub(crate) struct Lookups {
+    pub done: SearchedEffects,
+    pub seen: SeenInput,
+}
+
+/// What the claimed search did to TLC's shared state
+#[derive(Default)]
+pub(crate) struct SearchedEffects {
+    /// The registers it left, where a finalizer of the run may read one
     pub registers: Option<HashMap<crate::eval::Register, Value>>,
-    /// What the claimed search printed, which accepting its claim prints
+    /// What it printed, which accepting its claim prints
     pub prints: ProposedPrints,
     /// What each row of the claim's path started from, none where the search did not say
     pub rows: Vec<ClaimedRow>,
-    pub seen: SeenInput,
 }
 
 /// The registers a row of the claimed search started from
@@ -71,7 +78,7 @@ impl Lookups {
     }
 
     pub(super) fn verify(self, s: &Search<'_, '_, Claimed>) -> R<()> {
-        if let Some(regs) = &self.registers {
+        if let Some(regs) = &self.done.registers {
             check(*regs == *s.m.registers.values.borrow(), || {
                 WitnessMismatch::RegistersMismatch
             })?;
@@ -92,9 +99,9 @@ impl Lookups {
         // only a search that failed in Init printed nothing after it
         let init = matches!(s.evidence.0.terminal()?, Terminal::Init(_));
         let prints = if init {
-            self.prints
+            self.done.prints
         } else {
-            self.prints.past_init()
+            self.done.prints.past_init()
         };
         let _accepted = s.m.run_effects();
         s.m.print_proposed(prints)
@@ -505,7 +512,7 @@ impl WireReplay {
     /// registers depend on others cannot do without. None where they all start from the same
     pub(super) fn rows(&self, len: usize, written: bool) -> R<Option<Vec<ClaimedRow>>> {
         let mut pending = self.pending.borrow_mut();
-        let rows = pending.as_mut().map(|l| std::mem::take(&mut l.rows));
+        let rows = pending.as_mut().map(|l| std::mem::take(&mut l.done.rows));
         match rows {
             Some(rows) if !rows.is_empty() => {
                 check(rows.len() == len, || WitnessMismatch::ClaimedRowCount {

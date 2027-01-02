@@ -20,16 +20,58 @@ use warpspec_abi::effect_gate::{
     PendingWrite, ProcessPermit, RunEnding, RunHandle, SearchAuthority, SpeculativeRun,
     StartupHandle, StartupOutcome, WorldWritePermit,
 };
+use warpspec_abi::wire::ProposedEffects;
+use warpspec_host::Registers;
 use warpspec_interp::{
-    CommandRunner, EffectObserver, HeldUpdate, HeldWrite, LiveEffects, PendingWrites, ProbeAnswer,
-    ProcessGrant, StartupWrite,
+    CommandRunner, CompiledRegisters, EffectObserver, HeldUpdate, HeldWrite, LiveEffects,
+    PendingWrites, ProbeAnswer, ProcessGrant, ReadyRun, StartupWrite, Stop,
 };
+use warpspec_sema::startup::CompilerInput;
+
+use super::{Engine, Fallback, FallbackKind};
 
 use crate::atomic::{AtomicFile, Installed};
 use crate::runner::runtime::Probe;
 use crate::tlc::tool::UserOutput;
 
 warpspec_abi::effect_io!();
+
+/// What a compiled search proposes to have printed and set, for the machine that checks its claim,
+/// with the registers startup left where a finalizer may read one. A register of a kind the
+/// claim cannot carry declines
+pub(super) fn searched<'run>(
+    ready: &ReadyRun<'run, LiveEffects>,
+    input: &CompilerInput<'_>,
+    registers: Registers,
+    engine: Engine,
+) -> Result<Result<(CompiledRegisters<'run>, ProposedEffects), Fallback>, Stop> {
+    let effects = match registers {
+        Registers::Unchanged {} => ProposedEffects::default(),
+        Registers::Recorded(effects) => effects,
+        Registers::Unavailable {} => {
+            return Err(Stop::Fault(format!(
+                "the {} runner answered without its registers",
+                engine.name()
+            )));
+        }
+    };
+    let left = match ready.prove_unused() {
+        Some(proof) => CompiledRegisters::Unused(proof),
+        None => {
+            let Ok(entries) = (input.startup.registers.iter())
+                .map(|(k, v)| v.clone().map(|v| (k.clone(), v)))
+                .collect::<Result<Vec<_>, _>>()
+            else {
+                return Ok(Err(Fallback::new(
+                    FallbackKind::Unsupported,
+                    "noncanonical startup register".into(),
+                )));
+            };
+            CompiledRegisters::Supplied(entries)
+        }
+    };
+    Ok(Ok((left, effects)))
+}
 
 /// Who holds the check's one gate
 #[derive(Debug)]
