@@ -437,29 +437,23 @@ fn a_search_that_leaves_its_encoding_drops_its_lines() {
 #[test]
 fn text_that_depends_on_how_tlc_holds_a_value_is_refused() {
     let dir = tempfile::tempdir().expect("temp dir");
-    let record = "ToString of a record that TLC may hold, and write, as it was built";
-    let interval = "a print of a set that TLC may hold, and print, as an interval";
-    let large = "a print of a set so large that TLC may write it as an expression";
-    for (name, shown, lines, why) in [
+    for (name, shown, lines) in [
         (
             "Named",
             "ToString(LET v == [b |-> x, a |-> 1] IN v)",
             [r#""[b |-> 0, a |-> 1]""#, r#""[b |-> 1, a |-> 1]""#],
-            record,
         ),
         (
             "Compared",
             "ToString(LET v == [b |-> x, a |-> 1] IN IF v = r THEN v ELSE v)",
             [r#""[a |-> 1, b |-> 0]""#, r#""[a |-> 1, b |-> 1]""#],
-            record,
         ),
-        ("Domain", "DOMAIN <<x, 1>>", ["1..2"; 2], interval),
-        ("EmptyUnion", "{} \\cup (1..2)", ["1..2"; 2], interval),
+        ("Domain", "DOMAIN <<x, 1>>", ["1..2"; 2]),
+        ("EmptyUnion", "{} \\cup (1..2)", ["1..2"; 2]),
         (
             "Powerset",
             "SUBSET {1, 2, 3, 4, 5, 6, 7}",
             ["SUBSET {1, 2, 3, 4, 5, 6, 7}"; 2],
-            large,
         ),
     ] {
         let (tla, cfg) = write_spec(
@@ -482,9 +476,43 @@ fn text_that_depends_on_how_tlc_holds_a_value_is_refused() {
         let (code, v) = report(&mut warpspec(&arguments(&files, &["--cpu-backend", "jit"])));
         assert_eq!(code, Some(1), "{name}: {v}");
         assert_eq!(v["result"], "stopped", "{name}: {v}");
-        let message = v["error"]["message"].as_str().unwrap_or_default();
-        assert!(message.contains(why), "{name}: {v}");
+        assert_eq!(v["error"]["reason"], "unsettled", "{name}: {v}");
         assert_eq!(v["prints"], value!([]), "{name}: {v}");
+    }
+}
+
+/// TLC sorts a definition's record when it computes the definition at startup, and lists a union
+/// whatever its size. TLC 2026.12.27 prints these lines
+#[test]
+fn text_that_tlc_s_startup_or_a_union_settles_is_printed() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    for (name, shown, line) in [
+        ("Startup", "ToString(Two)", r#""[a |-> 2, b |-> 1]""#),
+        (
+            "Joined",
+            r#"ToString((S \X S \X S) \cup {<<0>>}) # "x""#,
+            "TRUE",
+        ),
+    ] {
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &format!(
+                "---- MODULE {name} ----\nEXTENDS Naturals, TLC\nNames == [a |-> 0, b |-> 0]\n\
+                 Two == [b |-> 1, a |-> 2]\nS == 1..13\nVARIABLE x\nInit == x = 0\n\
+                 Next == x < 2 /\\ x' = x + 1 /\\ PrintT({shown})\n====\n"
+            ),
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        );
+        let files = [arg(&tla).to_owned(), arg(&cfg).to_owned()];
+        for backend in ["interp", "jit", AUTO_COLD] {
+            let (code, v) = report(&mut tier0(&arguments(&files, &["--cpu-backend", backend])));
+            Answer::new(0, (3, 3, 3)).prints(&[line; 2]).assert(
+                &format!("{name} {backend}"),
+                code,
+                &v,
+            );
+        }
     }
 }
 

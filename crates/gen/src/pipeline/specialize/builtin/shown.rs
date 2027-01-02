@@ -12,7 +12,7 @@ use warpspec_value::{DEFAULT_MAX_SET_SIZE, is_name};
 
 use super::super::env::{Callable, Env};
 use super::super::{Halt, Mode, R, Spec, St, sorts, unsupported};
-use crate::pipeline::analysis::{ProvenShape, Shape};
+use crate::pipeline::analysis::{ProvenShape, Shape, kept};
 use crate::pipeline::core_ir::{CoreVal, Shown, ShownPart, Sort};
 use crate::pipeline::types::DeclineReason;
 
@@ -92,11 +92,13 @@ impl<'a> Spec<'a> {
         if scope.enumerated(self.input, e, env) {
             return Ok(v.into());
         }
+        let limit = self.vector_limit();
+        let joined = self.joins(e, env, st);
         let held = if may_hold_interval(&sorts::of(&v)) && !self.lists_members(e, env, st) {
             Some("a print of a set that TLC may hold, and print, as an interval")
         } else {
             let shape = self.shape(&v);
-            (self.may_exceed(Listing::new(self.vector_limit()), shape))
+            (self.may_exceed(Listing::new(limit), joined, shape))
                 .then_some("a print of a set so large that TLC may write it as an expression")
         };
         match held {
@@ -131,6 +133,10 @@ impl<'a> Spec<'a> {
                 _ => false,
             },
             ExprKind::Builtin(B::Subset, xs) => xs.iter().any(fails),
+            ExprKind::Builtin(B::TlcEval, xs) => match xs.as_slice() {
+                [x] => self.never_lists(x, &env, st, depth),
+                _ => false,
+            },
             ExprKind::Builtin(B::Seq, xs) => match xs.as_slice() {
                 [x] => self.never_lists(x, &env, st, depth),
                 _ => false,
@@ -172,6 +178,7 @@ impl<'a> Spec<'a> {
     /// Whether TLC writes the set `e` by listing its members, which hold no interval, though it
     /// may not hold `e` listed
     fn lists_members(&mut self, e: &'a Expr, env: &Env<'a>, st: &St<'a>) -> bool {
+        let joined = self.joins(e, env, st);
         let Some((e, env)) = self.unwrap_set_tracked(st, e, env) else {
             return false;
         };
@@ -179,12 +186,9 @@ impl<'a> Spec<'a> {
         let members = |x: &'a Expr| scope.members_enumerated(self.input, x, &env);
         match &e.kind {
             ExprKind::Builtin(BuiltinId::Subset, xs) => xs.iter().all(members),
-            // the union of an empty set and an interval is the interval
             ExprKind::Builtin(BuiltinId::Union, xs) => match xs.as_slice() {
                 [a, b] => {
-                    (has_members(a) || scope.enumerated(self.input, b, &env))
-                        && members(a)
-                        && members(b)
+                    (joined || scope.enumerated(self.input, b, &env)) && members(a) && members(b)
                 }
                 _ => false,
             },
@@ -192,17 +196,55 @@ impl<'a> Spec<'a> {
         }
     }
 
+    /// Whether the set `e` is a union TLC lists whatever its size: the union of an empty set and
+    /// another is the other
+    fn joins(&mut self, e: &'a Expr, env: &Env<'a>, st: &St<'a>) -> bool {
+        self.unwrap_set_tracked(st, e, env)
+            .is_some_and(|(e, env)| match &e.kind {
+                ExprKind::Builtin(BuiltinId::Union, xs) => match xs.as_slice() {
+                    [a, _] => self.has_member(a, &env, st, DEPTH),
+                    _ => false,
+                },
+                _ => false,
+            })
+    }
+
+    /// Whether the set `e` has a member, whatever the state
+    fn has_member(&mut self, e: &'a Expr, env: &Env<'a>, st: &St<'a>, depth: u32) -> bool {
+        use BuiltinId as B;
+        let Some(depth) = depth.checked_sub(1) else {
+            return false;
+        };
+        let Some((e, env)) = self.unwrap_set_tracked(st, e, env) else {
+            return false;
+        };
+        match &e.kind {
+            ExprKind::Builtin(B::Subset | B::Nat | B::IntSet | B::Strings, _) => true,
+            ExprKind::Builtin(B::Union, xs) => {
+                (xs.iter()).any(|x| self.has_member(x, &env, st, depth))
+            }
+            ExprKind::Product(xs) => (xs.iter()).all(|x| self.has_member(x, &env, st, depth)),
+            _ => has_members(e),
+        }
+    }
+
     /// Whether a value of `shape` may hold a set with more members than TLC lists of one it may not
-    /// hold listed
-    fn may_exceed(&self, listing: Listing, shape: ProvenShape) -> bool {
-        let of = |x: ProvenShape| self.may_exceed(listing, x);
+    /// hold listed. TLC lists the value itself to the limit where `joined`
+    fn may_exceed(&self, listing: Listing, joined: bool, shape: ProvenShape) -> bool {
+        let of = |x: ProvenShape| self.may_exceed(listing, false, x);
         match self.shapes.get(shape) {
             Shape::Bottom | Shape::Int(_) => false,
             Shape::Dynamic => true,
-            Shape::Value(v) => listing.exceeded_by(v),
+            Shape::Value(v) => match v.node() {
+                Node::Set(xs) if joined => {
+                    xs.len() as u64 > listing.scalars || xs.iter().any(|x| listing.exceeded_by(x))
+                }
+                _ => listing.exceeded_by(v),
+            },
             Shape::Atoms(vs) => vs.iter().any(|v| listing.exceeded_by(v)),
             Shape::Set { elem, card } => {
                 let most = match self.shapes.get(*elem) {
+                    _ if joined => listing.scalars,
                     Shape::Bottom | Shape::Int(_) => listing.scalars,
                     Shape::Dynamic | Shape::Set { .. } => listing.subsets,
                     Shape::Value(v) => listing.of(v),
@@ -329,13 +371,15 @@ impl<'a> Spec<'a> {
         }
     }
 
-    /// Whether `e` names a value startup computed, which TLC normalized
+    /// Whether `e` names a value TLC computes at startup and normalizes
     fn startup_keeps(&self, e: &Expr) -> bool {
         match &e.kind {
             ExprKind::Const(_) => true,
-            ExprKind::Call(op, args) => {
-                let memo = self.input.startup.memos.get(op.index());
-                args.is_empty() && matches!(memo, Some(Some(Ok(_))))
+            ExprKind::Call(op, args) if args.is_empty() => {
+                let def = &self.input.program.ops[*op];
+                // startup fails on a register not set yet, where each use evaluates the definition
+                let same = !def.startup_reads_state && !self.facts.effects.op(*op).any();
+                kept(self.input, *op) || def.startup.keeps_value() && same
             }
             _ => false,
         }
