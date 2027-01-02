@@ -91,7 +91,7 @@ The times in this list are of an earlier build without LTO. The table below is t
 
 # Time and memory against v0.4.0
 
-Release builds, forced JIT, two threads, the least of three alternating runs, each with an empty cache. CPU time and peak memory of the whole check, since the two versions do not split the time alike. The machine was also running tests, so CPU time is the fair measure. The base stops on all of these but the last two rows, which I did not time there.
+Release builds, forced JIT, two threads, the least of three alternating runs, each with an empty cache. CPU time and peak memory of the whole check, since the two versions do not split the time alike. The machine was also running tests, so CPU time is the fair measure. The base stops on all of these but the function of 1,500 keys.
 
 | Model | v0.4.0 | This branch | Time | Memory |
 |---|---|---|---|---|
