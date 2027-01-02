@@ -5,7 +5,9 @@
 
 use serde_json::json;
 
-use crate::evaluation_order::{Answer, Decline, assert_answer, assert_verdict_declined};
+use crate::evaluation_order::{
+    Answer, Decline, assert_answer, assert_every_mode, assert_verdict_declined,
+};
 use crate::membership::{EMPTY_INTERVAL, MIXED};
 use crate::support::{BACKENDS, Verdict, assert_verdict, check_modes};
 
@@ -577,31 +579,27 @@ fn a_union_through_an_operator_or_name_stays_lazy() {
 #[test]
 fn a_union_through_a_conditional_let_or_name_stays_lazy() {
     let ok = Verdict::Ok(2, 3);
-    let lazy =
-        Decline::Identity("membership in a set whose lazy TLC form the syntax does not tell");
-    for (what, extra, inv) in [
+    let inv = r"3 \notin ((IF x = 0 THEN SUBSET {2} ELSE {1, 2}) \cup {4})";
+    let first = [json!({ "x": "0" })];
+    assert_every_mode(
+        "union_if_either_miss",
+        &r20_model("", inv),
+        R20_CFG,
+        Answer::invariant_error(75, "Inv", (1, 1, 1), &first),
+    );
+    for (what, extra, inv, want) in [
         (
             "union_if_either",
             "",
             r"TRUE \in ((IF x = 0 THEN SUBSET {2} ELSE {TRUE}) \cup {TRUE})",
+            ok,
         ),
         (
             "union_if_either_named",
             r"S(c) == IF c THEN SUBSET {2} ELSE {TRUE}",
             r"TRUE \in (LET T == S(x = 0) IN T \cup {TRUE})",
+            ok,
         ),
-    ] {
-        assert_verdict_declined(
-            what,
-            &r20_model(extra, inv),
-            R20_CFG,
-            lazy,
-            Answer::passed((2, 3, 2)),
-        );
-    }
-    let inv = r"3 \notin ((IF x = 0 THEN SUBSET {2} ELSE {1, 2}) \cup {4})";
-    initial_error("union_if_either_miss", &r20_model("", inv), R20_CFG, lazy);
-    for (what, extra, inv, want) in [
         (
             "union_if",
             "",
