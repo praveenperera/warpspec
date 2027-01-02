@@ -176,7 +176,7 @@ impl Placement {
             let word = (used.iter())
                 .position(|u| u64::from(u + bits) <= WORD_BITS)
                 .unwrap_or(used.len());
-            if word as u64 >= most {
+            if word as u64 + 1 >= most {
                 return Ok(None);
             }
             if word == used.len() {
@@ -585,8 +585,27 @@ fn repeat(
 
 #[cfg(test)]
 mod tests {
-    use super::place;
+    use super::{Placement, place};
     use crate::pipeline::schema::{VarRepr, Width};
+
+    /// The words of 1, 32 and 32 bits are two in either order, so nothing moves for them. Two
+    /// of 40 bits and two of 24 take three words in order, and two where each fills a word
+    #[test]
+    fn a_leaf_moves_only_where_that_saves_a_word() {
+        let int = |bits: u32| VarRepr::Int {
+            min: 0,
+            max: (1i64 << bits) - 1,
+            bits: Width::new(bits),
+        };
+        let fit = |widths: &[u32], most| {
+            let reprs: Vec<_> = widths.iter().map(|w| int(*w)).collect();
+            Placement::first_fit(&reprs.iter().collect::<Vec<_>>(), most).unwrap()
+        };
+        assert_eq!(fit(&[1, 32, 32], 2), None);
+        let placed = fit(&[40, 40, 24, 24], 3).expect("two words hold them");
+        let starts: Vec<_> = placed.iter().map(Placement::start).collect();
+        assert_eq!(starts, [0, 64, 40, 104]);
+    }
 
     /// Placement one element at a time, the rule `place` must agree with
     fn naive(r: &VarRepr, at: u64, out: &mut Vec<(u64, u64)>) -> u64 {
