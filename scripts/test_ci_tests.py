@@ -399,7 +399,7 @@ class Preflight(unittest.TestCase):
         self.assertTrue(full["run_windows"])
         self.assertTrue(full["run_action"])
         self.assertEqual(len(full["macos_matrix"]), 5)
-        self.assertEqual(len(full["windows_matrix"]), 8)
+        self.assertEqual(len(full["windows_matrix"]), 2 + ci.WINDOWS_TLC_SHARDS)
 
         docs = ci.pr_plan({"README.md", "docs/cli.md"})
         self.assertFalse(docs["run_tests"])
@@ -416,7 +416,7 @@ class Preflight(unittest.TestCase):
 
         gen_only = ci.pr_plan({"crates/gen/src/pipeline/analysis.rs"})
         self.assertEqual([j["name"] for j in gen_only["matrix"]["include"]],
-                         ["crates", "crates-gen", f"cli 1/{ci.CLI_SHARDS}",
+                         ["crates", "crates-gen", "crates-lir", f"cli 1/{ci.CLI_SHARDS}",
                           f"check 1/{ci.SHARDED['check']}", f"tlc 1/{ci.SHARDED['tlc']}"])
         self.assertFalse(gen_only["run_host"])
         self.assertFalse(gen_only["run_macos"])
@@ -997,8 +997,8 @@ class WindowsShards(unittest.TestCase):
             ci.main(["matrix"])
         jobs = json.loads(output.getvalue().removeprefix("matrix="))["include"]
         self.assertEqual([job["part"] for job in jobs],
-                         ["crates", "crates-gen", *["cli"] * 4, "cache_eviction", "xtask",
-                          *["check"] * 8, *["tlc"] * 3, "cross_product"])
+                         ["crates", "crates-gen", "crates-lir", *["cli"] * 4, "cache_eviction", "xtask",
+                          *["check"] * 3, *["tlc"] * 2, "cross_product"])
         cli = [job for job in jobs if job["part"] == "cli"]
         self.assertEqual([job["shard"] for job in cli], ["1/4", "2/4", "3/4", "4/4"])
         self.assertEqual([job["name"] for job in jobs if job["cache"] == "cli" and job["save"]],
@@ -1064,7 +1064,7 @@ class WindowsShards(unittest.TestCase):
             cargo.assert_called_once()
             args = list(cargo.call_args.args)
             self.assertEqual(args[:3], ["test", "--locked", "--no-fail-fast"])
-            if job["part"] == "crates":
+            if job["part"] == "crates-lir":
                 self.assertEqual(args[args.index("--features") + 1], "warpspec-lir/runner")
             named = {flag: {args[i + 1] for i, arg in enumerate(args) if arg == flag}
                      for flag in ("-p", "--exclude")}
@@ -1080,21 +1080,23 @@ class WindowsShards(unittest.TestCase):
     def test_address_sanitizer_is_set_up_where_its_tests_run(self):
         workflow = (ci.ROOT / ".github/workflows/ci.yml").read_text()
         step = workflow.split("- name: Ensure Clang can link AddressSanitizer\n")[1]
-        self.assertEqual(step.splitlines()[0].strip(), "if: matrix.part == 'crates'")
-        elsewhere = {crate for group in ci.CRATE_JOBS.values() for crate in group}
+        parts = re.findall(r"matrix\.part == '([\w-]+)'", step.splitlines()[0])
         users = {tomllib.loads((path / "Cargo.toml").read_text())["package"]["name"]
                  for path in (ci.ROOT / "crates").iterdir()
                  for source in (path / "tests").rglob("*.rs")
                  if "-fsanitize=" in source.read_text()}
         self.assertIn("warpspec-lir", users)
-        self.assertEqual(users & elsewhere, set())
+        workspace = ci_impact.Workspace(ci.ROOT)
+        self.assertEqual({crate for crate in users for part in ["crates", *ci.CRATE_JOBS]
+                          if any(t.package == crate for t in ci.part_targets(workspace, part, ""))
+                          and part not in parts}, set())
 
-    def test_full_matrix_runs_the_six_planned_shards_once(self):
+    def test_the_full_matrix_runs_each_planned_shard_once(self):
         fast, slow, *jobs = self.matrix()
         self.assertEqual([fast, slow], self.core)
         self.assertEqual(jobs, [
-            {"name": f"tlc {k}/6", "part": "tlc", "shard": f"{k}/6", "save": False}
-            for k in range(1, 7)
+            {"name": f"tlc {k}/3", "part": "tlc", "shard": f"{k}/3", "save": False}
+            for k in range(1, 4)
         ])
         names = list("abcdefghijklm")
         tests = binary("tlc", names)
@@ -1104,7 +1106,7 @@ class WindowsShards(unittest.TestCase):
             ci.main(["plan", "windows-tlc"])
             listed.assert_called_once_with("tlc")
             for i, job in enumerate(jobs):
-                mine = names[i::6]
+                mine = names[i::3]
                 ci.main(["run", "windows-tlc", job["shard"], "--", "--quiet"])
                 run.assert_called_once_with(tests, mine, ["--quiet"])
                 run.reset_mock()
@@ -1115,14 +1117,14 @@ class WindowsShards(unittest.TestCase):
         timings = ci.load_timings("windows-tlc")
         self.assertEqual(len(timings), 123)
         names = sorted([*timings, "untimed"])
-        expected = ci.shards(names, 6, timings)
+        expected = ci.shards(names, 3, timings)
         loads = [sum(timings.get(name, statistics.median(timings.values())) for name in bucket)
                  for bucket in expected]
         self.assertLess(max(loads), 1.05 * min(loads))
         with patch.object(ci, "listed", return_value=binary("tlc", names)), \
                 patch.object(ci, "run_exact") as run, redirect_stderr(io.StringIO()):
-            for k in range(1, 7):
-                ci.main(["run", "windows-tlc", f"{k}/6"])
+            for k in range(1, 4):
+                ci.main(["run", "windows-tlc", f"{k}/3"])
         actual = [call.args[1] for call in run.call_args_list]
         self.assertEqual(actual, expected)
         self.assertEqual(sorted(name for group in actual for name in group), names)
@@ -1216,8 +1218,8 @@ class WindowsShards(unittest.TestCase):
         self.assertEqual(sorted(ran["cross_product"] + ran["rustc-cross_product"]), sorted(names))
 
     def test_invalid_shards_and_filters_stop_before_listing(self):
-        for args in [[], ["bad"], ["0/6"], ["7/6"], ["1/5"], ["1/6", "--", "filter"],
-                     ["1/6", "--", "--skip", "a"], ["1/6", "--", "--ignored"]]:
+        for args in [[], ["bad"], ["0/3"], ["4/3"], ["1/6"], ["1/3", "--", "filter"],
+                     ["1/3", "--", "--skip", "a"], ["1/3", "--", "--ignored"]]:
             with self.subTest(args=args), patch.object(ci, "listed") as listed, \
                     redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
                 ci.main(["run", "windows-tlc", *args])
@@ -1232,7 +1234,7 @@ class WindowsShards(unittest.TestCase):
                 "test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 5 filtered out\n"
             ]
             process.return_value.wait.return_value = 0
-            ci.main(["run", "windows-tlc", "1/6"])
+            ci.main(["run", "windows-tlc", "1/3"])
         self.assertEqual(error.exception.code, 2)
 
 
@@ -1242,9 +1244,9 @@ class ShardPlans(unittest.TestCase):
         with patch.object(ci, "listed", return_value=tests), \
                 redirect_stdout(io.StringIO()) as plan, patch.object(ci, "run_exact") as run:
             ci.main(["plan", "check"])
-            ci.main(["run", "check", "2/8"])
-        self.assertIn("check 2/8: 2 tests\n  b\n  j\n", plan.getvalue())
-        run.assert_called_once_with(tests, ["b", "j"], ["--test-threads=1"])
+            ci.main(["run", "check", "2/3"])
+        self.assertIn("check 2/3: 3 tests\n  b\n  e\n  h\n", plan.getvalue())
+        run.assert_called_once_with(tests, ["b", "e", "h"], ["--test-threads=1"])
 
     def test_affected_audit_shards_and_skips_empty_shards(self):
         import tempfile
@@ -1360,9 +1362,8 @@ class TimingWeightedShards(unittest.TestCase):
             listed = [line.strip() for line in output.getvalue().splitlines() if line.startswith("  ")]
             self.assertEqual(listed, [name for group in split for name in group])
         self.assertEqual(len(split), 4)
-        self.assertGreater(timings["generate_mode"], 800)
-        self.assertEqual(len({i for i, group in enumerate(split)
-                              if set(group) & {"generate_mode", "view_identity", "display_matrix"}}), 3)
+        slowest = sorted(timings, key=timings.get)[-4:]
+        self.assertEqual(len({i for i, group in enumerate(split) if set(group) & set(slowest)}), 4)
         fallback = statistics.median(timings.values())
         loads = [sum(timings.get(name, fallback) for name in group)
                  for group in split]
@@ -1419,8 +1420,7 @@ class TimingWeightedShards(unittest.TestCase):
         split = ci.shards(names, ci.SHARDED["check"], timings)
         self.assertEqual(sorted(n for shard in split for n in shard), names)
         loads = [sum(timings[n] for n in shard) for shard in split]
-        # no shard exceeds the single longest recorded test
-        self.assertLessEqual(max(loads), max(timings.values()) + 1.0)
+        self.assertLess(max(loads), 1.05 * min(loads))
 
     def test_invalid_timing_entry_fails_fast(self):
         import tempfile

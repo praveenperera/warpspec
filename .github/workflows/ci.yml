@@ -13,10 +13,10 @@
 #            corpus, CommunityModules and the TLAPS library the syntax tests parse, pinned to
 #            the commits the checked-in results were made with; xtask's TLC-backed suites
 #            (trace validation and fuzz diff) need java and tla2tools.jar and stay out. It
-#            runs as parts side by side (scripts/ci_tests.py): warpspec-gen, the other crates,
-#            warpspec's suites (four cli shards, with cache_eviction+upgrade beside
-#            them), xtask, cross_product, and shards of check.rs and tlc.rs, with each test in
-#            exactly one shard. cross_product's rustc cells run in soundness-audit.yml
+#            runs as parts side by side (scripts/ci_tests.py): warpspec-gen, warpspec-lir,
+#            the other crates, warpspec's suites (four cli shards, with cache_eviction+upgrade
+#            beside them), xtask, cross_product, and shards of check.rs and tlc.rs, with each
+#            test in exactly one shard. cross_product's rustc cells run in soundness-audit.yml
 #   failed-last runs the Linux tests that failed in the pull request's last failing run, beside
 #            the builds and without waiting for them, so a failure that remains shows first
 #   audit-plan chooses affected soundness_audit modules and worker count for PRs
@@ -27,7 +27,7 @@
 #            the selected Apple silicon runner and probes its GPU
 #   windows  generator, cache-file, unit and core CLI tests alongside TLC tests.
 #            A focused plan runs the CLI tests alone. Full batches add the generator and
-#            split all of tlc.rs across six parallel jobs
+#            split all of tlc.rs across three parallel jobs
 #   action   the repository's action.yml installs the released warpspec on Linux, macOS and
 #            Windows and checks the skill's example with it
 #
@@ -409,7 +409,7 @@ jobs:
           toolchain: stable
 
       - name: Ensure Clang can link AddressSanitizer
-        if: matrix.part == 'crates'
+        if: matrix.part == 'crates' || matrix.part == 'crates-lir'
         run: |
           probe() {
             printf 'int main() {}\n' | clang++ -x c++ -fsanitize=address -o "$RUNNER_TEMP/asan-probe" -
@@ -616,6 +616,11 @@ jobs:
   host:
     if: needs.test-plan.outputs.run_host == 'true'
     needs: [preflight, choose-runner, test-plan, quick-gate]
+    name: host (${{ matrix.part }})
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [unit, suites]
     runs-on: ${{ fromJSON(needs.choose-runner.outputs.small) }}
     timeout-minutes: 60
     steps:
@@ -632,22 +637,26 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: crates/host -> target
-          shared-key: host
+          shared-key: host-${{ matrix.part }}
 
       - name: Report failing shell checks
         run: |
           printf '%s\n' "$REPORT_CHECK" > "$RUNNER_TEMP/report-check.sh"
           echo "BASH_ENV=$RUNNER_TEMP/report-check.sh" >> "$GITHUB_ENV"
-      - name: Standalone host Clippy
-        run: |
-          cargo clippy --locked --manifest-path crates/host/Cargo.toml --features lean --lib --test auto --test chaos --test checkpoint --test fp128 --test perf_worker_liveness --test spill --test stops -- -D warnings
-          cargo clippy --locked --manifest-path crates/host/Cargo.toml --features dynamic,lean --test model_abi -- -D warnings
-
-      - name: Host unit tests, chaos sizing and worker liveness
+      - name: Clippy and unit tests
+        if: matrix.part == 'unit'
         env:
           CARGO_PROFILE_RELEASE_DEBUG: 0
         run: |
+          cargo clippy --locked --manifest-path crates/host/Cargo.toml --features lean --lib --test auto --test chaos --test checkpoint --test fp128 --test perf_worker_liveness --test spill --test stops -- -D warnings
+          cargo clippy --locked --manifest-path crates/host/Cargo.toml --features dynamic,lean --test model_abi -- -D warnings
           cargo test --locked --release --manifest-path crates/host/Cargo.toml --features lean --lib
+
+      - name: Chaos sizing, worker liveness and the other suites
+        if: matrix.part == 'suites'
+        env:
+          CARGO_PROFILE_RELEASE_DEBUG: 0
+        run: |
           cargo test --locked --release --manifest-path crates/host/Cargo.toml --features lean --test auto --test chaos --test checkpoint --test fp128 --test perf_worker_liveness --test spill --test stops
           cargo test --locked --release --manifest-path crates/host/Cargo.toml --features dynamic,lean --test model_abi
 

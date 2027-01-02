@@ -5,13 +5,13 @@ The Linux and Windows test matrices come from `matrix` and `windows-matrix`:
 
   crates             cargo test, doc tests included, for every workspace crate but warpspec
                      and those CRATE_JOBS runs, so a new crate joins it
-  crates-gen         the same for warpspec-gen, which takes as long as the others together
+  crates-gen, crates-lir  the same for warpspec-gen and warpspec-lir, the two slowest crates
   cli K/4            the Kth quarter of warpspec's unsharded CPU integration suites, whole
                      suites balanced by recorded duration; the first runs the unit tests too
   cache_eviction     cache_eviction and upgrade, each with its own cache
   macos-tlc K/2      half of tlc.rs on hosted macOS
   xtask              xtask's tests but the ones that need TLC
-  windows-tlc K/6    one sixth of tlc.rs on Windows
+  windows-tlc K/3    one third of tlc.rs on Windows
   rustc-check K/N, rustc-tlc K/N, rustc-cross_product K/N, rustc-cli K/N
                      the suites that compare with the rustc backend, with that comparison on;
                      soundness-audit.yml runs them nightly and before a release
@@ -76,9 +76,9 @@ from ci_impact import ACTION, CLI, XTASK, Claim, Everything, Target, Workspace
 ROOT = Path(__file__).resolve().parent.parent
 TIMINGS_PATH = ROOT / "scripts" / "ci_test_timings.json"
 
-# warpspec suites sharded across PR CI jobs, and how many shards each runs in
-# (8 timing-weighted check shards cap every shard at the single longest test, ~19.5 min)
-SHARDED = {"check": 8, "tlc": 3, "cross_product": 1}
+# warpspec suites sharded across PR CI jobs, and how many shards each runs in. With the rustc
+# comparison off, check.rs takes 15 minutes on one thread and tlc.rs 6 on four
+SHARDED = {"check": 3, "tlc": 2, "cross_product": 1}
 
 # Keep the full CI audit at 18 shards, including retries.
 RELEASE_ONLY_SHARDED = {"soundness_audit": 18}
@@ -91,16 +91,18 @@ ALL_SHARDED = {**SHARDED, **RELEASE_ONLY_SHARDED}
 CLI_SHARDS = 4
 
 # library crates whose tests run in their own job; `crates` runs every other one. One job running
-# them all ran past 60 minutes on hosted runners, 38 of them in warpspec-gen
-CRATE_JOBS = {"crates-gen": ("warpspec-gen",)}
+# them all ran past 60 minutes on hosted runners, 38 of them in warpspec-gen. warpspec-lir's tests
+# build the generator and compile what they emit
+CRATE_JOBS = {"crates-gen": ("warpspec-gen",), "crates-lir": ("warpspec-lir",)}
 
 # turns on the runs of the rustc backend beside the others, which cost more than all the rest.
 # The jobs in RUSTC_SHARDS and the soundness audit are the only ones that set it
 TEST_RUSTC = "WARPSPEC_TEST_RUSTC"
 RUSTC_SHARDS = {"rustc-check": 4, "rustc-cli": 4, "rustc-tlc": 1, "rustc-cross_product": 1}
 
-# Windows splits tlc independently of the Linux cli jobs
-WINDOWS_TLC_SHARDS = 6
+# Windows splits tlc independently of the Linux cli jobs. Each shard compiles the suite, which
+# takes 11 minutes on a cold cache, and the longest test takes 6, so more shards end no sooner
+WINDOWS_TLC_SHARDS = 3
 SHARDED_PARTS = {
     **{suite: (suite, n) for suite, n in ALL_SHARDED.items()},
     "windows-tlc": ("tlc", WINDOWS_TLC_SHARDS),
@@ -1120,11 +1122,11 @@ def run(part: str, shard: str | None, extra: list[str], full: bool) -> None:
     if part == "crates":
         elsewhere = ["warpspec", *(crate for group in CRATE_JOBS.values() for crate in group)]
         cargo("test", "--locked", "--no-fail-fast", *profile_args(), "--workspace",
-              *(arg for crate in elsewhere for arg in ("--exclude", crate)),
-              "--features", "warpspec-lir/runner", *tail)
+              *(arg for crate in elsewhere for arg in ("--exclude", crate)), *tail)
     elif part in CRATE_JOBS:
         cargo("test", "--locked", "--no-fail-fast", *profile_args(),
-              *(arg for crate in CRATE_JOBS[part] for arg in ("-p", crate)), *tail)
+              *(arg for crate in CRATE_JOBS[part] for arg in ("-p", crate)),
+              *(["--features", "warpspec-lir/runner"] if part == "crates-lir" else []), *tail)
     elif part in CLI_JOBS:
         cli_suites()
         root = Path(os.environ.get("WARPSPEC_TEST_CACHE_DIR") or ROOT / "target/cli-test-cache")
