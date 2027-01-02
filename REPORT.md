@@ -2,7 +2,73 @@ WORKING
 
 # Graph options (`--coverage`, `--dump-states`, `--dump-dot`) are slow
 
-Measured on branch base `7e32ce3`. No code has changed yet.
+Code is on `cloud/graph-recording` at `fe9d5fd`. No edit touches `src/dispatch/warm.rs`,
+`TemporalGraph` or the liveness storage. Two small edits touch files another branch reworks:
+`Storage::graph` in `crates/host/src/storage.rs` now says what to log instead of being a `bool`,
+and `src/dispatch/plan.rs` fills it in. The cause does not sit there.
+
+## Status
+
+Done and pushed:
+
+- The speed work (first task). Goals are met except one cell, see the table.
+- Documentation and new tests for it. The tests are written but have not all run yet.
+
+Running: host, CLI and schema tests on the pushed code.
+
+Next: TLC's ALIAS labels in DOT (second task). TLC is probed and the design is settled, no code yet.
+
+Blocked: `trace_n_and_vector_clocks_use_the_log_read_at_startup` in
+`crates/interp/tests/community.rs` cannot run here. It reads `corpus/examples`, and access to
+`tlaplus/Examples` needs an approval nobody gave. All other suites can run.
+
+## Result
+
+Grid 70x70x70, wall seconds, minimum / median of 12 interleaved runs, 4 cores. The ratio is of the
+minimum to v0.4.0's default.
+
+| options | v0.4.0 | now, auto | now, forced jit |
+| --- | --- | --- | --- |
+| `--coverage`, 1 thread | 0.092 / 0.114 | 0.081 / 0.103 (0.88x) | 0.082 / 0.102 (0.89x) |
+| `--dump-states`, 1 thread | 0.181 / 0.225 | 0.213 / 0.238 (1.18x) | 0.210 / 0.235 (1.16x) |
+| `--dump-dot`, 1 thread | 0.444 / 0.529 | 0.423 / 0.494 (0.95x) | 0.414 / 0.479 (0.93x) |
+| `--coverage`, 4 threads | 0.112 / 0.118 | 0.107 / 0.124 (0.95x) | 0.107 / 0.127 (0.96x) |
+| `--dump-states`, 4 threads | 0.235 / 0.247 | 0.208 / 0.258 (0.89x) | 0.222 / 0.261 (0.94x) |
+| `--dump-dot`, 4 threads | 0.533 / 0.541 | 0.453 / 0.519 (0.85x) | 0.434 / 0.517 (0.81x) |
+
+`auto --dump-states` on one thread misses "no slower than v0.4.0" by 6 % on the median and 18 % on
+the minimum. One more change for it (`Write dumped values without copying them`) is pushed but not measured.
+Peak memory is 38 to 49 MB, where the base used 60 MB (`auto`) and 805 MB (`jit`).
+
+## What changed
+
+- A compiled search logs each step in a byte or a few beside its claim (`GraphWriter` in
+  `crates/abi/src/wire/graph.rs`), no longer as evidence in the claim. The log holds only what the
+  option writes: coverage needs no states, a list of states no edges.
+- `auto` picks the JIT for the three options.
+- One probe instead of two into the visited table, rows built ahead in chunks by several workers,
+  and no boxed integers or copied lists while a state is decoded and written.
+
+## Decisions
+
+- TLC prints an interval as `1..3`, and a compiled state lists its members. Where a dumped state has
+  a set that TLC may print by its definition, `auto` drops the compiled answer and runs the
+  interpreter. Forced `jit` keeps listing the members, as documented before.
+- Models with a value arena build no row ahead. A declined operation in a row past the violation
+  made the whole check stop with 4 threads, where v0.4.0 and TLC report the violation.
+- Forced `jit` and `auto --spill` now answer these options on a temporal check under `SYMMETRY`,
+  which stopped before. The `soundness_audit` test that expected the stop now expects the answer.
+
+## Comparison so far
+
+- A sweep of the regression configurations against the base, three options by four engine settings,
+  compared 2,383 lines of about 3,400 before the worker restarted: same verdicts, counts, traces and
+  files. The differences are error texts on checks that stop with exit 1 in both builds
+  (`MapStopExceptEmpty`, `RuntimeTupleModelKey`, `SnapshotFold`). It has to run again on the final code.
+- Twelve specs of different kinds against TLC and v0.4.0 ran on an earlier build: same exit codes
+  and totals, except forced `jit` on a printing spec, which is still to be looked at.
+
+# Analysis made before the change
 
 ## Reproduced
 
@@ -97,4 +163,4 @@ Then `auto` can pick the JIT for these options. The neighbouring `TemporalGraph`
 ## Notes
 
 - `origin/cloud/data` has no `graph-recording.tsv`, so no listed v0.4.0 tests belong to this branch.
-- No tests, clippy, `fmt` or `xtask` checks have run yet.
+- Clippy and the `xtask` checks have not run yet.
