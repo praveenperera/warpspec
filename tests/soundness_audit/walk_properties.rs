@@ -154,8 +154,8 @@ fn symmetry_hides_no_cycle_of_a_walk() {
             13,
             "Temporal property Terminates was violated.",
         ),
-        ("SymFairExit", "SymFairExit", 0, "100 traces generated"),
-        ("SnapshotFold", "SnapshotFold", 0, "100 traces generated"),
+        ("SymFairExit", "SymFairExit", 0, "Progress(100) at "),
+        ("SnapshotFold", "SnapshotFold", 0, "Progress(100) at "),
     ] {
         for b in BACKENDS.into_iter().chain(["interp"]) {
             let (code, text) = walk(module, cfg, b);
@@ -244,21 +244,36 @@ fn a_walk_without_a_next_state_action_ends_on_its_first_state() {
 }
 
 /// The breadth-first search names every property its lasso violates too, in the
-/// cfg's order (TLC 2026.12.27: 4 states generated)
+/// cfg's order (TLC 2026.12.27: 4 states generated). A forced compiler cannot give TLC's
+/// messages about temporal checks, so those engines are held to `check`'s report
 #[test]
 fn a_search_names_every_violated_property() {
     let defs = "P == <>(x = 9) /\\ []<>(x = 0)\nQ == []<>(x = 1)\nR == <>(x = 3)\nS == <>[](x = 1)\nV == <<x>>";
-    for (cfg, names, end) in [
-        ("PROPERTIES P Q R S", "P, Q, and S", 5),
-        ("PROPERTIES S R P", "S, R, and P", 4),
-        ("PROPERTIES S R P\nVIEW V", "S, R, and P", 4),
+    for (cfg, violated, end) in [
+        ("PROPERTIES P Q R S", ["P", "Q", "S"], 5),
+        ("PROPERTIES S R P", ["S", "R", "P"], 4),
+        ("PROPERTIES S R P\nVIEW V", ["S", "R", "P"], 4),
     ] {
         let dir = spec("SearchNames", FINITE, defs, cfg);
         for b in BACKENDS.into_iter().chain(["interp"]) {
+            let file = |ext: &str| dir.path().join(format!("SearchNames.{ext}"));
+            let (code, report) = check(&file("tla"), &file("cfg"), b, &[]);
+            assert_eq!(code, Some(13), "{cfg} {b}: {report}");
+            assert_eq!(
+                report["violation"]["properties"],
+                serde_json::json!(violated),
+                "{cfg} {b}"
+            );
+            assert_eq!(report["stats"]["generated"], 4, "{cfg} {b}");
+        }
+        for b in [AUTO_COLD, "interp"] {
             let (code, text) = tlc(dir.path(), b, &["SearchNames"]);
             let at = format!("{cfg} {b}: {text}");
             assert_eq!(code, Some(13), "{at}");
-            let says = format!("Error: Temporal properties {names} were violated.\n");
+            let [first, second, third] = violated;
+            let says = format!(
+                "Error: Temporal properties {first}, {second}, and {third} were violated.\n"
+            );
             assert!(text.contains(&says), "{at}");
             assert!(text.contains(&format!("State {end}: Stuttering")), "{at}");
             assert!(

@@ -664,7 +664,7 @@ fn simulate_aril_is_honored_and_mixes_rng_seed() {
 
     // In `warpspec tlc`, `-aril 7` emits no ignored-flag warning and prints `and aril 7`
     let out = tlc_on(
-        "interp",
+        "jit",
         dir.path(),
         &[
             "-workers",
@@ -688,18 +688,16 @@ fn simulate_aril_is_honored_and_mixes_rng_seed() {
     );
     assert!(!text.contains("-aril is ignored"), "{text}");
 
-    for backend in ["jit", "rustc"] {
-        let out = tlc_on(
-            backend,
-            dir.path(),
-            &["-simulate", "num=2", "-seed", "42", "-aril", "7", "DetAril"],
-        );
-        assert_declined(&out, NEEDS_INTERPRETER);
-    }
+    let on_rustc = tlc_on(
+        "rustc",
+        dir.path(),
+        &["-simulate", "num=2", "-seed", "42", "-aril", "7", "DetAril"],
+    );
+    assert_eq!(on_rustc.status.code(), Some(0), "{}", stdout(&on_rustc));
 
     // TLC ignores `-aril` without `-seed` and treats negative `-aril` as 0
     let no_seed = tlc_on(
-        "interp",
+        "jit",
         dir.path(),
         &[
             "-workers",
@@ -721,7 +719,7 @@ fn simulate_aril_is_honored_and_mixes_rng_seed() {
     );
 
     let neg = tlc_on(
-        "interp",
+        "jit",
         dir.path(),
         &[
             "-workers",
