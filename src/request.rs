@@ -340,7 +340,8 @@ pub(crate) struct Check {
     /// Managed cache size cap, e.g. 128M, 2G, 0, or unlimited [default: $WARPSPEC_CACHE_MAX or 128M]
     #[arg(long, value_name = "BYTES|unlimited", allow_hyphen_values = true, value_parser = parse_limit)]
     cache_max: Option<CacheLimit>,
-    /// Build in a scratch directory without reading or writing the cache
+    /// Build in a scratch directory without reading or writing the cache. A search that outgrows
+    /// memory still spills under the cache directory
     #[arg(long)]
     no_cache: bool,
     #[command(flatten)]
