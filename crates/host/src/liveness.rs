@@ -636,6 +636,47 @@ impl SafetyTracker {
     }
 }
 
+/// Each check a finite behavior can violate beside the `live.solutions` index TLC steps its
+/// tableau in, so an atom error and a violation come in TLC's order (`LiveCheck.addNextState`)
+pub(crate) fn safety_solutions(live: &crate::generated::LiveMeta) -> Vec<(usize, usize)> {
+    let sol_atoms: Vec<Vec<u32>> = live
+        .solutions
+        .iter()
+        .map(|&(_, _, _, nodes)| {
+            let mut a: Vec<u32> = nodes.iter().flat_map(|n| n.iter().map(|&l| l >> 1)).collect();
+            a.sort_unstable();
+            a.dedup();
+            a
+        })
+        .collect();
+    let mut next_sol = 0usize;
+    let mut found = Vec::new();
+    for (k, _) in live.safety_sinks.iter().enumerate().filter(|&(_, &sink)| sink != u32::MAX) {
+        let (_, nodes, _) = live.checks[k];
+        let mut chk_atoms: Vec<u32> = nodes.iter().flat_map(|(_, ls, _)| ls.iter().map(|&l| l >> 2)).collect();
+        chk_atoms.sort_unstable();
+        chk_atoms.dedup();
+        let is_pure = |si: usize| {
+            let (act, st, ..) = live.solutions[si];
+            act.is_empty() && st.is_empty()
+        };
+        let subset = |si: usize| {
+            !sol_atoms[si].is_empty() && sol_atoms[si].iter().all(|a| chk_atoms.contains(a))
+        };
+        let sol_idx = (next_sol..live.solutions.len())
+            .find(|&si| is_pure(si) && sol_atoms[si] == chk_atoms)
+            .or_else(|| (next_sol..live.solutions.len()).find(|&si| is_pure(si) && subset(si)))
+            .or_else(|| (next_sol..live.solutions.len()).find(|&si| subset(si)))
+            .or_else(|| (0..next_sol).find(|&si| is_pure(si) && sol_atoms[si] == chk_atoms))
+            .or_else(|| (0..next_sol).find(|&si| is_pure(si) && subset(si)))
+            .or_else(|| (0..next_sol).find(|&si| subset(si)))
+            .unwrap_or_else(|| live.solutions.len().saturating_sub(1));
+        next_sol = (sol_idx + 1).min(live.solutions.len());
+        found.push((k, sol_idx));
+    }
+    found
+}
+
 /// Active safety-temporal trackers for a BFS run (empty when the spec has fairness or no
 /// check has an accepting sink). Reads state-atom bits directly from `g.sb` (no unbounded RAM
 /// mirror cache) and shares one generation-order adjacency table across trackers.
@@ -659,46 +700,13 @@ impl SafetyCheckers {
         if !live.has_safety_temporal() {
             return Ok(Self::empty());
         }
-        let mut trackers = Vec::new();
-        // Match each safety-temporal check to its `live.solutions` index in order so
-        // `walk_next_state_solutions` checks atoms and advances trackers per solution,
-        // matching TLC's `LiveCheck.addNextState` loop.
-        let sol_atoms: Vec<Vec<u32>> = live
-            .solutions
-            .iter()
-            .map(|&(_, _, _, nodes)| {
-                let mut a: Vec<u32> = nodes.iter().flat_map(|n| n.iter().map(|&l| l >> 1)).collect();
-                a.sort_unstable();
-                a.dedup();
-                a
+        let trackers = safety_solutions(live)
+            .into_iter()
+            .map(|(check, solution)| {
+                let (property, nodes, _) = live.checks[check];
+                SafetyTracker::new(check, property, solution, nodes, live.safety_sinks[check] as usize)
             })
             .collect();
-        let mut next_sol = 0usize;
-        for (k, &sink) in live.safety_sinks.iter().enumerate() {
-            if sink != u32::MAX {
-                let (property, nodes, _) = live.checks[k];
-                let mut chk_atoms: Vec<u32> = nodes.iter().flat_map(|(_, ls, _)| ls.iter().map(|&l| l >> 2)).collect();
-                chk_atoms.sort_unstable();
-                chk_atoms.dedup();
-                let is_pure = |si: usize| {
-                    let (act, st, ..) = live.solutions[si];
-                    act.is_empty() && st.is_empty()
-                };
-                let subset = |si: usize| {
-                    !sol_atoms[si].is_empty() && sol_atoms[si].iter().all(|a| chk_atoms.contains(a))
-                };
-                let sol_idx = (next_sol..live.solutions.len())
-                    .find(|&si| is_pure(si) && sol_atoms[si] == chk_atoms)
-                    .or_else(|| (next_sol..live.solutions.len()).find(|&si| is_pure(si) && subset(si)))
-                    .or_else(|| (next_sol..live.solutions.len()).find(|&si| subset(si)))
-                    .or_else(|| (0..next_sol).find(|&si| is_pure(si) && sol_atoms[si] == chk_atoms))
-                    .or_else(|| (0..next_sol).find(|&si| is_pure(si) && subset(si)))
-                    .or_else(|| (0..next_sol).find(|&si| subset(si)))
-                    .unwrap_or_else(|| live.solutions.len().saturating_sub(1));
-                next_sol = (sol_idx + 1).min(live.solutions.len());
-                trackers.push(SafetyTracker::new(k, property, sol_idx, nodes, sink as usize));
-            }
-        }
         let mut this = Self { trackers, gen_adj: Vec::new() };
         for &id in &g.init {
             for tr in &mut this.trackers {
