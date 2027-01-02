@@ -3,7 +3,7 @@ Mode: 1 auto
 
 # Operators on values whose kind is known only while the check runs
 
-Written for a reader who knows only the brief. Base of the branch: `7e32ce302`. Head described here: `0e5c6ee88`.
+Written for a reader who knows only the brief. Base of the branch: `7e32ce302`. Head described here: `48ae48203`.
 
 **State: 16 of the 18 measured table lines give TLC's answer on forced `jit`, `interp` and the default. `InternNewNames` and
 `InternSkippedNames` still stop on `jit`, see "Possible expected stops". `MCNano` has not been run: its source is not in this checkout.
@@ -22,6 +22,11 @@ The long suites are not run yet.**
 | `14fd8b122` List functions into a set a run decides | `[D -> R]` splits over the possible `D` only. `R` comes from the run |
 | `c820242ba` List a lazy domain of a set of functions | `[[A -> B] -> C]` and `[SUBSET A -> C]` |
 | `ba1690f88` Map over a set whose every member fails | `{p + 1 : p \in {}}` is empty. v0.4.0 answered it, the base stopped |
+| `7300335e6` Settle a fold that grows on both sides by turns | `FoldRight(LAMBDA a, b : a - b, d, 0)` over a sequence of varying length. The form after the last widening is now checked. No limit was raised |
+| `b9c59ef17` Hold 45 more specs to TLC's answer | `tlc_answers.txt`: 45 specs go from `may_stop` to `compiles` |
+| `664bc0304` See what an argument assigns through a name | The layout did not see what an action assigns when it is passed by name, or handed on through an `INSTANCE`'s operator. This is what stopped my copy of `MCNano` |
+| `96bf9c714` Require compiled answers on mixed conditions | The two `tsv` tests |
+| `6b9499375` Answer IsFiniteSet of Nat and of scalars | `FALSE` for `Nat`, `Int` and `STRING`, TLC's error for a scalar |
 | `0e5c6ee88` Convert a set of no members into any form | `{s \in SUBSET y : ..}` where `y` only ever holds `{}` |
 
 `tests/check.rs`: `InternActionBadDom` is again required to give 75 on `jit`, and `InternFunDomain`, `InternLazyDomain` and `SetMapCard` are no longer left
@@ -64,21 +69,26 @@ Their existing entries in `tests/check.rs` are untouched, and I added no expecte
 | No case per spec and no raised limit | `FUNC_SET_CASES` (32) and `FOLD_ROUNDS` (8) are as they were |
 
 ## The tests of `jit-runtime-kinds.tsv`
-Both are in `tests/soundness_audit/interval_set_rep.rs`. Run by hand on forced `jit`, 51 of their 55 cases now give TLC's exit, counts, depth and trace.
-The change that requires these in `COMPILED` is written and being tested with `rustc` too, so it is not pushed yet.
+Both are in `tests/soundness_audit/interval_set_rep.rs`. `COMPILED` now names 51 of their 55 cases, so a stop there fails the test on `jit` and `rustc`.
+I compared all 51 with TLC on `jit`, and `rustc` with `jit`, by hand: no difference. The tests themselves build the runtime again for each `rustc` case
+(four cases took over five minutes), so I ran them by hand instead. See "Checks".
 | Test | Cases that still stop on `jit` |
 | --- | --- |
 | `mixed_boolean_value_is_tlc_error_only_where_reached` | `Pruned`: the replay of an invariant's failure on a pruned successor. The interpreter refuses it too. v0.4.0 gave 75 with a trace that is not TLC's |
 | `mixed_boolean_condition_is_checked_where_tlc_evaluates_it` | `ConstraintOrder`, `Nested`, `NeverCon`: all print, which belongs to the branch for compiled prints |
 
+## `MCNano`
+The Examples repository is outside what this session may read, so I could not run the real module. I wrote a small model of the same design from memory (ledger,
+hash function, `CalculateHash` given by the cfg through `INSTANCE Nano`, `![lastHash']`). TLC and v0.4.0 give 0 with 54/17. Forced `jit` stopped and now
+gives the same. **The real `MCNano` (12/7, and 276/139 with 3 hashes) still has to be run.** The refusal the brief quotes did not appear in my model.
+
 ## Still open
-- **Folds**: `FoldRight` and `FoldLeft` with `a - b` over a sequence whose length varies. The bound on the accumulator does not settle. v0.4.0 answered.
 - **Comparisons** (`compare`, on `cloud/jit-comparisons`): `{<<1>>} = SUBSET {1}` and other sets whose members differ in kind. v0.4.0 answered some.
 - **`EXCEPT`** whose key kind depends on the function's form: TLC 75. v0.4.0 gave a wrong 0 on one and refused the other.
 - **Default check**: `SUBSET g`, `UNION {g, g}`, `g \cup {1}` and `Head(<<1, SUBSET x>>)` with a non-set stop, as on the base. `cloud/union-lazy-operands` has the rule.
 - **Limits**: a domain with 64 possible values is over `FUNC_SET_CASES`. An action whose every transition fails is refused, as on the base and in v0.4.0.
-- `crates/gen/tests/fixtures/tlc_answers.txt` marks 149 specs `may_stop`. Forced `jit` now gives TLC's answer on 45 of them and a wrong one on none.
-  On 44 it stops where v0.4.0 answered. By cause: TLC's set order or mixed comparisons (17), sets whose lazy form is unknown (8), size limits (5), prints (3), the rest singly.
+- `crates/gen/tests/fixtures/tlc_answers.txt` marks 149 specs `may_stop`. Forced `jit` now gives TLC's answer on 48 of them and a wrong one on none.
+  46 are now marked `compiles`; `Hm12` and `FilterConst` fail in `Init`, where only the command line answers. On 41 it stops where v0.4.0 answered. By cause: TLC's set order or mixed comparisons (17), sets whose lazy form is unknown (8), size limits (5), prints (3), the rest singly.
 
 ## What other branches should know
 - `cloud/union-lazy-operands` has a fuller `Demand` (`Evaluated`, `Normalized`, `Sorted`). Where it conflicts with my `Demand::Listed`, take theirs and keep my audit cases.
@@ -91,9 +101,13 @@ The change that requires these in `COMPILED` is written and being tested with `r
 | `soundness_audit runtime_kinds`, at `5b53531d4` | 60 passed |
 | The 9 cases added since in `a_set_map_whose_body_always_fails` and `a_set_of_members_no_value_has` | pass. The base binary refuses each of these specs |
 | `soundness_audit lazy_apply` | I stopped it after 15 passed, 0 failed. To be run again |
-| `interval_set_rep::mixed_boolean*` with the longer `COMPILED` list | running |
-| clippy, `check-arch`, `check-internal-ids`, all `warpspec-gen` tests, `tests/check.rs`, other audit modules, `xtask` tests | **not run** at this head |
-| Compile time and peak memory | **not measured** |
+| `interval_set_rep::mixed_boolean*` with the longer `COMPILED` list | the tests: **not run to the end**. Their 51 specs by hand: `jit` = TLC, `rustc` = `jit` |
+| `cargo fmt --all -- --check`, for `xtask` too | clean |
+| `cargo xtask check-arch`, `cargo xtask check-internal-ids` | no violations |
+| `cargo test -p warpspec-gen` at `756f68f70` | running. Done so far: lib 85, `analysis_models` 9 (3 ignored), `checkpoint_coordination`, `context_matrix`, `corpus_coverage`, `finite_domains`, `hostile_text`, `io_replay`, `jit_perf_parity`, `layout_register_forms`, `let_provenance` pass. `maps`: 19 pass, 1 failed and is fixed in the next line |
+| `maps::comparisons_of_unlike_keys` | asserted that the model lists no trap. It now lists the test that `d` is a set. The run stops at the same comparison as before and as v0.4.0 did, so I named that trap in the assertion |
+| clippy, `tests/check.rs`, other audit modules, `xtask` tests | **not run** at this head |
+| Compile time and peak memory, 145 specs of the checkout that both build, debug builds, base against now | CPU 50.1 s against 53.2 s on a busy machine. Repeats of the three worst have equal or lower minimums, so this is noise as far as I can tell. To be repeated on a quiet machine. Peak memory 143 MB for both, sum 9884 MB against 9910 MB |
 
 `results/release-inventory.json` was not touched. The new audit module `runtime_kinds` probably needs an entry there and timings in `scripts/ci_test_timings.json`. Not checked yet.
 
