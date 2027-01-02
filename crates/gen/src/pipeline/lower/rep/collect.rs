@@ -66,6 +66,7 @@ impl Universes {
                 }
             });
         }
+        let tested = tested_sets(program);
         let mut domain_seq_sorts: Vec<Sort> = Vec::new();
         let mut computes_whole = false;
         let mut static_sorts = Vec::new();
@@ -96,7 +97,7 @@ impl Universes {
             }
             Seen::Producer(sort, n) => rooms.reserve_set(sort, n),
             Seen::Coerce(v, target) => rooms.coerce(v, target),
-            Seen::Let(_, sort, expr) => match expr {
+            Seen::Let(dst, sort, expr) => match expr {
                 CoreExpr::Val(v) | CoreExpr::Convert { value: v, .. } => rooms.coerce(v, sort),
                 CoreExpr::Select {
                     then_val, else_val, ..
@@ -259,7 +260,11 @@ impl Universes {
                 }
                 CoreExpr::Unary(CoreUnOp::Domain, v) => {
                     let s = sorts::of(v);
-                    if matches!(s, Sort::Seq(_)) && !domain_seq_sorts.contains(&s) {
+                    // a key is compared with the length of a sequence, whose domain is not built
+                    if matches!(s, Sort::Seq(_))
+                        && !tested.contains(&dst)
+                        && !domain_seq_sorts.contains(&s)
+                    {
                         domain_seq_sorts.push(s);
                     }
                 }

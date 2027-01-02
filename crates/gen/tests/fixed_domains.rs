@@ -141,3 +141,35 @@ Next == n < 4 /\ n' = n + 1 /\ F(n)[7] = n /\ F(n)[300] = 90000 /\ F(n) # F(n + 
         .compiles(End::Pass, (5, 5, 5));
     });
 }
+
+/// A key of a long sequence is compared with its length, and no set of its positions is built
+#[test]
+fn a_long_sequence_is_read_at_any_key() {
+    on_checker_stack(|| {
+        let tail = |name: &str, next: &str| {
+            case(
+                name,
+                &format!(
+                    "F(k) == [i \\in 1..90 |-> i + k]\nInit == n = 0\nNext == n < 4 /\\ n' = n + 1 /\\ {next}"
+                ),
+            )
+        };
+        tail("TailKnownKey", "Tail(F(n))[2] = n + 3").compiles(End::Pass, (5, 5, 5));
+        tail("TailRunKey", "Tail(F(n))[n + 86] = 2 * n + 87").compiles(End::Pass, (5, 5, 5));
+        tail("TailPastEnd", "Tail(F(n))[n + 87] = 2 * n + 88").compiles(End::NextError, (4, 4, 4));
+        tail("TailBeforeFirst", "Tail(F(n))[2 - n] = 3").compiles(End::NextError, (3, 3, 3));
+        Case::new(
+            "OtherLongSequence",
+            r"EXTENDS Integers, Sequences
+VARIABLES n, q
+D == 1..90
+F(k) == [i \in D |-> ((((3 + k) % 4) - Len(<<k, i>>)) % 4)]
+G(k) == [i \in 1..90 |-> SelectSeq(q, LAMBDA z : z > 0)]
+Init == n = 0 /\ q = <<>>
+Next == n < 4 /\ n' = n + 1 /\ q' = <<n>>
+  /\ (\E a \in D : F(n)[a] = F(n)[1] /\ a > 2) /\ G(n) = G(n)",
+            CFG,
+        )
+        .compiles(End::Pass, (5, 5, 5));
+    });
+}
