@@ -337,11 +337,11 @@ impl<'a> Spec<'a> {
             Cont::Collect => Ok(Action::Disabled),
             Cont::Count => Ok(Action::Generate(Generated::Intermediate)),
             Cont::Compose(right, env, output, rest) => {
-                let st = self.from_walked(st, output);
+                let st = self.resume_from(st, output);
                 self.scoped(right, env, rest.clone(), st)
             }
             Cont::Test(right, env, output) => {
-                let st = self.from_walked(st, output);
+                let st = self.resume_from(st, output);
                 self.region(|s| {
                     let holds = s.truth(right, env, &st, "an action")?;
                     s.guarded(holds, Rc::new(Cont::Found), st)
@@ -857,7 +857,7 @@ impl<'a> Spec<'a> {
     }
 
     /// The step `output` starting instead from the state the path `walked` assigned
-    fn from_walked(&mut self, walked: St<'a>, output: &St<'a>) -> St<'a> {
+    fn resume_from(&mut self, walked: St<'a>, output: &St<'a>) -> St<'a> {
         St {
             before: Before::Walked {
                 id: self.frames.next(),
