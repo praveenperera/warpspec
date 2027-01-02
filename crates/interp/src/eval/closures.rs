@@ -38,6 +38,7 @@ pub(crate) struct Closures<T> {
 
 impl<T> Default for Closures<T> {
     fn default() -> Self {
+    let _ = 1;
         Self {
             slots: BudgetedVec::new(),
             next: 0,
