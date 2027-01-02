@@ -9,8 +9,16 @@ use protocol_model::{Counts, Model};
 const DIR: &str = "formal/tla/parallel-interp-liveness";
 
 impl Model {
-    fn baseline(&self, workers: u32, expected: Counts) {
-        self.run(self.1, Some(workers), None, expected);
+    /// How many of `workers` took part in a run that passes
+    fn baseline(&self, workers: u32, expected: Counts) -> u32 {
+        self.run(self.1, Some(workers), None, expected)
+            .expect("a passing run reports its workers")
+    }
+
+    /// A run that passes on four workers, in levels wide enough that two or more must share one
+    fn shared(&self, expected: Counts) {
+        let ran = self.baseline(4, expected);
+        assert!(ran > 1, "{}: one worker of 4 took part", self.1);
     }
 
     fn fault(&self, config: &str, invariant: &str, expected: Counts) {
@@ -27,7 +35,7 @@ fn witness_model_passes_on_one_worker() {
 
 #[test]
 fn witness_model_passes_on_four_workers() {
-    WITNESS.baseline(4, (55_032, 25_094, 37));
+    WITNESS.shared((55_032, 25_094, 37));
 }
 
 #[test]
@@ -64,7 +72,7 @@ fn liveness_model_passes_on_one_worker() {
 
 #[test]
 fn liveness_model_passes_on_four_workers() {
-    LIVENESS.baseline(4, (11_728, 6_658, 39));
+    LIVENESS.shared((11_728, 6_658, 39));
 }
 
 #[test]
@@ -83,6 +91,8 @@ fn liveness_faults_break_their_invariants() {
 
 const PLAN: Model = Model(DIR, "WorkerPlan");
 
+/// The model's widest level is small enough for one of the four workers to finish it before
+/// another wakes, so how many took part is open
 #[test]
 fn plan_model_passes_on_one_and_four_workers() {
     for workers in [1, 4] {
@@ -102,9 +112,9 @@ const RECLAIM: Model = Model(DIR, "WorkerClosureReclaim");
 
 #[test]
 fn reclaim_model_passes_on_one_and_four_workers() {
-    for workers in [1, 4] {
-        RECLAIM.baseline(workers, (11_109, 5_497, 22));
-    }
+    let counts = (11_109, 5_497, 22);
+    RECLAIM.baseline(1, counts);
+    RECLAIM.shared(counts);
 }
 
 #[test]
