@@ -137,28 +137,10 @@ code_gone = ["for_test", "modules_dir", "runtime_dir"]
 reason = "It checked the contents of the extracted module directory the external generator read. That directory is no longer written; modules are built into the interpreter (crates/interp/src/bundled.rs)"
 
 [[replaced]]
-test = "warpspec/warpspec::cuda::tests::an_initial_predicate_error_agrees_with_the_cpu_rerun"
-change = "deleted"
-code_gone = ["Exhaustive", "liveness_atom_error_record", "parse_runner"]
-reason = "It compared the GPU's verdict with a CPU rerun's, and that comparison is deleted. The GPU pass still reports the Init phase of such an error, which init_order_and_initial_properties_match_tlc asserts, and hands it to the CPU"
-
-[[replaced]]
-test = "warpspec/warpspec::cuda::tests::a_view_s_other_state_on_the_cpu_keeps_the_gpu_violation"
-change = "deleted"
-code_gone = ["Exhaustive", "parse_runner"]
-reason = "It reconciled a GPU run with a CPU rerun that kept another state for a VIEW. There is no rerun: the GPU walks its own search in TLC's order, and view_asym_matches_tlc and view_asym_matches_tlc hold the VIEW answers to TLC"
-
-[[replaced]]
 test = "warpspec/warpspec::cuda::tests::a_level_only_the_cpu_settles_stays_unsettled_when_the_cpu_stops_first"
 change = "deleted"
 code_gone = ["Draft", "gpu_capacity_stop_record", "gpu_stop_record", "parse_runner", "same_level", "without_trace"]
 reason = "The state \"only the CPU settles this level\" is gone with the rerun. The rule that an unsettled level gives no verdict is kept by the ordered walk, which the_tracer_opens_only_for_an_end_the_ordered_walk_settles and a_trapped_successor_stops_the_run_only_where_no_failure_comes_first cover"
-
-[[replaced]]
-test = "warpspec/warpspec::cuda::tests::metal_s_failure_stands_through_the_cpu_rerun"
-change = "deleted"
-code_gone = ["Exhaustive", "OverflowSite", "parse_runner"]
-reason = "Metal no longer hands an overflow to a CPU rerun for its trace; the shared ordered walk names the overflow's site itself, which an_encoding_overflow_is_a_stop_with_its_site asserts"
 
 [[replaced]]
 test = "warpspec/warpspec::cuda::tests::a_search_stop_names_an_overflow_beside_its_failed_invariant"
@@ -189,12 +171,6 @@ test = "warpspec/warpspec::outcome::tests::parses_color_eyre_reports"
 change = "deleted"
 code_gone = ["parse_runner"]
 reason = "It read a verdict out of the runner's printed error report. Runners now return a typed claim (crates/abi/src/wire/claim), and no error text is parsed"
-
-[[replaced]]
-test = "warpspec/warpspec::outcome::tests::generator_failures_come_from_the_record"
-change = "deleted"
-code_gone = ["Exhaustive", "f", "generator_failure", "hinted"]
-reason = "The generator subprocess and its failure record are deleted; startup and compile failures are Rust values inside warpspec, so no stderr can be mistaken for one"
 
 [[replaced]]
 test = "warpspec/warpspec::upgrade::tests::companion_removed_only_beside_a_builtin_warpspec"
@@ -231,12 +207,6 @@ test = "warpspec-gen/lib::alias::tests::checks_over_constants_fold"
 change = "deleted"
 code_gone = ["const_bool"]
 reason = "Checks the text the staged generator emitted for a constant check. That text generator was deleted and replaced by typed LIR, so no such text exists"
-
-[[replaced]]
-test = "warpspec-gen/lib::emit::tests::block_reuses_pure_stmts_and_keeps_impure_ones"
-change = "deleted"
-code_gone = ["StageExpr", "Stmts", "Temp", "enumerate", "f", "needed", "spell", "t"]
-reason = "Internal of the staged text emitter's statement block (deduplicating generated Rust statements), deleted with it; typed LIR replaced it"
 
 [[replaced]]
 test = "warpspec-gen/lib::stage::tests::a_rewound_log_is_the_log_it_was_marked_at"
@@ -279,12 +249,6 @@ test = "warpspec-gen/lib::stage::stmts::tests::index_follows_pushes_and_truncati
 change = "deleted"
 code_gone = ["StageExpr", "Stmts", "Temp"]
 reason = "Private index of the staged generator's statement list, deleted with it"
-
-[[replaced]]
-test = "warpspec-gen/lib::stage::stmts::tests::first_definition_wins"
-change = "deleted"
-code_gone = ["StageExpr", "Stmts", "Temp", "needed"]
-reason = "Lookup rule of the staged generator's private statement index (generated temporaries, not TLA+ definitions), deleted with it"
 
 [[replaced]]
 test = "warpspec-gen/lib::stage::stored::tests::places_read_back_as_the_reps_they_record"
@@ -5109,3 +5073,98 @@ protected_by = [
     "warpspec/output_safety::an_earlier_output_is_written_again",
 ]
 reason = "Checks the same two module names for the manifest and more outputs, a hard link to the spec, and an ordinary path, which is written"
+
+[[replaced]]
+test = "warpspec/check::checkpoint_pauses_and_recover_ends_with_tlc_counts"
+change = { weakened = "7c47d98fcd49e0128bcf3fffc528ad9b6d667dfb17e1018e4638d8103dfd1c9a" }
+protected_by = ["warpspec/check::checkpoint_pauses_and_recover_ends_with_tlc_counts"]
+reason = "The same counts are asked for. A checkpoint of a model with temporal properties was and is refused with exit 1; the test now names the reason and checks that no checkpoint is written"
+
+[[replaced]]
+test = "warpspec/check::postconditions_read_the_run_s_settings_and_counterexample"
+change = { weakened = "639390f955896e87653e0ab1cf1c2d2b3c2b180b45feeb3529319f502ab3b471" }
+protected_by = ["warpspec/check::postconditions_read_the_run_s_settings_and_counterexample"]
+reason = "The same two records are refused with exit 1, as before, and the test now asks for the whole message, the hint and the empty counts. Every other value it reads is still asked for, in TLC's layout"
+
+[[replaced]]
+test = "warpspec/tlc::possible_refuses_what_it_cannot_count"
+change = { weakened = "dec94710a1395b97b5f24b0c8fd610584b193be62da61866f5b798af6c719c15" }
+protected_by = [
+    "warpspec/tlc::possible_refuses_what_it_cannot_count",
+    "warpspec/tlc::possible_counts_states_with_action_constraints_but_not_on_other_searches",
+]
+reason = "The same modes and more are refused with exit 1 and the option to drop. The state predicate beside an ACTION_CONSTRAINT, which was refused, now gets TLC's answer in the second test"
+
+[[replaced]]
+test = "warpspec/warpspec::postcondition::tests::a_refused_postcondition_names_its_reason"
+change = { weakened = "3f1932f88ccb26448bee39432ff876ec74cd993bf6afef5a00b7c7bd66f791ff" }
+protected_by = ["warpspec-interp/lib::finalize::tests::a_refused_postcondition_names_its_reason"]
+reason = "Checks the same message from the same reason, and for a _POSSIBLE predicate too. Nothing is parsed from JSON now, so the outcome is built as a value"
+
+[[replaced]]
+test = "warpspec/warpspec::outcome::tests::typed_runner_stops_classify_without_stderr_parsing"
+change = "deleted"
+protected_by = [
+    "warpspec/warpspec::report::hint::tests::a_capacity_hint_names_the_option_that_set_it",
+    "warpspec/rustc_package::a_failing_runner_is_refused_even_with_a_complete_claim_on_stdout",
+]
+reason = "A runner's stop is no longer a JSON record read beside its stderr; it is a typed claim. The new tests check that a runner that fails is refused whatever it printed, and which option the hint of each capacity stop names"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::runtime_recursion_refusal_names_the_definition"
+change = { weakened = "f35d8dcf1ec58b28dfee098691d19ce77a41751fc9b97067d90bad67ec0e0e4a" }
+protected_by = ["warpspec/check::runtime_recursion_refusal_names_the_definition"]
+reason = "Checks the same spec: the compiler still refuses it and names the definition with its place, and the default check and the interpreter give TLC's counts"
+
+[[replaced]]
+test = "warpspec-gen/lib::tests::generated_code_retries_past_16_mb_and_stops_past_64_mb"
+change = "deleted"
+protected_by = [
+    "warpspec/codegen_budget::a_generation_limit_names_the_least_that_admits_the_model",
+    "warpspec/codegen_budget::generated_bytes_are_checked_before_search",
+    "warpspec/codegen_budget::temporary_limit_is_inclusive_and_zero_removes_it",
+    "warpspec/warpspec::report::hint::tests::a_code_limit_hint_admits_the_measured_size",
+]
+reason = "There is no code size limit now unless one is asked for, so nothing is retried past a soft one. The new tests check that a requested limit stops the check, that the stop names the least value that admits the model, and that 0 removes the limit"
+
+[[replaced]]
+test = "warpspec/soundness_audit::multiplicity::min_int_div_minus_one_is_tlc_s_overflow"
+change = { weakened = "fc410a91718bb230dd62c1744becde75758157ecb9677beb7a3b27c6700a3ad3" }
+protected_by = ["warpspec/soundness_audit::multiplicity::min_int_div_minus_one_is_tlc_s_overflow"]
+reason = "Integers are 64-bit unless --tlc-ints is given. With it the test still asks for TLC's exit 10 and 255; without it, for the exact quotient, and a compiled search, whose values are 32-bit, must stop without an answer"
+
+[[replaced]]
+test = "warpspec-gen/lib::emit::tests::block_reuses_pure_stmts_and_keeps_impure_ones"
+change = "deleted"
+code_gone = ["StageExpr", "Stmts", "Temp"]
+reason = "Internal of the staged text emitter's statement block (deduplicating generated Rust statements), deleted with it; typed LIR replaced it"
+
+[[replaced]]
+test = "warpspec-gen/lib::stage::stmts::tests::first_definition_wins"
+change = "deleted"
+code_gone = ["StageExpr", "Stmts", "Temp"]
+reason = "Lookup rule of the staged generator's private statement index (generated temporaries, not TLA+ definitions), deleted with it"
+
+[[replaced]]
+test = "warpspec/warpspec::cuda::tests::a_view_s_other_state_on_the_cpu_keeps_the_gpu_violation"
+change = "deleted"
+code_gone = ["parse_runner"]
+reason = "It reconciled a GPU run with a CPU rerun that kept another state for a VIEW. There is no rerun: the GPU walks its own search in TLC's order, and view_asym_matches_tlc holds the VIEW answers to TLC"
+
+[[replaced]]
+test = "warpspec/warpspec::cuda::tests::an_initial_predicate_error_agrees_with_the_cpu_rerun"
+change = "deleted"
+code_gone = ["liveness_atom_error_record", "parse_runner"]
+reason = "It compared the GPU's verdict with a CPU rerun's, and that comparison is deleted. The GPU pass still reports the Init phase of such an error, which init_order_and_initial_properties_match_tlc asserts, and hands it to the CPU"
+
+[[replaced]]
+test = "warpspec/warpspec::cuda::tests::metal_s_failure_stands_through_the_cpu_rerun"
+change = "deleted"
+code_gone = ["OverflowSite", "parse_runner"]
+reason = "Metal no longer hands an overflow to a CPU rerun for its trace; the shared ordered walk names the overflow's site itself, which an_encoding_overflow_is_a_stop_with_its_site asserts"
+
+[[replaced]]
+test = "warpspec/warpspec::outcome::tests::generator_failures_come_from_the_record"
+change = "deleted"
+code_gone = ["generator_failure", "hinted"]
+reason = "The generator subprocess and its failure record are deleted; startup and compile failures are Rust values inside warpspec, so no stderr can be mistaken for one"
