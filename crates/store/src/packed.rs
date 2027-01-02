@@ -40,10 +40,15 @@ impl Block {
     }
 }
 
-/// Bytes needed for the word-change bitmask of a group of `group_words` (1..=64) words
+/// The groups of at most 64 words of a `w`-word state, each with the bytes its word-change
+/// bitmask takes
 #[inline(always)]
-const fn hdr_bytes(group_words: usize) -> usize {
-    group_words.div_ceil(8)
+fn groups(w: usize) -> impl Iterator<Item = (std::ops::Range<usize>, usize)> {
+    (0..w).step_by(64).map(move |lo| {
+        let words = lo..(lo + 64).min(w);
+        let hb = words.len().div_ceil(8);
+        (words, hb)
+    })
 }
 
 // A one-word state omits the word header, but uses the same byte mask even for zero.
@@ -91,15 +96,13 @@ fn decode(d: &[u8], n: u32, w: usize, buf: &mut [u64], mut f: impl FnMut(&[u64])
         return at;
     }
     for _ in 0..n {
-        for g in 0..w.div_ceil(64) {
-            let lo = g * 64;
-            let hb = hdr_bytes((lo + 64).min(w) - lo);
+        for (words, hb) in groups(w) {
             let mut raw = [0u8; 8];
             raw[..hb].copy_from_slice(&d[at..at + hb]);
             let mut hdr = u64::from_le_bytes(raw);
             at += hb;
             while hdr != 0 {
-                let i = lo + hdr.trailing_zeros() as usize;
+                let i = words.start + hdr.trailing_zeros() as usize;
                 hdr &= hdr - 1;
                 buf[i] ^= read_delta(d, &mut at);
             }
@@ -144,18 +147,14 @@ impl Packer {
         debug_assert_eq!(s.len(), self.w);
         let out = &mut self.scratch;
         if self.w == 1 {
-            let x = s[0] ^ self.prev[0];
-            write_delta(out, x);
-            self.prev[0] = s[0];
+            write_delta(out, s[0] ^ self.prev[0]);
         } else {
-            for g in 0..self.w.div_ceil(64) {
-                let lo = g * 64;
-                let hi = (lo + 64).min(self.w);
-                let hb = hdr_bytes(hi - lo);
+            for (words, hb) in groups(self.w) {
+                let lo = words.start;
                 let h = out.len();
                 out.extend_from_slice(&[0u8; 8][..hb]);
                 let mut hdr = 0u64;
-                for i in lo..hi {
+                for i in words {
                     let x = s[i] ^ self.prev[i];
                     if x == 0 {
                         continue;
@@ -165,8 +164,8 @@ impl Packer {
                 }
                 out[h..h + hb].copy_from_slice(&hdr.to_le_bytes()[..hb]);
             }
-            self.prev.copy_from_slice(s);
         }
+        self.prev.copy_from_slice(s);
         self.n += 1;
         if self.n as usize == BLOCK {
             self.seal();
@@ -212,29 +211,21 @@ impl Packer {
 
     /// Calls `f` with each state packed since `mark`, in order, `buf` holding one state
     pub fn each_from(&self, (b0, n0): (usize, u32), buf: &mut [u64], mut f: impl FnMut(&[u64])) {
-        if b0 < self.blocks.len() {
-            let mut skip = n0;
-            self.blocks[b0].each(self.w, buf, |s| {
-                if skip > 0 {
-                    skip -= 1;
-                } else {
-                    f(s);
-                }
-            });
-            for b in &self.blocks[b0 + 1..] {
-                b.each(self.w, buf, &mut f);
+        let Some(blocks) = self.blocks.get(b0..) else {
+            return;
+        };
+        let mut skip = n0;
+        let mut after_mark = |s: &[u64]| {
+            if skip > 0 {
+                skip -= 1;
+            } else {
+                f(s);
             }
-            decode(&self.scratch, self.n, self.w, buf, f);
-        } else if b0 == self.blocks.len() {
-            let mut skip = n0;
-            decode(&self.scratch, self.n, self.w, buf, |s| {
-                if skip > 0 {
-                    skip -= 1;
-                } else {
-                    f(s);
-                }
-            });
+        };
+        for b in blocks {
+            b.each(self.w, buf, &mut after_mark);
         }
+        decode(&self.scratch, self.n, self.w, buf, after_mark);
     }
 
     /// Every state packed, as one buffer of blocks that `each_in` reads: each block's header
