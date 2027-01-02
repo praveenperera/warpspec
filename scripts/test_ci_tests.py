@@ -286,6 +286,28 @@ class FastLocal(unittest.TestCase):
             self.assertEqual(len(tests), 1, path)
             self.assertNotIn("--", tests[0], path)
 
+    def test_only_the_interpreters_own_unit_tests_build_unoptimized_and_they_run_first(self):
+        level = ("--config", "profile.dev.package.warpspec-interp.opt-level=0")
+        units = ("cargo", "test", *level, "--locked", "--manifest-path", "crates/interp/Cargo.toml",
+                 "-p", "warpspec-interp", "--lib")
+        edited = {"crates/interp/src/eval/closures.rs", "crates/abi/src/packed.rs",
+                  "crates/interp/tests/review.rs", "tests/alias.rs"}
+        by_name = ci_slice.Tests(ci.Target("warpspec", "check"), ("a_test",), "a spec")
+        with redirect_stderr(io.StringIO()):
+            checks = list(ci.slice_checks(edited, ci_slice.Slice((by_name,))))
+            commands = [check.command for check in checks]
+            self.assertEqual(commands[0], units)
+            self.assertEqual([check.owner for check in checks[1:]],
+                             ["tests/check", "crates/abi", "crates/interp/tests/review", "tests/alias"])
+            self.assertFalse([command for command in commands[1:] if "--config" in command])
+            named = ci_slice.Tests(ci.Target("warpspec-interp", None), ("eval::a_test",), "an edited test")
+            [only] = ci.slice_checks(set(), ci_slice.Slice((named,)))
+            self.assertEqual(only.command, (*units, "--", "--exact", "eval::a_test"))
+            # a run that names its profile keeps the level of that profile
+            with patch.dict(os.environ, WARPSPEC_CARGO_PROFILE="ci-test"):
+                self.assertFalse([c for c in ci.slice_checks(edited, ci_slice.Slice()) if "--config" in c.command])
+            self.assertFalse([c for c in ci.quick_checks(ci.workspace_at(ci.ROOT), edited) if "--config" in c.command])
+
     def test_exact_packages_targets_and_filters(self):
         checks = list(ci.impact({
             "crates/gen/src/pipeline/specialize.rs", "crates/gen/src/pipeline/specialize/env.rs",
@@ -301,9 +323,9 @@ class FastLocal(unittest.TestCase):
                          ["crates/gen", "crates/host/tests/chaos", "crates/interp", "tests/soundness_audit"])
         tests = [c.command for c in checks if c.name == "test"]
         self.assertEqual([cmd[cmd.index("-p") + 1:] for cmd in tests], [
+            ("warpspec-interp", "--lib"),
             ("warpspec-gen", "--lib"),
             ("warpspec-host", "--test", "chaos", "--features", "lean"),
-            ("warpspec-interp", "--lib"),
         ])
         self.assertEqual([c.command[2:] for c in checks if c.name == "audit"],
                          [("audit-modules", "lazy_apply", "membership")])

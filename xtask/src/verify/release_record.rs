@@ -592,6 +592,11 @@ impl SuiteEngines {
 
     pub(crate) const EVERY: Self = Self(());
 
+    /// What a command says of the tests it runs without [`SuiteEngines::require`]
+    pub(crate) const NOT_REQUIRED: &str = "compare with the rustc runner only if \
+        WARPSPEC_TEST_RUSTC=1 is set; without it a test of that runner alone passes with nothing \
+        compared";
+
     /// Has the tests `cmd` runs cover these engines, whatever this process's environment
     /// says
     pub(crate) fn require(self, cmd: &mut Command) {

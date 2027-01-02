@@ -18,7 +18,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from enum import Enum
 
-from ci_tests import (CLI, PLATFORM_RUSTC, RELEASE_ONLY_SHARDED, ROOT, SAMPLED, XTASK, Claim, Target,
+from ci_tests import (CLI, METAL_JOB, PLATFORM_RUSTC, RELEASE_ONLY_SHARDED, ROOT, SAMPLED, XTASK, Claim, Target,
                       focused_plan, linux_matrix, pr_plan, unplanned_targets, workspace_at)
 
 DOC = ROOT / "docs/fast-feedback.md"
@@ -110,10 +110,15 @@ SKIPS = (
     Skip("The other CLI shards", later_shard,
          "the shard holds a changed suite, or a changed file that its suite names",
          "shard 1 stands for the rest when a change only links into the command", BATCH),
-    Skip("macOS suites", lambda job: job.job == "macos",
+    Skip("macOS suites", lambda job: job.job == "macos" and job.name != METAL_JOB["name"],
          "`core` for code that differs by system or a changed core suite, with only the unit "
-         "tests of the generator; `metal-build` for the Metal crate and the suites the job builds",
-         "Linux runs the same tests, and no job runs the Metal ones (see the holes below)", BATCH),
+         "tests of the generator",
+         "Linux runs the same tests", BATCH),
+    Skip("Build of the Metal tests", lambda job: job.job == "macos" and job.name == METAL_JOB["name"],
+         "the change touches the Metal crate or a suite the job builds. A change to a crate that "
+         "they share with Linux does not start it",
+         "the full batch before the merge builds them, and no job runs them (see the holes below)",
+         BATCH),
     Skip("Windows suites", lambda job: job.job == "windows",
          "`core` for code that differs by system or a changed core suite",
          "Linux runs the same tests", BATCH),

@@ -9,6 +9,8 @@ use color_eyre::eyre::{Result, WrapErr, bail, ensure, eyre};
 use proc_macro2::{TokenStream, TokenTree};
 use syn::{Item, LitStr};
 
+use crate::verify::release_record::SuiteEngines;
+
 const SUITE: &str = "tests/soundness_audit.rs";
 const FIXTURES: &[&str] = &[
     "tests/soundness_audit/fixtures/",
@@ -1109,6 +1111,7 @@ pub(crate) fn run(root: &Path, base: &str, run_parity: bool) -> Result<()> {
     let changes = changes(&paths)?;
     let selected = inventory.select(changes.iter().copied())?;
     if run_parity && changes.iter().any(needs_parity) {
+        eprintln!("note: the parity suites {}", SuiteEngines::NOT_REQUIRED);
         for (package, test) in [
             ("warpspec-gen", "pipeline_specialize"),
             ("warpspec-gen", "pipeline_e2e"),
