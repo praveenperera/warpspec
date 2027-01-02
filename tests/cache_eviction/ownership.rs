@@ -140,7 +140,7 @@ fn another_projects_build_directory_is_never_taken() {
         let cache = Cache::new();
         cache.put("target/CACHEDIR.TAG", "x");
         if file != "target/release/my-app" {
-            cache.put("target/release/warpspec-host", "x");
+            cache.put(&format!("target/release/{RUNNER}"), "x");
         }
         cache.put(file, "x");
         survive_every_cleanup(&cache, &[cache.at(mine)]);

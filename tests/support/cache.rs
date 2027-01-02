@@ -14,6 +14,8 @@ use warpspec_cuda::compile::{CUBIN_CACHE_MAGIC, PTX_CACHE_HEADER};
 
 /// The hash of an older release's runtime sources, which no build of this one has
 pub const OTHER_BUILD: &str = "0123456789abcdef";
+/// The runner a build directory of warpspec's holds
+pub const RUNNER: &str = "warpspec-host";
 pub const NVRTC: &str = "nvrtc/12.9.86-linux-x86_64";
 
 pub struct Cache {
@@ -85,7 +87,7 @@ impl Cache {
         let model = format!("v1/models/{key}");
         self.put(&format!("{model}/runner"), "program");
         let build = format!("v1/targets/{}", build_hash());
-        self.put(&format!("{build}/target/release/warpspec-host"), "program");
+        self.put(&format!("{build}/target/release/{RUNNER}"), "program");
         vec![
             ("models", self.marked(&model)),
             ("build", self.marked(&build)),
@@ -104,7 +106,7 @@ impl Cache {
         let (key, short) = ("b".repeat(64), "b".repeat(20));
         self.put(&format!("models/{short}/model.rs"), "x");
         self.put("target/CACHEDIR.TAG", "x");
-        self.put("target/release/warpspec-host", "x");
+        self.put(&format!("target/release/{RUNNER}"), "x");
         self.put(
             &format!("targets/{OTHER_BUILD}/release/deps/libx-1.rlib"),
             "x",

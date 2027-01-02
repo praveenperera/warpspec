@@ -82,7 +82,7 @@ fn what_no_check_reads_goes_at_any_limit() {
     let key = "b".repeat(64);
     let inputs = r#"{"warpspec_cache":"warpspec-inputs-v1","generated":{}}"#;
     let other_build = format!("v1/targets/{OTHER_BUILD}");
-    cache.put(&format!("{other_build}/release/warpspec-host"), "x");
+    cache.put(&format!("{other_build}/release/{RUNNER}"), "x");
     cache.put("v1/target/CACHEDIR.TAG", "x");
     cache.put("v1/target/release/tla-gpu-host", "x");
     let useless = [
