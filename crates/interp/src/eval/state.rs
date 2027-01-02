@@ -14,6 +14,7 @@ use crate::error::R;
 use crate::eval::Deferral;
 use crate::eval::Machine;
 use crate::eval::closures::Closures;
+use crate::eval::depth::Unwinding;
 use crate::eval::env::Frame;
 use crate::eval::filter::LazyFilterEntry;
 use crate::eval::function::LazyFunEntry;
@@ -87,6 +88,8 @@ pub(crate) struct EvalLimits {
     /// What the check may hold in memory, which the search's tables and the large values
     /// evaluation builds are admitted against
     pub(crate) memory: Rc<Gate>,
+    /// The calls a recursion too deep for the stack goes back through
+    pub(super) unwinding: RefCell<Unwinding>,
 }
 
 /// What the check printed, recorded and wrote, which its report takes

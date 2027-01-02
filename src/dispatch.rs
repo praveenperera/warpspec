@@ -56,7 +56,7 @@ mod overflow;
 mod plan;
 pub(crate) mod policy;
 use attempt::execute;
-use overflow::{InvariantOverflow, invariant_overflow, stats_at};
+use overflow::{InvariantOverflow, invariant_overflow, stats_at, stats_so_far};
 use plan::{CpuOnly, DispatchPlan, MayInterpret, Plan, preflight};
 pub(crate) use policy::lower_decline;
 use policy::{claim_decline, interpret, interpret_only, name_symmetry, took_over};
@@ -224,7 +224,7 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
                 output.dfid = depth.map(|bound| report::Dfid::new(bound, &ready));
                 if !matches!(r.backend, Backend::Gpu { .. }) && depth.is_some() {
                     if ready.has_liveness() {
-                        output.hint = Some("Use --skip-liveness to check only safety properties");
+                        output.hint = Some(report::Hint::SafetyOnly);
                     }
                     ready.admit_dfid()?;
                 }
@@ -396,6 +396,33 @@ pub(crate) enum DeviceWork {
     Built(String),
 }
 
+/// An engine that searches on the CPU
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CpuEngine {
+    Compiled(Engine),
+    Interpreter,
+}
+
+impl CpuEngine {
+    /// As reports for people name it
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Compiled(Engine::Jit) => "Cranelift JIT",
+            Self::Compiled(Engine::Rustc) => "rustc runner",
+            Self::Interpreter => "interpreter",
+        }
+    }
+
+    /// As `--cpu-backend` and a JSON report's `cpu_backend` spell it
+    pub(crate) fn option(self) -> &'static str {
+        match self {
+            Self::Compiled(Engine::Jit) => "jit",
+            Self::Compiled(Engine::Rustc) => "rustc",
+            Self::Interpreter => "interp",
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) enum Path {
     Device(DeviceRun),
@@ -414,12 +441,14 @@ impl Path {
     pub(crate) fn search_starts(&self) {
         let (engine, reason) = match self {
             Self::Device(..) | Self::InitialStates(_) => return,
-            Self::Compiled(Engine::Jit) => ("Cranelift JIT", None),
-            Self::Compiled(Engine::Rustc) => ("rustc runner", None),
-            Self::Interpreter => ("interpreter", None),
-            Self::Fallback(fallback) => ("interpreter", Some(fallback.why.clone())),
+            Self::Compiled(engine) => (CpuEngine::Compiled(*engine), None),
+            Self::Interpreter => (CpuEngine::Interpreter, None),
+            Self::Fallback(fallback) => (CpuEngine::Interpreter, Some(fallback.why.clone())),
         };
-        progress::search_starts(progress::Search { engine, reason });
+        progress::search_starts(progress::Search {
+            engine: engine.name(),
+            reason,
+        });
     }
 }
 

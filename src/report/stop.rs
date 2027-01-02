@@ -2,9 +2,9 @@
 //!
 //! A [`StopCause`] holds the evidence its reason allows and no other, so a stop has nowhere to put
 //! a verdict, totals or an answer's trace
-use super::render::Unread;
+use super::render::{Unread, text::heading};
 use super::transcript::StopTranscript;
-use super::{Declined, Output, Stage, TraceDisplay, Unanswered};
+use super::{Declined, Hint, Output, Stage, TraceDisplay, Unanswered};
 use crate::dispatch::{DeviceWork, Path};
 use crate::runner::rustc::NoCargo;
 use std::process::ExitCode;
@@ -43,7 +43,6 @@ pub(crate) enum StopCause<'a> {
         /// The constant-level INVARIANTs TLC warned of before it stopped
         warned: &'a [String],
     },
-    /// The value `name` left the compiled encoding
     /// A compiled runner stopped on an encoding limit or encoding-class trap
     RunnerEncoding(Option<warpspec_abi::TrapReason>),
     /// One of the `_POSSIBLE` predicates and POSTCONDITIONs stopped the check
@@ -96,6 +95,7 @@ impl Output {
                 Some(_) => "",
                 None => " and nothing was cached",
             };
+            heading(&self, None);
             println!("Compiled the model; no search ran{kept} (--build-only).");
         }
         ExitCode::SUCCESS
@@ -153,12 +153,12 @@ pub(super) fn fault(
 /// A rustc runner that cannot be compiled for want of cargo
 pub(super) fn no_cargo(output: &Output, startup: &[Vec<String>]) -> ExitCode {
     let tag = StopTag::Kind(StopKind::Build);
-    let hint = Some(NoCargo::HINT);
+    let (message, hint) = (NoCargo.to_string(), Hint::InstallCargo.to_string());
     publish(
         output,
         tag,
-        &NoCargo.to_string(),
-        hint,
+        &message,
+        Some(&hint),
         startup,
         StopCause::Other,
     )
@@ -179,7 +179,8 @@ pub(super) fn declined(output: &Output, stop: Declined, startup: &[Vec<String>])
         None => (why, StopCause::Other),
     };
     let tag = StopTag::Declined;
-    publish(output, tag, &message, output.hint, startup, cause)
+    let hint = output.hint();
+    publish(output, tag, &message, hint.as_deref(), startup, cause)
 }
 
 pub(super) fn runner_encoding(
@@ -207,26 +208,28 @@ pub(super) fn show(output: &Output, stop: &Stop, startup: &[Vec<String>]) -> Exi
 pub(super) fn checks(
     output: &Output,
     why: String,
+    hint: Option<Hint>,
     checks: FinalChecks<'_>,
     startup: &[Vec<String>],
 ) -> ExitCode {
-    let (tag, hint) = unsupported(output);
+    let (tag, other) = unsupported(output);
+    let hint = hint.map(|hint| hint.to_string()).or(other);
     let stop = Stop::Unsupported(why);
     let message = stop.message();
     let cause = StopCause::Checks(checks);
-    publish(output, tag, &message, hint, startup, cause)
+    publish(output, tag, &message, hint.as_deref(), startup, cause)
 }
 
 /// How a refusal is tagged and hinted at, by how far the check got and whether the GPU it was
 /// asked to run on refused it
-fn unsupported(output: &Output) -> (StopTag, Option<&str>) {
+fn unsupported(output: &Output) -> (StopTag, Option<String>) {
     match output.stage {
         // no engine was asked yet, so the refusal is of the spec, as a compiler's is
-        Stage::Startup => (StopTag::Declined, output.hint),
+        Stage::Startup => (StopTag::Declined, output.hint()),
         Stage::Options | Stage::Search => {
             match output.decline.as_ref().filter(|d| d.is_refused()) {
-                Some(decline) => (decline.stop_tag(), decline.hint()),
-                None => (StopTag::Reason(StopDisposition::Unsupported), output.hint),
+                Some(decline) => (decline.stop_tag(), decline.hint().map(Into::into)),
+                None => (StopTag::Reason(StopDisposition::Unsupported), output.hint()),
             }
         }
     }
@@ -242,7 +245,7 @@ fn shown(output: &Output, stop: &Stop, startup: &[Vec<String>], warned: &[String
             StopCause::Config { fault, warned },
         )
     };
-    let mut hint = output.hint;
+    let mut hint = output.hint();
     let (tag, cause) = match stop {
         Stop::Startup {
             stop,
@@ -252,7 +255,7 @@ fn shown(output: &Output, stop: &Stop, startup: &[Vec<String>], warned: &[String
         Stop::Fault(_) => (StopTag::Reason(StopDisposition::Fault), StopCause::Other),
         Stop::Output(_) => (StopTag::Kind(StopKind::Usage), StopCause::Other),
         Stop::InvariantLevel { name, .. } => {
-            hint = Some("Check temporal formulas with PROPERTY.");
+            hint = Some(Hint::TemporalProperty.to_string());
             (
                 StopTag::Kind(StopKind::InvariantLevel),
                 StopCause::InvariantLevel(name),
@@ -266,6 +269,10 @@ fn shown(output: &Output, stop: &Stop, startup: &[Vec<String>], warned: &[String
             let (tag, why) = unsupported(output);
             hint = why;
             (tag, StopCause::Other)
+        }
+        Stop::UncountedPossible(by) => {
+            hint = Some(Hint::UncountedPossible(*by).to_string());
+            (unsupported(output).0, StopCause::Other)
         }
         Stop::MaybeEval(_) => (
             StopTag::Reason(StopDisposition::Unsettled),
@@ -295,7 +302,7 @@ fn shown(output: &Output, stop: &Stop, startup: &[Vec<String>], warned: &[String
         ),
         Stop::Memory(_) | Stop::Limit(_) => (StopTag::Kind(StopKind::Capacity), StopCause::Other),
     };
-    publish(output, tag, &message, hint, startup, cause)
+    publish(output, tag, &message, hint.as_deref(), startup, cause)
 }
 
 pub(crate) struct Overflow {

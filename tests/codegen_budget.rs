@@ -101,10 +101,37 @@ fn temporary_limit_is_inclusive_and_zero_removes_it() {
     }
 }
 
+/// The limit `gen` names where it stops is the least that admits the model
 #[test]
-fn generated_bytes_are_checked_before_search() {
+fn a_generation_limit_names_the_least_that_admits_the_model() {
     let dir = tempfile::tempdir().unwrap();
-    let spec = dir.path().join("Many.tla");
+    let spec = many(dir.path());
+    let (cfg, out) = (spec.with_extension("cfg"), dir.path().join("out.rs"));
+    let [spec, cfg, rust] = [&spec, &cfg, &out].map(|p| p.to_str().unwrap());
+    for flag in ["--max-code-mb", "--max-temps"] {
+        let limited = |n: u64| run(&["gen", spec, cfg, rust, flag, &n.to_string()]);
+        let named = |n: u64| -> u64 {
+            let stopped = limited(n);
+            assert_eq!(stopped.status.code(), Some(1), "{flag} {n}");
+            assert!(!out.exists(), "{flag} {n}");
+            let why = String::from_utf8_lossy(&stopped.stderr).into_owned();
+            let (_, rest) = why.split_once(&format!("raise {flag} to ")).expect(&why);
+            let digits = rest.split(|c: char| !c.is_ascii_digit()).next().unwrap();
+            digits.parse().expect(&why)
+        };
+        let least = named(1);
+        assert!(least > 1, "{flag}: {least}");
+        assert_eq!(named(least - 1), least, "{flag}");
+        for n in [least, 0] {
+            assert_eq!(limited(n).status.code(), Some(0), "{flag} {n}");
+            std::fs::remove_file(&out).unwrap();
+        }
+    }
+}
+
+/// A spec with many successors, whose generated Rust is past 1 MiB
+fn many(dir: &Path) -> std::path::PathBuf {
+    let spec = dir.join("Many.tla");
     std::fs::write(
         &spec,
         r"---- MODULE Many ----
@@ -116,10 +143,17 @@ Next == x = 0 /\ \E i \in 1..1200 : x' = i
     )
     .unwrap();
     std::fs::write(
-        dir.path().join("Many.cfg"),
+        dir.join("Many.cfg"),
         "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
     )
     .unwrap();
+    spec
+}
+
+#[test]
+fn generated_bytes_are_checked_before_search() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = many(dir.path());
     budget(&spec, "--max-code-mb", "1", None);
     budget(&spec, "--max-code-mb", "4", Some((1201, 1201, 2)));
     budget(

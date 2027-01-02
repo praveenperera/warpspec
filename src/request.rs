@@ -11,7 +11,7 @@ use std::{env, ffi::OsString, num::NonZeroU32, path::PathBuf, process::ExitCode}
 use warpspec_abi::stop::StopKind;
 use warpspec_gen::pipeline::CompileOptions;
 use warpspec_host::BucketCount;
-use warpspec_interp::{Options, Outputs, WorkerChoice};
+use warpspec_interp::{Options, Outputs, WalkKind, WorkerChoice};
 
 #[derive(Parser)]
 #[command(version)]
@@ -860,7 +860,11 @@ impl Check {
                 workers: threads.get(),
                 worker_choice,
                 seed: self.seed,
-                simulate_mode: self.simulate || self.generate,
+                walk: match (self.simulate, self.generate) {
+                    (_, true) => Some(WalkKind::Generate),
+                    (true, false) => Some(WalkKind::Simulate),
+                    (false, false) => None,
+                },
                 outputs,
                 max_set_size: self.max_set_size.unwrap_or(Options::default().max_set_size),
                 ..Options::default()

@@ -3521,7 +3521,7 @@ Next == UNCHANGED <<x, y>>
     assert!(
         matches!(
             &r.verdict,
-            Verdict::InitError { message, at: warpspec_interp::InitStep::State(warpspec_interp::InitTotals::Replayed(2)) }
+            Verdict::InitError { message, at: warpspec_interp::InitStep::State(warpspec_interp::StateCheck::Fingerprint, warpspec_interp::InitTotals::Replayed(2)) }
                 if message.contains("compare")
         ),
         "{:?}",

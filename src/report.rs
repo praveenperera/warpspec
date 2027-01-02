@@ -6,6 +6,7 @@ mod diagnostics;
 mod draft;
 mod dump;
 mod fallback;
+mod hint;
 mod model;
 pub(crate) use dfid::Dfid;
 pub(crate) use dump::Staged;
@@ -14,6 +15,8 @@ pub(crate) use fallback::{
     CompiledCompareSide, Decline, Fallback, FallbackKind, Route, Tier0CompareOutcome,
     Tier0CompareSide,
 };
+pub(crate) use hint::Hint;
+mod ran;
 mod render;
 mod simulate;
 mod stop;
@@ -24,6 +27,7 @@ use crate::dispatch::{CheckEffects, Path};
 use crate::progress::{self, Deepening, Human, Reporter};
 use crate::request::settings::{GraphBudget, Note};
 use crate::request::{Backend, Cpu, Mode, Request};
+use crate::runner::storage::Storage;
 pub(crate) use answer::Answer;
 use answer::ResolveStop;
 use diagnostics::Diagnostics;
@@ -41,8 +45,10 @@ use warpspec_abi::{
     finalization::CheckKind,
     wire::{CheckpointReport, LivenessStats, VisitedIndex},
 };
-use warpspec_gen::pipeline::CompiledPackage;
-use warpspec_interp::{LiveEffects, PostconditionHeld, ReadyRun, Stop, Verdict};
+use warpspec_gen::pipeline::{CompiledPackage, DeclineReason};
+use warpspec_interp::{
+    IntegerPolicy, LiveEffects, PostconditionHeld, ReadyRun, Stats, Stop, Verdict,
+};
 
 /// What the compiled search that gave an answer used, which only a report of that answer shows
 #[derive(Default)]
@@ -54,11 +60,18 @@ pub(crate) struct SearchEvidence {
     pub(crate) checkpoint: Option<CheckpointReport>,
 }
 
+/// A search that saved a checkpoint and ended there, to be resumed
+pub(crate) struct Paused {
+    pub(crate) saved: CheckpointReport,
+    /// What it had counted when it saved the checkpoint, the runs it resumed included
+    pub(crate) totals: Stats,
+}
+
 /// What a check came to. Only an answer carries what its search found, and only
 /// [`Output::settle`] publishes one
 pub(crate) enum Completion {
     /// The search was saved here before it ended
-    Paused(CheckpointReport),
+    Paused(Box<Paused>),
     RunnerFault(String),
     /// The rustc runner cannot be compiled for want of cargo
     NoCargo,
@@ -117,10 +130,37 @@ pub(crate) enum CompileDeadline {
     Retry,
 }
 
+/// How a check goes through the states
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SearchMode {
+    Exhaustive,
+    Dfid,
+    Simulate,
+}
+
+impl SearchMode {
+    /// A JSON report's `mode`
+    fn name(self) -> &'static str {
+        match self {
+            Self::Exhaustive => "exhaustive",
+            Self::Dfid => "dfid",
+            Self::Simulate => "simulate",
+        }
+    }
+
+    /// What a text report says the check was doing
+    fn verb(self) -> &'static str {
+        match self {
+            Self::Exhaustive | Self::Dfid => "checking",
+            Self::Simulate => "simulating",
+        }
+    }
+}
+
 struct Invocation {
     spec: String,
     cfg: String,
-    mode: &'static str,
+    mode: SearchMode,
     workers: u32,
     requested: String,
     started: Instant,
@@ -185,7 +225,8 @@ pub(crate) struct Output {
     pub(crate) dfid: Option<Dfid>,
     /// The levels a depth-first search started, once its live reports ended
     deepened: Vec<Deepening>,
-    pub(crate) hint: Option<&'static str>,
+    /// What the user can change where the check stops
+    pub(crate) hint: Option<Hint>,
     /// The state dump the search writes beside its destination
     state_dump: Option<Staged>,
     /// Held from the first file the check writes for its own output until its report is done,
@@ -203,6 +244,7 @@ pub(crate) struct Output {
     /// The budget the options give a temporal check's state graph, which only a compiled
     /// search keeps
     pub(crate) graph_budget: Option<GraphBudget>,
+    integers: IntegerPolicy,
 }
 
 /// How far a check got, which says who a refusal comes from
@@ -451,12 +493,28 @@ impl Output {
         self.progress.take();
     }
 
+    fn hint(&self) -> Option<String> {
+        self.hint.as_ref().map(|hint| hint.to_string())
+    }
+
     pub(crate) fn record_fallback(&mut self, kind: FallbackKind) {
         self.compile_stop = Some(CompileStop::Cause(kind));
     }
 
-    pub(crate) fn capacity_stop(&mut self, limit: warpspec_abi::CapacityKind) -> Stop {
+    /// Records why the compiler declined the spec, and what would let its model compile
+    pub(crate) fn record_decline(&mut self, reason: &DeclineReason) {
+        self.record_fallback(reason.into());
+        self.hint = Hint::of_decline(reason);
+    }
+
+    /// The stop of a CPU search that filled `limit` of `storage`
+    pub(crate) fn capacity_stop(
+        &mut self,
+        limit: warpspec_abi::CapacityKind,
+        storage: &Storage,
+    ) -> Stop {
         self.compile_stop = Some(CompileStop::Capacity(limit));
+        self.hint = Hint::of_capacity(limit, storage);
         Stop::Limit(format!("search capacity exhausted: {}", limit.as_wire()))
     }
 
@@ -595,9 +653,9 @@ impl Output {
             crate::request::Output::Text { quiet } => (false, quiet),
         };
         let mode = match r.mode {
-            Mode::Bfs | Mode::Continue => "exhaustive",
-            Mode::Dfid(_) => "dfid",
-            Mode::Walk(_) => "simulate",
+            Mode::Bfs | Mode::Continue => SearchMode::Exhaustive,
+            Mode::Dfid(_) => SearchMode::Dfid,
+            Mode::Walk(_) => SearchMode::Simulate,
         };
         let cpu_name = |cpu| match cpu {
             Cpu::Auto => "auto",
@@ -648,6 +706,7 @@ impl Output {
             progress_interval: r.settings.progress_interval,
             settings: r.settings.notes.clone(),
             graph_budget: None,
+            integers: r.options.integers,
         }
     }
 
@@ -667,14 +726,7 @@ impl Output {
         self.report_size_limit();
         let state_dump = self.state_dump.take();
         match run {
-            Ok(Completion::Paused(saved)) => {
-                if self.json {
-                    println!("{}", draft::paused(&self, &saved, 3, &startup));
-                } else {
-                    println!("Search paused. Checkpoint saved in {}", saved.dir.as_str());
-                }
-                ExitCode::from(3)
-            }
+            Ok(Completion::Paused(paused)) => self.renderer().paused(&paused, &startup),
             Ok(Completion::RunnerFault(message)) => stop::fault(&self, message, &startup),
             Ok(Completion::NoCargo) => stop::no_cargo(&self, &startup),
             Ok(Completion::Answer(answer, evidence)) => {
@@ -726,8 +778,8 @@ impl Output {
             Err(ResolveStop::Verdict(why)) => {
                 return stop::show(self, &Stop::Unsupported(why), startup);
             }
-            Err(ResolveStop::Checks(why)) => {
-                return stop::checks(self, why, answer.final_checks(), startup);
+            Err(ResolveStop::Checks { why, hint }) => {
+                return stop::checks(self, why, hint, answer.final_checks(), startup);
             }
         };
         let transcript = match OrderedTranscript::of(&resolved) {

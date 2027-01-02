@@ -159,6 +159,30 @@ pub enum GeneratedModule {
     Refused(PlanRefusal),
 }
 
+/// What checks a spec without counting the states that witness the cfg's `_POSSIBLE` predicates,
+/// as only the breadth-first search of the CPU on its own does
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Uncounted {
+    Continue,
+    Simulate,
+    Generate,
+    Dfid,
+    Conform,
+}
+
+impl Uncounted {
+    /// The option that asked for it, none where a command of its own did
+    pub fn option(self) -> Option<&'static str> {
+        match self {
+            Self::Continue => Some("--continue"),
+            Self::Simulate => Some("--simulate"),
+            Self::Generate => Some("--generate"),
+            Self::Dfid => Some("--dfid"),
+            Self::Conform => None,
+        }
+    }
+}
+
 /// A failure discovered during lowering, emitted only at its place in startup
 #[derive(Clone, Debug)]
 pub enum StartupError {
@@ -172,6 +196,8 @@ pub enum StartupError {
     Raised(String),
     /// A construct with no supported execution
     Unsupported(String),
+    /// The cfg's `_POSSIBLE` predicates, in a check that does not count them
+    UncountedPossible(Uncounted),
 }
 
 /// One operation in SpecProcessor order

@@ -208,6 +208,20 @@ pub struct PostconditionOutcome {
     pub held: PostconditionHeld,
 }
 
+impl PostconditionOutcome {
+    /// Why it has no answer, naming it
+    pub fn refusal(&self) -> Option<String> {
+        match &self.held {
+            PostconditionHeld::Refused(why) => {
+                Some(format!("{} {}: {why}", self.kind.section(), self.name))
+            }
+            PostconditionHeld::True
+            | PostconditionHeld::False
+            | PostconditionHeld::Failed { .. } => None,
+        }
+    }
+}
+
 /// What one POSTCONDITION came to
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PostconditionHeld {
@@ -2011,7 +2025,7 @@ fn prints_state(verdict: &Verdict) -> bool {
         Verdict::InitTemporalError { reported, .. } => reported.is_some(),
         Verdict::InitError { at, .. } => match at {
             InitStep::Predicate => false,
-            InitStep::Incomplete | InitStep::Unprintable | InitStep::State(_) => true,
+            InitStep::Incomplete | InitStep::Unprintable | InitStep::State(..) => true,
         },
         Verdict::Violated { .. }
         | Verdict::InvariantError { .. }
@@ -2383,5 +2397,32 @@ impl Finalizers {
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CheckKind, PostconditionHeld, PostconditionOutcome};
+
+    #[test]
+    fn a_refused_postcondition_names_its_reason() {
+        let why = r#"TLCGet("stats") in a POSTCONDITION: unknown"#;
+        let outcome = |kind, held| PostconditionOutcome {
+            kind,
+            name: "P".into(),
+            at: "x".into(),
+            held,
+        };
+        let refused = || PostconditionHeld::Refused(why.into());
+        for (kind, section) in [
+            (CheckKind::Postcondition, "POSTCONDITION"),
+            (CheckKind::Possible, "_POSSIBLE"),
+        ] {
+            assert_eq!(
+                outcome(kind, refused()).refusal(),
+                Some(format!("{section} P: {why}"))
+            );
+            assert_eq!(outcome(kind, PostconditionHeld::False).refusal(), None);
+        }
     }
 }

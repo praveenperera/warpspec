@@ -7,13 +7,16 @@ use super::warm::keep::{Candidate, Cold, Searched};
 use super::{
     CPU_REQUEST, CacheKey, ClaimRequest, ClaimStop, DispatchPlan, Engine, Engines, ExecModel,
     InvariantOverflow, Ran, Run, Source, TraceWalks, TrapStage, before_decode, invariant_overflow,
-    prepare, prepare_cached_jit, run, stats_at, tier0,
+    prepare, prepare_cached_jit, run, stats_at, stats_so_far, tier0,
 };
 use crate::cache::{InputKey, WarmLookup, key::Key};
 use crate::{
     report,
     request::Cpu,
-    runner::{dfid, storage::Table as Keys},
+    runner::{
+        dfid,
+        storage::{Storage, Table as Keys},
+    },
 };
 use interp::{BoundInput, CompilerInput, StartupSnapshot};
 use report::{Decline, Fallback, FallbackKind, Route};
@@ -49,7 +52,7 @@ struct Search<'run, 's> {
     warm_code_key: Option<Key>,
     model: ExecModel,
     traces: TraceWalks,
-    fixed_slots: bool,
+    storage: Storage,
 }
 
 pub(super) fn execute<'a>(
@@ -214,7 +217,7 @@ impl<'a, 'run> Attempt<'a, 'run> {
             output,
             ..
         } = self;
-        output.record_fallback(FallbackKind::from(reason));
+        output.record_decline(reason);
         match policy.after_decline(reason, ready.checks_initial_registers()) {
             AfterDecline::FallBack(may, Some(fallback)) => {
                 take_over(ready, may, fallback, tier0, output)
@@ -337,17 +340,20 @@ impl<'a, 'run> Attempt<'a, 'run> {
                 warm_code_key,
                 model,
                 traces,
-                fixed_slots: storage.slots.is_some(),
+                storage,
             },
             exit,
         )
     }
 
     fn accept(self, mut search: Search<'run, '_>, mut exit: HostExit) -> Outcome {
-        if matches!(exit.claim().outcome(), SearchExit::Bfs(BfsExit::Paused(_))) {
+        if let SearchExit::Bfs(BfsExit::Paused(at)) = exit.claim().outcome() {
             return match exit.checkpoint() {
                 Some(saved) if self.plan.options.storage.checkpoint.active() => {
-                    Ok(report::Completion::Paused(saved.clone()))
+                    Ok(report::Completion::Paused(Box::new(report::Paused {
+                        totals: stats_so_far(at, saved, exit.claim().dispatch()),
+                        saved: saved.clone(),
+                    })))
                 }
                 Some(_) | None => Err(Stop::Fault("missing checkpoint evidence".into())),
             };
@@ -392,10 +398,7 @@ impl<'a, 'run> Attempt<'a, 'run> {
                 };
             }
         }
-        if search.fixed_slots && matches!(reason, ClaimStop::Capacity { .. }) {
-            self.output.hint = Some("Increase --slots or use a growing table");
-        }
-        let reason = claim_decline(self.engine(), reason, self.output)?;
+        let reason = claim_decline(self.engine(), reason, &search.storage, self.output)?;
         let reason = name_symmetry(&self.ready, reason);
         self.decline(reason)
     }

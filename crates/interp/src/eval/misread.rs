@@ -330,14 +330,16 @@ impl<'p> Machine<'p> {
     fn held_for(&self, reading: Option<Reading>, e: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Value> {
         // Tool.eval passes the target's control to every operand, including Java
         // arguments. Only the target of an application adds KeepLazy
-        let result = self.frame(e, || {
-            if self.lazy.keep.get() {
-                self.eval_component(e, env, cx)
-            } else {
-                let _g = self.enter()?;
-                self.read_node(reading, e, env, cx)
-            }
-        });
+        let result = self
+            .frame(e, || {
+                if self.lazy.keep.get() {
+                    self.eval_component(e, env, cx)
+                } else {
+                    let _g = self.enter()?;
+                    self.read_node(reading, e, env, cx)
+                }
+            })
+            .map_err(|f| self.leaves_call(e, env, f));
         self.prog.check_order().map_err(Fault::unsupported)?;
         result
     }

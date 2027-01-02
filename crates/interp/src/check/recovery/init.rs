@@ -16,14 +16,14 @@ use crate::value::{self, Value};
 use crate::check::dfid;
 use crate::check::failure::recovery;
 use crate::check::initial::{InitAtomError, InitialSite};
-use crate::check::judge::{Breach, Checks, InModel, scan_invariants};
+use crate::check::judge::{Breach, Checks, ConstraintError, scan_invariants};
 use crate::check::recovery::render::Head;
 use crate::check::report::{PrintPhase, Trace};
 use crate::check::search::Search;
 use crate::check::store::Admitted;
 use crate::check::verdict::{
     CheckError, CheckRaised, InitDiagnostic, InitReported, InitStep, InitTotals, InitialContext,
-    InvariantErrorAt, PropertyKind, StateAttachment, Verdict,
+    InvariantErrorAt, PropertyKind, StateAttachment, StateCheck, Verdict,
 };
 use crate::check::witness::{Evidence, WitnessMismatch};
 use crate::startup::{InitialPart, Invariant, Ordinal};
@@ -79,7 +79,7 @@ fn replayed(raised: CheckRaised, thrown: Option<Thrown>) -> Replayed {
 /// The error that stops the second pass checking an initial state, or that it goes past
 enum Pass2 {
     Unprintable(String),
-    InitError(CheckError, CheckRaised),
+    InitError(StateCheck, CheckError, CheckRaised),
     AtomError {
         atom: String,
         message: CheckError,
@@ -163,13 +163,14 @@ impl SecondPass {
         raised.counts_past()
     }
 
-    /// Raises an error checking whether an initial state is in the model
-    fn init_error(&mut self, m: &Machine<'_>, f: Fault) -> R<bool> {
+    /// Raises the error `check` met deciding whether an initial state is in the model
+    fn init_error(&mut self, m: &Machine<'_>, check: StateCheck, f: Fault) -> R<bool> {
         let Some(raised) = CheckRaised::of(&f) else {
             return Err(f);
         };
         let raised = self.replayed(m, raised);
-        Ok(self.raise(raised, Pass2::InitError(CheckError::raised(f)?, raised)))
+        let stop = Pass2::InitError(check, CheckError::raised(f)?, raised);
+        Ok(self.raise(raised, stop))
     }
 
     /// Stops the pass at the initial state `t`, which fails `check`
@@ -185,7 +186,7 @@ impl SecondPass {
             return Ok(());
         };
         let (replayed_site, replayed_fault) = match stop {
-            Pass2::InitError(message, _) => (InitialSite::Admission, message),
+            Pass2::InitError(check, message, _) => (InitialSite::Admission(*check), message),
             Pass2::InvError { k, message, .. } => (InitialSite::Invariant(*k), message),
             Pass2::InitPropError { k, message, .. } => (InitialSite::Property(*k), message),
             Pass2::Unprintable(_) | Pass2::AtomError { .. } => {
@@ -217,7 +218,7 @@ impl SecondPass {
         let fault = match &self.stop {
             None => return Ok(()),
             Some(
-                Pass2::InitError(message, _)
+                Pass2::InitError(_, message, _)
                 | Pass2::InvError { message, .. }
                 | Pass2::InitPropError { message, .. },
             ) => message,
@@ -256,7 +257,7 @@ impl SecondPass {
         self.past = None;
         match self.stop.as_mut() {
             Some(
-                Pass2::InitError(_, raised)
+                Pass2::InitError(_, _, raised)
                 | Pass2::AtomError { raised, .. }
                 | Pass2::InvError { raised, .. }
                 | Pass2::InitPropError { raised, .. },
@@ -481,13 +482,20 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         t: &List<Value>,
         level: &mut BudgetedVec<u32>,
     ) -> R<bool> {
-        let kept = match self.in_model(None, St::Full(t), 1, &Known::NONE) {
-            Ok(InModel::Kept) => true,
-            Ok(InModel::Pruned) => false,
-            Ok(InModel::NotBoolean(_, why)) => {
-                return Ok(pass.stop_at(Pass2::InitError(why, CheckRaised::NotBoolean)));
+        let constrained =
+            (self.m).state_constraints_hold(St::Full(t), 1, &Known::NONE, self.checks);
+        let kept = match constrained {
+            Ok(kept) => kept,
+            Err(error) => {
+                let check = self.prog.written_constraints.checks(error.place());
+                return match error {
+                    ConstraintError::NotBoolean(_, why) => {
+                        let raised = CheckRaised::NotBoolean;
+                        Ok(pass.stop_at(Pass2::InitError(check, why, raised)))
+                    }
+                    ConstraintError::Raised(_, f) => pass.init_error(self.m, check, f),
+                };
             }
-            Err(f) => return pass.init_error(self.m, f),
         };
         if kept {
             for v in t.iter() {
@@ -510,10 +518,11 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                         && self.m.unlisted_variable(t, &f)
                     {
                         let raised = CheckRaised::Sourced;
-                        let stop = Pass2::InitError(CheckError::raised(f)?, raised);
+                        let check = self.identity();
+                        let stop = Pass2::InitError(check, CheckError::raised(f)?, raised);
                         return Ok(pass.raise(raised, stop));
                     }
-                    return pass.init_error(self.m, f);
+                    return pass.init_error(self.m, self.identity(), f);
                 }
             };
             self.room(Some(level))?;
@@ -615,9 +624,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         self.stats.queue(0);
         let totals = InitTotals::SoFar;
         let verdict = match site {
-            InitialSite::Admission => Verdict::InitError {
+            InitialSite::Admission(check) => Verdict::InitError {
                 message: fault,
-                at: InitStep::State(totals),
+                at: InitStep::State(check, totals),
             },
             InitialSite::Invariant(k) => Verdict::InvariantError {
                 invariant: self.props.invariants[k].name.clone(),
@@ -736,9 +745,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 message: CheckError::Unprintable(message),
                 at: InitStep::Unprintable,
             },
-            Pass2::InitError(message, r) => Verdict::InitError {
+            Pass2::InitError(check, message, r) => Verdict::InitError {
                 message,
-                at: InitStep::State(r.totals(generated, all)),
+                at: InitStep::State(check, r.totals(generated, all)),
             },
             Pass2::AtomError {
                 atom,

@@ -4358,6 +4358,126 @@ fn printt_with_fairness_is_refused() {
     }
 }
 
+/// A recursion over a runtime value too deep for the compiler is refused with the line that
+/// defines the operator, by a check and by `gen`, and the interpreter answers it with TLC's counts
+#[test]
+fn runtime_recursion_refusal_names_the_definition() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let file = |name: &str| dir.path().join(name).display().to_string();
+    let (spec, cfg) = (file("Main.tla"), file("Main.cfg"));
+    let body = "EXTENDS Integers\nVARIABLE x\nRECURSIVE Sum(_)\nSum(n) == IF n = 0 THEN 0 ELSE n + Sum(n - 1)\nInit == x = 0\nNext == x' = IF x >= 993 THEN x - 993 ELSE x + 7\nTypeOK == x \\in 0..999\nInv == Sum(x) >= 0";
+    std::fs::write(&spec, format!("---- MODULE Main ----\n{body}\n====\n")).expect("spec");
+    std::fs::write(
+        &cfg,
+        "INIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT Inv\n",
+    )
+    .expect("cfg");
+    let named = "unbounded recursion in Sum (Main.tla:5:1): ";
+
+    let jit = run(&["check", &spec, "--cpu-backend", "jit", "--json"]);
+    assert_stopped("jit", &jit, &json(&jit), ("generation", named));
+    let generated = run(&["gen", &spec, &cfg, &file("out.rs")]);
+    assert_eq!(generated.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&generated.stderr);
+    assert!(err.contains(named), "{err}");
+
+    for backend in ["interp", "auto"] {
+        let out = run(&["check", &spec, "--cpu", "--cpu-backend", backend, "--json"]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+        assert_eq!(counts(&v), (1001, 1000, 1000), "{backend}: {v}");
+    }
+}
+
+/// A recursion that never ends stops the check with the operator that does not end, not the
+/// helper its last call entered, wherever it is defined
+#[test]
+fn an_endless_recursion_is_named() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spec = dir.path().join("Endless.tla").display().to_string();
+    std::fs::write(
+        dir.path().join("Endless.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    )
+    .expect("cfg");
+    for (definitions, inv, named) in [
+        (
+            "RECURSIVE Down(_)\nStep(n) == n + 1\nDown(n) == IF n < 0 THEN 0 ELSE Down(Step(n))",
+            "Down(x) = 0",
+            "in Down (Endless.tla:6:1)",
+        ),
+        (
+            "Walk(n) ==\n  LET RECURSIVE Go(_)\n      Go(m) == IF m < 0 THEN 0 ELSE Go(m + 1)\n  IN Go(n)",
+            "Walk(x) = 0",
+            "in Go (Endless.tla:6:7)",
+        ),
+    ] {
+        let text = format!(
+            "---- MODULE Endless ----\nEXTENDS Integers\nVARIABLE x\n{definitions}\nInit == x = 0\nNext == x' = 1 - x\nInv == {inv}\n====\n"
+        );
+        std::fs::write(&spec, text).expect("spec");
+        for backend in ["interp", "jit", "auto"] {
+            let out = run(&["check", &spec, "--cpu", "--cpu-backend", backend, "--json"]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
+            assert_eq!(v["result"], "stopped", "{backend}: {v}");
+            let message = v["error"]["message"].as_str().expect("a message");
+            assert!(message.contains(named), "{backend}: {v}");
+        }
+    }
+}
+
+/// A recursion that never ends stops the check with its operator in every part of a model that
+/// can call it. TLC overflows its Java stack there, with an exit that depends on the part
+#[test]
+fn an_endless_recursion_is_named_wherever_it_is_called() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spec = dir.path().join("Endless.tla").display().to_string();
+    let (zero, flip) = ("x = 0", "x' = 1 - x");
+    let called = "P == Down(x) = 0";
+    for (part, init, next, definition) in [
+        ("", "x = Down(0)", flip, ""),
+        ("", zero, "x' = Down(x)", ""),
+        ("", zero, flip, "ASSUME Down(0) = 0"),
+        ("INVARIANT P", zero, flip, called),
+        ("CONSTRAINT P", zero, flip, called),
+        ("ACTION_CONSTRAINT P", zero, flip, called),
+        ("VIEW P", zero, flip, "P == Down(x)"),
+        ("PROPERTY P", zero, flip, "P == [](Down(x) = 0)"),
+        ("PROPERTY P", zero, flip, "P == <>(Down(x) = 0)"),
+        ("PROPERTY P", zero, flip, "P == [][Down(x) = 0]_x"),
+        ("POSTCONDITION P", zero, flip, "P == Down(0) = 0"),
+    ] {
+        let case = format!("{part} {init} {next} {definition}");
+        let text = format!(
+            "---- MODULE Endless ----\nEXTENDS Integers\nVARIABLE x\nRECURSIVE Down(_)\nDown(n) == IF n < 0 THEN 0 ELSE Down(n + 1)\n{definition}\nInit == {init}\nNext == {next}\n====\n"
+        );
+        std::fs::write(&spec, text).expect("spec");
+        std::fs::write(
+            dir.path().join("Endless.cfg"),
+            format!("INIT Init\nNEXT Next\n{part}\n"),
+        )
+        .expect("cfg");
+        for backend in ["interp", "jit", "auto"] {
+            let out = run(&["check", &spec, "--cpu", "--cpu-backend", backend, "--json"]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(1), "{case} {backend}: {v}");
+            assert_eq!(v["result"], "stopped", "{case} {backend}: {v}");
+            // a compiled step stops with the limit it passed, which holds no operator
+            if backend == "jit" && next != flip {
+                let limit = &v["error"]["cause"]["at"];
+                assert_eq!(limit, "recursion_depth", "{case} {backend}: {v}");
+                continue;
+            }
+            let message = v["error"]["message"].as_str().expect("a message");
+            assert!(
+                message.contains("in Down (Endless.tla:5:1)"),
+                "{case} {backend}: {v}"
+            );
+        }
+    }
+}
+
 /// Tree and mutual recursion that walks a ledger the state holds, whose calls may reach
 /// themselves as far as the generator can tell, is staged to a bound and matches TLC's counts
 #[test]
@@ -4452,7 +4572,7 @@ fn view_error_on_an_initial_state_exits_75() {
         let v = json(&out);
         assert_eq!(out.status.code(), Some(75), "{cfg} {backend}: {v}");
         assert_eq!(v["result"], "error", "{cfg} {backend}");
-        assert_eq!(v["error"]["kind"], "init_evaluation", "{cfg} {backend}");
+        assert_eq!(v["error"]["kind"], "view_evaluation", "{cfg} {backend}");
         assert_eq!(v["error"]["message"], message, "{cfg} {backend}");
         assert_eq!(counts(&v), tlc, "{cfg} {backend}: {v}");
         assert!(
@@ -4793,7 +4913,7 @@ fn view_specs_match_tlc_on_every_backend() {
         // invariant an initial state before the failing view violates comes first. Forced --gpu
         // declines cleanly without a wrong verdict because GPU records omit VIEW fault sites
         for (cfg, code, kind) in [
-            ("ViewEvalErrorInit", 75, Some("init_evaluation")),
+            ("ViewEvalErrorInit", 75, Some("view_evaluation")),
             ("ViewEvalError", 75, Some("next_evaluation")),
             ("ViewEvalErrorInitInv", 12, None),
         ] {
@@ -4846,7 +4966,7 @@ fn view_specs_match_tlc_on_every_backend() {
             assert!(v["stats"].is_null(), "{backend}: {v}");
         } else {
             assert_eq!(out.status.code(), Some(75), "{backend}: {v}");
-            assert_eq!(v["error"]["kind"], "init_evaluation", "{backend}: {v}");
+            assert_eq!(v["error"]["kind"], "view_evaluation", "{backend}: {v}");
             assert_eq!(counts(&v), (41, 42, 1), "{backend}: {v}");
             assert_eq!(v["trace"][0]["tla"]["x"], "41", "{backend}: {v}");
         }
@@ -4855,7 +4975,7 @@ fn view_specs_match_tlc_on_every_backend() {
     // default auto mode falls back cleanly from the GPU and matches TLC on all four VIEW
     // evaluation-error cases
     for (cfg, code, kind) in [
-        ("ViewEvalErrorInit", 75, Some("init_evaluation")),
+        ("ViewEvalErrorInit", 75, Some("view_evaluation")),
         ("ViewEvalError", 75, Some("next_evaluation")),
         ("ViewEvalErrorInitInv", 12, None),
     ] {
@@ -4886,7 +5006,7 @@ fn view_specs_match_tlc_on_every_backend() {
     let v = json(&out);
     assert_eq!(out.status.code(), Some(75), "auto ViewInitGrow: {v}");
     assert_eq!(
-        v["error"]["kind"], "init_evaluation",
+        v["error"]["kind"], "view_evaluation",
         "auto ViewInitGrow: {v}"
     );
 }
@@ -9383,8 +9503,7 @@ fn checkpoint_pauses_and_recover_ends_with_tlc_counts() {
         (Some("paused"), Some(3))
     );
     assert_eq!(v["backend"], "cpu");
-    // a paused search has no totals: its depth is the checkpoint's
-    assert!(v["stats"].is_null(), "{v}");
+    assert_eq!(v["stats"]["depth"], 30, "{v}");
     assert_eq!(v["checkpoint"]["depth"], 30, "{v}");
     assert_eq!(v["checkpoint"]["dir"], d, "{v}");
     assert!(dir.join("manifest.json").is_file());
@@ -12351,7 +12470,7 @@ fn dump_dot_and_coverage_under_a_view_match_tlc() {
         ]);
         let v = json(&out);
         assert_eq!(out.status.code(), Some(75), "{v}");
-        assert_eq!(v["error"]["kind"], "init_evaluation", "{v}");
+        assert_eq!(v["error"]["kind"], "view_evaluation", "{v}");
     }
 
     // with liveness PROPERTIES the liveness pass on the graph of views runs first and gives
@@ -14358,6 +14477,10 @@ fn zero_rustc_backends_cache_their_model() {
     let text = stdout(&human);
     assert_eq!(human.status.code(), Some(0), "{text}");
     assert!(
+        text.contains("on the CPU (2 threads) with the Cranelift JIT"),
+        "{text}"
+    );
+    assert!(
         text.contains("No error has been found.\n6 states generated, 6 distinct states found"),
         "{text}"
     );
@@ -16335,13 +16458,24 @@ fn postconditions_read_the_run_s_settings_and_counterexample() {
     // the whole record holds where TLC is installed, which warpspec does not know, and a
     // search's holds the seed and the fingerprint polynomial, which TLC picks at random
     // without -seed and -fp, so both are refused, while their other fields read
-    for extra in [&sim[..], &["--threads", "2"]] {
+    let installed = "TLCGet(\"config\").install: TLC reports the directory its own installation \
+                     runs from, which warpspec does not know";
+    let seeded = "TLCGet(\"config\").seed: TLC picks its seed at random unless the command line \
+                  gives one, so the value it reports is not known; give warpspec tlc -seed N";
+    for (extra, why) in [(&sim[..], installed), (&["--threads", "2"], seeded)] {
         let (code, _, v) = printed("Post", "PostConfig", extra);
         assert_eq!(code, Some(1), "{extra:?}: {v}");
         assert_eq!(v["result"], "stopped", "{extra:?}: {v}");
         assert_eq!(v["error"]["reason"], "unsupported", "{extra:?}: {v}");
         assert_eq!(
-            v["error"]["message"], "TLCGet(\"config\")",
+            v["error"]["message"],
+            format!("POSTCONDITION Config: {why}"),
+            "{extra:?}: {v}"
+        );
+        assert_eq!(
+            v["error"]["hint"],
+            "the search itself found no error; remove the POSTCONDITION or _POSSIBLE entry from \
+             the cfg to check the model without it",
             "{extra:?}: {v}"
         );
         assert_eq!(

@@ -763,7 +763,7 @@ impl StartupSnapshot {
             store,
             checks,
             config: CheckerOptions {
-                admission: if prog.simulate_mode {
+                admission: if prog.walk.is_some() {
                     warpspec_sema::startup::StateAdmission::RandomWalk
                 } else {
                     warpspec_sema::startup::StateAdmission::Fingerprint
@@ -869,6 +869,7 @@ unsafe impl StartupSource for StartupSnapshot {
             under_symmetry: self.under_symmetry.as_ref(),
             temporal,
             let_groups,
+            definitions: &self.program.locations,
             request,
         })
     }

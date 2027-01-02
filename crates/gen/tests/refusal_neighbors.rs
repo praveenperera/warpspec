@@ -96,7 +96,7 @@ impl Case {
                 std::fs::write(&spec, &tla).map_err(|e| format!("write spec: {e}"))?;
                 std::fs::write(&cfg, self.cfg).map_err(|e| format!("write cfg: {e}"))?;
                 let opts = Options {
-                    simulate_mode: true,
+                    walk: Some(WalkKind::Simulate),
                     ..Options::default()
                 };
                 let plan = WalkPlan {

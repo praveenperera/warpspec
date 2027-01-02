@@ -86,7 +86,7 @@ impl From<&DeclineReason> for Decline {
             DeclineReason::UnsupportedEffect { .. } => Self::Effect,
             DeclineReason::UnboundedRecursion { .. } => Self::Recursion,
             DeclineReason::InternedHandle { .. } => Self::Interned,
-            DeclineReason::LayoutLimit { .. } => Self::Layout,
+            DeclineReason::LayoutLimit { .. } | DeclineReason::StateWidth { .. } => Self::Layout,
             DeclineReason::ResourceLimit { .. } => Self::Resource,
             DeclineReason::UnboundedSet { .. } => Self::Set,
             DeclineReason::UnsupportedFeature { .. } => Self::Feature,
@@ -497,7 +497,7 @@ impl From<Result<Report, Stop>> for Reference {
 fn totals(r: &Report) -> Option<Counts> {
     let at = match &r.verdict {
         Verdict::InitError {
-            at: InitStep::State(t),
+            at: InitStep::State(_, t),
             ..
         }
         | Verdict::InvariantError {

@@ -15,7 +15,7 @@ CrossTypeShortCircuit: the compiler declines: identity-sensitive: cannot check e
 CupBitsetIntoEnum: its states hold interned values
 CupModelOrSet: its states hold interned values
 CupRuntimeIntoEnum: its states hold interned values
-DeepRecursion: the compiler declines: unbounded recursion: operator calls nest past 256 levels
+DeepRecursion: the compiler declines: unbounded recursion in Cnt (DeepRecursion.tla:8:1): operator calls nest past 256 levels
 DyadicMsgs: its states hold interned values
 EmptyDomainOrderCycle: the compiler declines: unsupported feature: an infinite set as a value
 EmptyEnumCup: its state space is too large
@@ -93,10 +93,10 @@ ParamStoreModelKey: the compiler declines: identity-sensitive: an EXCEPT whose k
 PermsOfRuntime: the compiler declines: identity-sensitive: an assignment from a set TLC may or may not keep lazily over a set that repeats members, which decides whether it enumerates the repeats
 RecAccumLoop: the compiler declines: identity-sensitive: membership in a set whose lazy TLC form the syntax does not tell
 RecAgeBound: its state space is too large
-RecCacheGuard: the interpreter stops: evaluation recursed deeper than the interpreter allows
+RecCacheGuard: the interpreter stops: evaluation recursed deeper than the interpreter allows, in Spin (RecCacheGuard.tla:7:1)
 RecDataWalk: its state space is too large
 RecFunLoop: its state space is too large
-RecRunaway: the interpreter stops: evaluation recursed deeper than the interpreter allows
+RecRunaway: the interpreter stops: evaluation recursed deeper than the interpreter allows, in Spin (RecRunaway.tla:7:1)
 RecTailLoop: its state space is too large
 RecordFieldsBothErrorNext: its states hold interned values
 RuntimeAssertEq: the compiler declines: unsupported effect: an effect in an invariant or the VIEW

@@ -11,7 +11,7 @@
 //! check
 
 use super::places::{Places, placed, shown};
-use super::withheld::{Withheld, Without};
+use super::withheld::Withheld;
 use super::{CheckEffects, CpuOnly, Plan, eligibility, eligibility::Platform, simulate};
 use crate::device::{self, ConstraintNames};
 use crate::report;
@@ -20,7 +20,7 @@ use serde::Serialize;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
-use warpspec_gen::pipeline::types::Budget;
+
 use warpspec_gen::pipeline::{
     CompileOptions, CompileRequest, CompileTarget, DeclineReason, GpuRefusal, Survey,
 };
@@ -99,23 +99,13 @@ pub(super) fn run(
         Some(walk) => interp::startup_walk(&r.spec, &r.cfg, config(options), walk, surveyed),
         None => interp::startup(&r.spec, &r.cfg, config(options), surveyed),
     };
-    match withheld.without() {
-        Without::Needed => {
-            return output.misused(
-                "--gpu-report cannot tell whether the GPU can check this spec without running the \
-                 processes or writes its ASSUMEs and constants need, such as IOExec's, and a \
-                 report performs none",
-                Some("run `warpspec check` on the spec, which performs them"),
-            );
-        }
-        Without::Write if !matches!(result, Ok(Surveyed::Blocked(_))) => {
-            return output.misused(
-                "--gpu-report cannot report a startup result after skipping a CSV, JSON or CBOR \
-                 write, and a report performs no writes",
-                Some("run `warpspec check` on the spec, which performs its writes"),
-            );
-        }
-        Without::Write | Without::Nothing => {}
+    if withheld.needed() {
+        return output.misused(
+            "--gpu-report cannot tell whether the GPU can check this spec without running the \
+             processes or writes its ASSUMEs and constants need, such as IOExec's or a write a \
+             later read depends on, and a report performs none",
+            Some("run `warpspec check` on the spec, which performs them"),
+        );
     }
     let blockers = match result {
         Ok(Surveyed::Blocked(blockers)) => blockers,
@@ -402,7 +392,6 @@ impl Report<'_> {
             }
             GpuRefusal::Declined(reason) => reason,
         };
-        let hint = hint(&reason);
         let at = match &reason {
             DeclineReason::UncompiledTemporal { name } => {
                 return eligibility::compile_error(reason.clone()).at(places.definition(name));
@@ -415,11 +404,9 @@ impl Report<'_> {
             DeclineReason::IdentitySensitive { op: Some(op), .. }
             | DeclineReason::UnsupportedEffect { op: Some(op), .. } => {
                 let name = &*input.program.ops[*op].name;
-                let mut blocker = eligibility::compile_error(reason.clone())
+                return eligibility::compile_error(reason.clone())
                     .about(SubjectKind::Operator, name)
                     .at(places.definition(name));
-                blocker.hint = hint;
-                return blocker;
             }
             DeclineReason::InternedHandle { variable: None }
             | DeclineReason::IdentitySensitive { op: None, .. }
@@ -431,13 +418,12 @@ impl Report<'_> {
             | DeclineReason::StartupAdmission { .. }
             | DeclineReason::UnboundedRecursion { .. }
             | DeclineReason::LayoutLimit { .. }
+            | DeclineReason::StateWidth { .. }
             | DeclineReason::ResourceLimit { .. }
             | DeclineReason::UnboundedSet { .. }
             | DeclineReason::UnsupportedFeature { .. } => None,
         };
-        let mut blocker = eligibility::compile_error(reason).at(at);
-        blocker.hint = hint;
-        blocker
+        eligibility::compile_error(reason).at(at)
     }
 }
 
@@ -482,56 +468,4 @@ pub(super) fn flag(option: CpuOnly, spills: &str) -> Blocker {
         format!("drop {name} {instead}"),
     )
     .about(SubjectKind::Flag, name)
-}
-
-/// What to change so the model packs or compiles for the GPU, empty where only the CPU checks it
-fn hint(reason: &DeclineReason) -> String {
-    match reason {
-        DeclineReason::InternedHandle {
-            variable: Some((_, name)),
-        } => format!(
-            "bound `{name}`'s shape: give it values of one kind in every state, with the same \
-             fields in each record and the same domain in each function, so it packs into the state"
-        ),
-        DeclineReason::Budget { what, size, .. } => match what {
-            Budget::CodeBytes => format!("raise --max-code-mb to {}", size.div_ceil(1 << 20)),
-            Budget::Temporaries => format!("raise --max-temps to {size}"),
-        },
-        DeclineReason::InternedHandle { variable: None }
-        | DeclineReason::Expansion(_)
-        | DeclineReason::InitialEvaluation
-        | DeclineReason::IntegerWidth
-        | DeclineReason::IdentitySensitive { .. }
-        | DeclineReason::StartupAdmission { .. }
-        | DeclineReason::UnsupportedEffect { .. }
-        | DeclineReason::UnboundedRecursion { .. }
-        | DeclineReason::LayoutLimit { .. }
-        | DeclineReason::ResourceLimit { .. }
-        | DeclineReason::UnboundedSet { .. }
-        | DeclineReason::UnsupportedFeature { .. }
-        | DeclineReason::DeviceLiveness(_)
-        | DeclineReason::UncompiledTemporal { .. } => String::new(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::num::NonZeroU64;
-    use warpspec_gen::pipeline::types::GenerationLimit;
-
-    /// `--max-code-mb` takes whole MiB, so the hint rounds the size the model needs up to one
-    /// that admits it
-    #[test]
-    fn a_code_limit_hint_admits_the_measured_size() {
-        let needs = |size| {
-            hint(&DeclineReason::Budget {
-                what: Budget::CodeBytes,
-                size,
-                limit: GenerationLimit::Requested(NonZeroU64::MIN),
-            })
-        };
-        assert_eq!(needs(3 << 20), "raise --max-code-mb to 3");
-        assert_eq!(needs((3 << 20) + 1), "raise --max-code-mb to 4");
-    }
 }

@@ -23,7 +23,7 @@ use crate::value::{self, Value};
 
 use crate::check::dfid;
 use crate::check::failure::{At, FailedPart, Failure};
-use crate::check::judge::{Breach, Checks, ConstraintError};
+use crate::check::judge::{Breach, Checks};
 use crate::check::limits::{Limits, Progress};
 use crate::check::recovery::RecoverFrom;
 use crate::check::recovery::init::InitReplay;
@@ -32,14 +32,15 @@ use crate::check::report::Trace;
 use crate::check::search::{RowCounts, Search};
 use crate::check::store::Admitted;
 use crate::check::verdict::{
-    CheckError, CheckRaised, InitStep, InitTotals, InitialContext, InvariantErrorAt, Verdict,
+    CheckError, CheckRaised, InitStep, InitTotals, InitialContext, InvariantErrorAt, StateCheck,
+    Verdict,
 };
 use crate::check::witness::{Evidence, mismatch};
 use crate::startup::{InitialPart, Invariant, Ordinal};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum InitialSite {
-    Admission,
+    Admission(StateCheck),
     Invariant(Ordinal<Invariant>),
     Property(Ordinal<InitialPart>),
 }
@@ -123,8 +124,8 @@ impl crate::action::Fanout for InitFan<'_, '_, '_> {
 pub(super) enum Initial {
     /// The failure that stops the search there, if any
     Checked(Option<Failure>),
-    /// An error TLC raises checking it, in TLC's words, and its kind
-    Raised(CheckError, CheckRaised),
+    /// An error TLC raises deciding whether to keep it, in TLC's words, and its kind
+    Raised(StateCheck, CheckError, CheckRaised),
     /// An error fingerprinting a state whose variable holds an unsorted set enumeration that
     /// TLC also fails to print (`errState.toString()` throws uncaught, exit 255)
     Unprintable(String),
@@ -136,7 +137,9 @@ pub(super) enum Initial {
 impl Initial {
     pub(super) fn failure(&self) -> Option<(InitialSite, &CheckError, CheckRaised, bool)> {
         match self {
-            Self::Raised(fault, raised) => Some((InitialSite::Admission, fault, *raised, false)),
+            Self::Raised(check, fault, raised) => {
+                Some((InitialSite::Admission(*check), fault, *raised, false))
+            }
             Self::Checked(Some(Failure::Invariant(k, at, Breach::Error { message, raised }))) => {
                 Some((
                     InitialSite::Invariant(*k),
@@ -202,6 +205,14 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
     /// computes every initial state before checking the first
     pub(super) fn deepens(&self) -> bool {
         self.dfid.is_some() || self.evidence.deepened()
+    }
+
+    /// What an error telling one state from another comes from
+    pub(super) fn identity(&self) -> StateCheck {
+        match self.prog.plan.view.is_some() {
+            true => StateCheck::View,
+            false => StateCheck::Fingerprint,
+        }
     }
 
     /// How TLC's checker takes the states Init gives
@@ -289,7 +300,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 let checked = match this.initial(t.to_list(), level, hold) {
                     Ok(c) => c,
                     Err(f) => match CheckRaised::of(&f) {
-                        Some(raised) => Initial::Raised(CheckError::raised(f)?, raised),
+                        Some(raised) => {
+                            Initial::Raised(this.identity(), CheckError::raised(f)?, raised)
+                        }
                         None => return Err(f),
                     },
                 };
@@ -535,18 +548,11 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             }
             Ok(false) => None,
             Err(error) => {
-                let (index, why, raised) = match error {
-                    ConstraintError::NotBoolean(i, why) => (i, why, CheckRaised::NotBoolean),
-                    ConstraintError::Raised(i, f) => {
-                        let Some(raised) = CheckRaised::of(&f) else {
-                            return Err(f);
-                        };
-                        (i, CheckError::raised(f)?, raised)
-                    }
-                };
+                let (index, why, raised) = error.raised()?;
                 self.evidence
                     .failed_constraint(self.m, State::Built(&t), index, raised)?;
-                return Ok(Initial::Raised(why, raised));
+                let check = self.prog.written_constraints.checks(index);
+                return Ok(Initial::Raised(check, why, raised));
             }
         };
         if kept.is_none() {
@@ -706,7 +712,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         let result = self.replay_init(cause, level)?;
         let closed = match &result.0 {
             Verdict::InitError { at, .. } => match at {
-                InitStep::Predicate | InitStep::State(_) => true,
+                InitStep::Predicate | InitStep::State(..) => true,
                 InitStep::Incomplete | InitStep::Unprintable => false,
             },
             Verdict::InvariantError { at, .. } => match at {
@@ -762,7 +768,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             ),
             Verdict::InitError {
                 message,
-                at: InitStep::State(totals),
+                at: InitStep::State(_, totals),
             } if !cont.is_empty() => (
                 ContinueKind::InitError {
                     message: message.clone(),

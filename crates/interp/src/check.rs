@@ -39,7 +39,8 @@ pub use report::{
 pub use stop::{NumeralSite, SpecError, Stop};
 pub use verdict::{
     CheckError, InitDiagnostic, InitReported, InitStep, InitTotals, InitialContext,
-    InvariantErrorAt, Lasso, NextCause, NonBooleanInit, PropertyKind, Pruner, Replay, Verdict,
+    InvariantErrorAt, Lasso, NextCause, NonBooleanInit, PropertyKind, Pruner, Replay, StateCheck,
+    Verdict,
 };
 pub use warpspec_sema::startup::UnderSymmetry;
 

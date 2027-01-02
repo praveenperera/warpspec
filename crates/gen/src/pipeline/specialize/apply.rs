@@ -14,6 +14,7 @@ use crate::pipeline::DeclineRule;
 use warpspec_abi::FaultCause;
 use warpspec_sema::evaluation::FunctionTarget;
 use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind, OpDef, OpId};
+use warpspec_sema::startup::Definition;
 
 use super::env::{Bound, Callable, Env, lookup};
 use super::sets::{SetVal, TupleWidth};
@@ -496,6 +497,17 @@ impl<'a> Spec<'a> {
         r
     }
 
+    /// The operator most of the calls now open belong to
+    pub(super) fn most_nested(&self) -> Option<Definition> {
+        let calls = |body| self.levels.iter().filter(|l| l.body == body).count();
+        let most = self
+            .levels
+            .iter()
+            .map(|l| l.body)
+            .max_by_key(|&b| calls(b))?;
+        self.input.definitions.definition(most)
+    }
+
     /// Counts the call that enters the body `id` with the arguments in `env`
     fn enter_level(&mut self, plan: RecursionPlan, id: ExprId, env: &Env<'a>, st: &St) -> R<()> {
         let left = self.next_level(plan, id, env, st)?;
@@ -513,7 +525,7 @@ impl<'a> Spec<'a> {
     ) -> R<Option<u32>> {
         let deep = |why: &str| {
             Err(Halt::from(DeclineReason::UnboundedRecursion {
-                scc: Vec::new(),
+                operator: self.input.definitions.definition(id),
                 why: why.into(),
             }))
         };

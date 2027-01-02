@@ -1953,6 +1953,16 @@ pub enum CheckKind {
     Postcondition,
 }
 
+impl CheckKind {
+    /// What the cfg calls it
+    pub fn section(self) -> &'static str {
+        match self {
+            Self::Possible => "_POSSIBLE",
+            Self::TraceDump | Self::Postcondition => "POSTCONDITION",
+        }
+    }
+}
+
 /// How one POSTCONDITION evaluated
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Held {
