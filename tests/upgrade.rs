@@ -530,6 +530,33 @@ fn releases_before_0_3_are_refused() {
     assert_eq!(sha256_file(&exe), before);
 }
 
+/// The install scripts and the GitHub Action refuse a release before 0.3.0 in the words the
+/// upgrade command uses
+#[test]
+fn installers_refuse_releases_before_0_3() {
+    const TOO_OLD: &str = "is too old to install; the oldest supported release is v0.3.0";
+    for installer in ["scripts/install.sh", "scripts/install.ps1", "action.yml"] {
+        let text =
+            std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(installer)).unwrap();
+        assert!(text.contains(TOO_OLD), "{installer}");
+    }
+    #[cfg(unix)]
+    for tag in ["v0.1.0", "v0.2.1"] {
+        let to = tmp();
+        let out = output_cmd(
+            Command::new("sh")
+                .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/install.sh"))
+                .args(["--tag", tag, "--to"])
+                .arg(to.path()),
+        )
+        .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+        let refusal = format!("warpspec {tag} {TOO_OLD}");
+        assert!(text(&out).contains(&refusal), "{}", text(&out));
+        assert_eq!(std::fs::read_dir(to.path()).unwrap().count(), 0, "{tag}");
+    }
+}
+
 /// The upgrade command and install scripts of v0.3.0 to v0.4.0 install a release only when it
 /// prints exactly this line
 #[test]

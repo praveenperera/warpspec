@@ -10,7 +10,8 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 - A temporal check with both `VIEW` and an active `SYMMETRY` stops with exit 1. Use `--skip-liveness` to check safety alone.
 - `warpspec check --dfid 1` is a usage error. The bound must be at least 2 states.
 - `WARPSPEC_CUDA_BACKEND` accepts `ptx` or `nvrtc`. The cuda-oxide backend is gone.
-- Checkpoints saved by earlier versions are refused. Start those checks again.
+- Checkpoints saved by 0.4.0 and earlier are refused. Finish the run with the release that saved it, or start the check again.
+- The runner built from `crates/host` no longer has `gen-gpu-bfs`, `gpu-bfs`, `lm-gpu-bfs`, `fp-bench` or `pcie-bench`, and its `gen-cpu-bfs` refuses `--inline`. Use `warpspec check --gpu` to run the GPU search.
 - `warpspec upgrade --version`, the install scripts and the GitHub Action refuse releases before v0.3.0, which ran a separate `tla-gpu-gen`. `upgrade --remove-legacy-gen` is gone; delete a leftover `tla-gpu-gen` by hand.
 - `--dump-dot` under an `ALIAS` stops with exit 1. It wrote the variables where TLC labels each state with the `ALIAS`.
 - `WARPSPEC_LIVE_SPILL_RAM` stops a temporal check that only the interpreter can run, instead of being ignored.
