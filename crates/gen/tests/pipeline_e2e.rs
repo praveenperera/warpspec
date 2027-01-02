@@ -283,10 +283,10 @@ fn liveness_counterexample_shows_alias() {
 #[test]
 fn resource_limit_falls_back_in_auto_and_stops_when_forced() {
     let dir = tempfile::tempdir().unwrap();
-    let spec = dir.path().join("BigFnSet.tla");
+    let spec = dir.path().join("BigPowerSet.tla");
     std::fs::write(
         &spec,
-        "---- MODULE BigFnSet ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 3\nInvBig == \\E f \\in [1..4 -> 1..9] : f[1] = x + 1\n====\n",
+        "---- MODULE BigPowerSet ----\nEXTENDS Naturals, FiniteSets\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 3\nInvBig == \\E s \\in SUBSET (1..17) : Cardinality(s) = x + 1\n====\n",
     )
     .unwrap();
     std::fs::write(
@@ -484,19 +484,18 @@ fn non_scalar_seen_states_and_violations_work_across_all_cpu_backends() {
 fn invariant_encoding_overflow_falls_back_under_auto_and_stops_when_compiled_required() {
     let dir = tempfile::tempdir().unwrap();
     let spec = dir.path().join("InvOverflow.tla");
-    // no stored form bounds the join by the 64 elements a register may hold: 24 copies of q
-    // fit where it has 2 elements, and overflow on the pruned successor where it has 3
+    // no form bounds the fold by the 32 elements a register may hold: 14 copies of q fit
+    // where it has 2 elements, and 15 overflow on the pruned successor where it has 3
     std::fs::write(
         &spec,
         "---- MODULE InvOverflow ----\n\
-         EXTENDS Sequences, Integers\n\
+         EXTENDS Sequences, Integers, FiniteSetsExt\n\
          VARIABLES x, q\n\
          Init == x \\in 1..257 /\\ q = <<1, 2>>\n\
          Next == x' = x /\\ q' = IF x = 99 THEN Append(q, x * 1000000)\n\
          ELSE IF (Len(q) * x * 501) % 1000 < 2 THEN Append(q, x) ELSE q\n\
          Constraint == q[Len(q)] <= 2\n\
-         Six(s) == s \\o s \\o s \\o s \\o s \\o s\n\
-         Inv == Len(Six(q) \\o Six(q) \\o Six(q) \\o Six(q)) >= 48\n\
+         Inv == Len(FoldSet(LAMBDA i, acc : acc \\o q, <<>>, 1..(12 + Len(q)))) >= 28\n\
          ====\n",
     )
     .unwrap();
