@@ -7,7 +7,7 @@ use warpspec_value::canon::{OpError, ops};
 use super::super::env::Env;
 use super::super::{R, Spec, St, members, sorts};
 use super::{comparison_is_total, unsupported_builtin};
-use crate::pipeline::core_ir::{ArenaOp, CoreBinOp, CoreVal, Domain, Sort};
+use crate::pipeline::core_ir::{CoreBinOp, CoreVal, Domain, Sort};
 
 impl<'a> Spec<'a> {
     /// The Java override compares each field set as an image in its own right.
@@ -82,12 +82,13 @@ impl<'a> Spec<'a> {
         };
         if !known {
             return match self.has_arena() {
-                true => self.on_arena(ArenaOp::IsInjective, [f], id),
+                true => self.injective_whole(f, id),
                 false => unsupported_builtin("IsInjective of values of mixed kinds", id),
             };
         }
         if !sort.is_function() {
-            return self.fail(
+            return self.fail_on(
+                &f,
                 FaultCause::ModuleError,
                 "IsInjective expected a function".into(),
                 id,

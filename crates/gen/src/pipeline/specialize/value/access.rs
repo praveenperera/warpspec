@@ -201,6 +201,16 @@ impl<'a> Spec<'a> {
         if !fs.is_function() {
             return unsupported("an application of a value whose sort is no function");
         }
+        if varies(&k)
+            && matches!(
+                fs,
+                Sort::Seq(_) | Sort::Tuple(_) | Sort::Record(_) | Sort::Variants(_)
+            )
+            && self.always_a_set(&k)
+        {
+            let label = "Attempted to access a tuple or record at a set".into();
+            return self.fail(FaultCause::EvalError, label, id);
+        }
         let k = match varies(&k) {
             false => k,
             true => match self.key_as(&fs, k.clone(), id) {
@@ -284,7 +294,8 @@ impl<'a> Spec<'a> {
     /// An unselected constructor still evaluates its bounds in order
     pub(super) fn discarded(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<()> {
         if let Some(c) = self.constructor(e, env) {
-            self.bind_sets(c.binds, &c.env, st, Some(e.id()))?;
+            let listing = self.raising.entry();
+            self.bind_sets_listed(c.binds, &c.env, st, Some(e.id()), listing)?;
         } else {
             self.value(e, env, st)?;
         }
@@ -445,10 +456,12 @@ impl<'a> Spec<'a> {
                 | Node::Set(_)
                 | Node::Unsorted(_)
                 | Node::Rec(_)
-                | Node::Fun(_) => return self.fail(FaultCause::ModuleError, error.into(), id),
+                | Node::Fun(_) => {
+                    return self.fail_on(&value, FaultCause::ModuleError, error.into(), id);
+                }
             },
             CoreVal::Dynamic(_, Sort::Symbol) => {
-                return self.fail(FaultCause::ModuleError, error.into(), id);
+                return self.fail_on(&value, FaultCause::ModuleError, error.into(), id);
             }
             CoreVal::Dynamic(..) => {}
         }

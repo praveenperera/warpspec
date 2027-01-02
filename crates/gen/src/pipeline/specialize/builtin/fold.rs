@@ -105,7 +105,8 @@ impl<'a> Spec<'a> {
             FoldMethod::Left | FoldMethod::Right | FoldMethod::LeftDomain | FoldMethod::RightDomain
         ) && !is_sequence(&shape)
         {
-            return self.fail(
+            return self.fail_on(
+                input,
                 FaultCause::ModuleError,
                 "Expected a sequence as the fold argument".into(),
                 id,
@@ -119,7 +120,8 @@ impl<'a> Spec<'a> {
             } else {
                 "FoldFunction"
             };
-            return self.fail(
+            return self.fail_on(
+                input,
                 FaultCause::ModuleError,
                 format!("Invalid third argument of {name}"),
                 id,
@@ -132,7 +134,8 @@ impl<'a> Spec<'a> {
                 if sort == Sort::Dynamic && matches!(keys, CoreVal::Dynamic(..)) {
                     self.cardinality(keys.clone(), id)?;
                 } else if !matches!(sort, Sort::Set(_)) {
-                    return self.fail(
+                    return self.fail_on(
+                        keys,
                         FaultCause::ModuleError,
                         "Expected a set as the fourth argument of FoldFunctionOnSet".into(),
                         id,
@@ -315,7 +318,10 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let count = self.apply(bag.clone(), key.clone(), id)?;
-        self.integer(count, ArenaOp::ModuleDomain.fault_cause(), id)
+        // TLC prints the whole bag
+        let cause = ArenaOp::ModuleDomain.fault_cause();
+        let raising = self.raising_on([bag], cause);
+        self.raising(raising, |s| s.integer(count, cause, id))
     }
 
     fn fold_item(&mut self, step: &FoldBody<'a>, input: &CoreVal, key: CoreVal) -> R<CoreVal> {

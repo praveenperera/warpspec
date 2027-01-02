@@ -234,12 +234,8 @@ impl<'a> Spec<'a> {
             let from = b.compare(CoreBinOp::Ge, m.clone(), one.clone(), id)?;
             b.short(true, from, |b| b.compare(CoreBinOp::Le, n.clone(), len, id))
         })?;
-        self.check(
-            inside,
-            FaultCause::ModuleError,
-            "A bound of SubSeq is outside the domain of its sequence".into(),
-            id,
-        )?;
+        let error = "A bound of SubSeq is outside the domain of its sequence";
+        self.check_on(&s, inside, (FaultCause::ModuleError, error.into()), id)?;
         // the bounds of an empty result may lie too far apart to subtract
         let taken = self.cond(
             empty,

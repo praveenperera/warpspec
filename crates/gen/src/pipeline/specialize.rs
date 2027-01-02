@@ -362,6 +362,9 @@ pub(crate) struct Spec<'a> {
     models: Option<Rc<[CanonValue]>>,
     /// Whether TLC may hold a set it has not listed in the member being tested
     unlisted: bool,
+    /// Whether some value is a union TLC keeps as written and cannot sort. TLC prints it as
+    /// written too, so an error that prints one is not that of a sort
+    written_union: bool,
     /// Which classes TLC may hold the functions of the values compared now in
     functions: Held,
     /// The registers as Init's walk, which runs in TLC's order, has left them; none outside
@@ -440,6 +443,7 @@ impl<'a> Spec<'a> {
             loops: 0,
             depth: 0,
             unlisted: false,
+            written_union: false,
             functions: Held::ANY,
             types: ModelTypes::of(
                 models.as_deref(),

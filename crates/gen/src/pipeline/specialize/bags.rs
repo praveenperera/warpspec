@@ -39,7 +39,8 @@ impl<'a> Spec<'a> {
                 id,
             )?;
             if op == Combine::Sum {
-                self.check(valid, FaultCause::ModuleError, "Expected a bag".into(), id)?;
+                let error = (FaultCause::ModuleError, "Expected a bag".into());
+                self.check_on(bag, valid, error, id)?;
             } else {
                 self.trap_unless(
                     valid,

@@ -2,7 +2,7 @@
 
 use warpspec_sema::evaluation::Entry;
 use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind, LocalSlot};
-use warpspec_value::canon::{CanonValue, Held, Node, OpError, ops};
+use warpspec_value::canon::{CanonValue, Held, Node, OpError, OpFault, ops};
 
 use super::super::entries::Evaluated;
 use super::super::env::{Bound, Env};
@@ -199,13 +199,13 @@ impl<'a> Spec<'a> {
             });
         }
         let Some(entries) = self.merged_most(args, [&f, &g], id)? else {
-            return self.on_arena(ArenaOp::Merge, [f, g], id);
+            return self.merge_whole([f, g], id);
         };
         let max = self.int(usize::try_from(limit).unwrap_or(usize::MAX))?;
         let fits = self.compare(CoreBinOp::Le, entries, max, id)?;
         self.cond(
             fits,
-            |s| s.on_arena(ArenaOp::Merge, [f.clone(), g.clone()], id),
+            |s| s.merge_whole([f.clone(), g.clone()], id),
             |s| {
                 let merged = s.on_arena_or_trap(ArenaOp::Merge, [f.clone(), g.clone()], id)?;
                 let keys = s.domain(merged.clone(), id)?;
@@ -305,7 +305,14 @@ impl<'a> Spec<'a> {
         reduces: [bool; 2],
         id: Option<ExprId>,
     ) -> R<CoreVal> {
-        self.combined(op, [a, b], reduces, Listing::Counted, id)
+        // TLC keeps an operation on a set it has not listed as written, and may never list it
+        let raising = match reduces {
+            [true, true] => self.raising,
+            [false, _] | [_, false] => self.raising.entry(),
+        };
+        self.raising(raising, |s| {
+            s.combined(op, [a, b], reduces, Listing::Counted, id)
+        })
     }
 
     pub(in crate::pipeline::specialize) fn canonical_set_op(
@@ -368,6 +375,15 @@ impl<'a> Spec<'a> {
                 SetOp::Intersect => ops::intersect::<_, OpError>(&self.told(), x, y),
                 SetOp::Difference => ops::diff::<_, OpError>(&self.told(), x, y),
             };
+            if op == SetOp::Union
+                && reduces != [true, true]
+                && matches!(r, Err(OpError::Tlc(OpFault::KindClash { .. })))
+                && let (Some(xs), Some(ys)) = (members(x), members(y))
+                && let Ok(set) = self.tree.set(xs.iter().chain(&ys).cloned().collect())
+            {
+                self.written_union = true;
+                return Ok(CoreVal::Static(set));
+            }
             return self.op(r, id).map(CoreVal::Static);
         }
         let (sa, sb) = (sorts::of(&a), sorts::of(&b));

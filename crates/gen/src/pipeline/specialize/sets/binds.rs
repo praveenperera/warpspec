@@ -5,7 +5,7 @@ use warpspec_sema::hir::{Bind, BuiltinId, ExprId, ExprKind};
 use warpspec_value::canon::{CanonValue, ops};
 
 use super::super::env::{Env, Scoped, Source};
-use super::super::{Halt, MAX_UNROLL, R, Spec, St, sorts, static_int};
+use super::super::{Halt, MAX_UNROLL, R, Raising, Spec, St, sorts, static_int};
 use crate::pipeline::analysis::{SetClass, lists_tuples};
 use crate::pipeline::core_ir::{Bound as PlanBound, CoreVal, Domain, IterPlan, Sort};
 use crate::pipeline::types::DeclineReason;
@@ -52,6 +52,19 @@ impl<'a> Spec<'a> {
         st: &St,
         id: Option<ExprId>,
     ) -> R<Vec<CoreVal>> {
+        self.bind_sets_listed(binds, env, st, id, self.raising)
+    }
+
+    /// [`Self::bind_sets`] where an error in listing a set does what `listing` says. TLC sorts
+    /// the keys of a function it leaves unbuilt only once it builds it
+    pub(in crate::pipeline::specialize) fn bind_sets_listed(
+        &mut self,
+        binds: &'a [Bind],
+        env: &Env<'a>,
+        st: &St,
+        id: Option<ExprId>,
+        listing: Raising,
+    ) -> R<Vec<CoreVal>> {
         self.binds_tuples(st, binds, env)?;
         let mut sets: Vec<CoreVal> = Vec::with_capacity(binds.len());
         for b in binds {
@@ -62,7 +75,9 @@ impl<'a> Spec<'a> {
                         Some(kept) => CoreVal::Static(kept.clone()),
                         None => self.value(&b.set, env, st)?,
                     };
-                    self.enumerable(v, id)?
+                    let sorts = matches!(sorts::of(&v), Sort::Set(_) | Sort::Dynamic);
+                    let listing = if sorts { listing } else { self.raising };
+                    self.raising(listing, |s| s.enumerable(v, id))?
                 }
             };
             sets.push(s);

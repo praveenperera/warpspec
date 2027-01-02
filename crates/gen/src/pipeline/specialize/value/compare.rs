@@ -211,7 +211,8 @@ impl<'a> Spec<'a> {
                 && model_member(&x, self.types.typed()) == Some(false)
                 && let Some(c) = self.unbuilt(b, env, st)
             {
-                self.bind_sets(c.binds, &c.env, st, id)?;
+                let listing = self.raising.entry();
+                self.bind_sets_listed(c.binds, &c.env, st, id, listing)?;
                 return Ok(self.bool(false));
             }
             (x, self.value(b, env, st)?)
@@ -657,7 +658,8 @@ impl<'a> Spec<'a> {
                 | Node::Unsorted(_)
                 | Node::Seq(_)
                 | Node::Rec(_)
-                | Node::Fun(_) => self.fail(
+                | Node::Fun(_) => self.fail_on(
+                    &v,
                     cause,
                     "A value that is no integer was used as an integer".into(),
                     id,
@@ -683,7 +685,8 @@ impl<'a> Spec<'a> {
                 | Sort::Record(_)
                 | Sort::Variants(_)
                 | Sort::Function { .. },
-            ) => self.fail(
+            ) => self.fail_on(
+                &v,
                 cause,
                 "A value that is no integer was used as an integer".into(),
                 id,

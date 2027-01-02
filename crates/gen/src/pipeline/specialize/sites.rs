@@ -2,7 +2,7 @@
 
 use warpspec_abi::{FaultCause, FaultKind};
 use warpspec_sema::hir::ExprId;
-use warpspec_value::canon::{OpError, OpErrorClass};
+use warpspec_value::canon::{OpError, OpErrorClass, OpFault};
 
 use super::super::admission::{Admission, Guard, PathTrap};
 use super::super::core_ir::SiteCause;
@@ -257,7 +257,15 @@ impl<'a> Spec<'a> {
                     OpErrorClass::Core => FaultCause::EvalError,
                     OpErrorClass::Module | OpErrorClass::Overflow => FaultCause::ModuleError,
                 };
-                self.fail(cause, f.to_string(), expr)
+                let prints = matches!(
+                    f,
+                    OpFault::TypeMismatch { .. } | OpFault::IndexOutOfBounds { .. }
+                );
+                let raising = match prints && self.written_union {
+                    true => self.raising.entry(),
+                    false => self.raising,
+                };
+                self.raising(raising, |s| s.fail(cause, f.to_string(), expr))
             }
             Err(OpError::Decline(d)) => Err(decline(d, expr).into()),
             Err(OpError::Stop(stop)) => Err(DeclineReason::ResourceLimit { expr, stop }.into()),

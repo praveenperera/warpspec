@@ -112,6 +112,12 @@ impl<'a> Spec<'a> {
                 return self.subset_of(left, right, env, st, id);
             }
         }
+        if let (B::Cardinality, [set]) = (b, args)
+            && let Some((source, at)) = self.unwrap_set_tracked(st, set, env)
+            && let ExprKind::FuncSet(d, r) = &source.kind
+        {
+            return self.func_set_size([d, r], id, &at, st);
+        }
         let mut vals = Vec::with_capacity(args.len());
         for a in args {
             vals.push(if b == B::BigUnion {
@@ -141,6 +147,22 @@ impl<'a> Spec<'a> {
                 .map(CoreVal::Static);
         }
         Err(unplanned(BuiltinId::Permutations, id))
+    }
+
+    /// `Cardinality(v)`
+    pub(super) fn size(&mut self, v: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+        match v {
+            CoreVal::Static(s) => {
+                let n = ops::cardinality(self.tree, &s);
+                let n = self.op(n, id)?;
+                let Ok(n) = i32::try_from(n) else {
+                    return unsupported("a cardinality past 32 bits");
+                };
+                Ok(CoreVal::Static(self.tree.int(n)))
+            }
+            CoreVal::Dynamic(_, Sort::Set(_) | Sort::Dynamic) => self.cardinality(v, id),
+            CoreVal::Dynamic(..) => unsupported("Cardinality of a value whose sort is no set"),
+        }
     }
 
     /// The built-in `b` of `vals`, the values of `args`
@@ -240,18 +262,7 @@ impl<'a> Spec<'a> {
                 .big_union(arg(0), &args[0], env, st, id)
                 .map(|v| v.value),
             B::Domain => self.domain(arg(0), id),
-            B::Cardinality => match arg(0) {
-                CoreVal::Static(s) => {
-                    let n = ops::cardinality(self.tree, &s);
-                    let n = self.op(n, id)?;
-                    let Ok(n) = i32::try_from(n) else {
-                        return unsupported("a cardinality past 32 bits");
-                    };
-                    Ok(CoreVal::Static(self.tree.int(n)))
-                }
-                v @ CoreVal::Dynamic(_, Sort::Set(_) | Sort::Dynamic) => self.cardinality(v, id),
-                CoreVal::Dynamic(..) => unsupported("Cardinality of a value whose sort is no set"),
-            },
+            B::Cardinality => self.size(arg(0), id),
             B::IsFiniteSet => match arg(0) {
                 CoreVal::Static(s) if members(&s).is_some() => Ok(self.bool(true)),
                 CoreVal::Dynamic(_, Sort::Set(_)) => Ok(self.bool(true)),
@@ -523,6 +534,13 @@ impl<'a> Spec<'a> {
         {
             // A receiver never needs to build an entry for DOMAIN. If the
             // name already holds a graph, its entries already succeeded.
+            // TLC gives the set as written, and only what lists it sorts it
+            if self.target == FunctionTarget::KeepLazy {
+                let set = self.value(&c.binds[0].set, &c.env, st)?;
+                if self.always_a_set(&set) {
+                    return Ok(set);
+                }
+            }
             if self.target == FunctionTarget::KeepLazy
                 || c.recursive
                 || matches!(f.kind, ExprKind::App(..))
@@ -572,11 +590,10 @@ impl<'a> Spec<'a> {
         };
         if sort == Sort::Dynamic && matches!(given, CoreVal::Dynamic(..)) {
             // counting the set or listing the keys fails on just the values TLC does not convert
-            let op = match check == BagCheck::Set {
-                true => ArenaOp::Card,
-                false => ArenaOp::ModuleDomain,
+            match check == BagCheck::Set {
+                true => self.cardinality(given, id)?,
+                false => self.on_arena(ArenaOp::ModuleDomain, [given], id)?,
             };
-            self.on_arena(op, [given], id)?;
             return self.value(body, env, st);
         }
         if converts {
@@ -585,7 +602,8 @@ impl<'a> Spec<'a> {
         if matches!(sort, Sort::Bottom | Sort::Dynamic) {
             return unsupported("a Bags operator on a value whose shape varies across states");
         }
-        self.fail(
+        self.fail_on(
+            &given,
             FaultCause::ModuleError,
             format!("A Bags operator was applied to a value that is not {what}"),
             id,

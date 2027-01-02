@@ -17,7 +17,7 @@ use super::checked::CheckError;
 pub use super::checked::FunctionParts;
 use super::order::{
     Compared, Fcn, Key, Sorting, Stuck, cmp_key, cmp_proven, compare, every_two, injective, key_of,
-    member, top,
+    lacked, member, top,
 };
 use super::{
     Build, CheckedFields, CheckedSeq, CheckedSet, Decline, Function, Node, OpErrorClass, OpFault,
@@ -48,10 +48,31 @@ fn mismatch<'s, S: Read + ?Sized>(
     v: S::Ref<'s>,
 ) -> OpFault {
     OpFault::TypeMismatch {
-        class,
+        class: printing(s, class, v),
         op,
         expected,
         got: to_tlc_string(s, v),
+    }
+}
+
+/// The class of an error of `class` whose message prints `v`. TLC sorts the sets it prints, so
+/// one it cannot sort raises the evaluator's error in place of a module's
+fn printing<'s, S: Read + ?Sized>(s: &'s S, class: OpErrorClass, v: S::Ref<'s>) -> OpErrorClass {
+    match holds_unsorted(s, v) {
+        true => OpErrorClass::Core,
+        false => class,
+    }
+}
+
+/// Whether `v` is or holds a set TLC fails to sort
+pub fn holds_unsorted<'s, S: Read + ?Sized>(s: &'s S, v: S::Ref<'s>) -> bool {
+    let holds = |x: &'s S::Child| holds_unsorted(s, s.child(x));
+    match s.node(v) {
+        Node::Unsorted(_) => true,
+        Node::Set(xs) | Node::Seq(xs) => xs.iter().any(holds),
+        Node::Rec(fs) => fs.iter().any(|(_, x)| holds(x)),
+        Node::Fun(kv) => kv.iter().any(|(k, x)| holds(k) || holds(x)),
+        Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Model(_) => false,
     }
 }
 
@@ -317,11 +338,17 @@ pub fn concat<'s, S: Build + ?Sized, E: OpErr>(
     seq(s, out)
 }
 
-fn check_bounds(m: i64, n: i64, len: usize) -> Result<(), OpFault> {
+/// That both bounds are in the domain of the sequence `v` of length `len`, which the error prints
+fn check_bounds<'s, S: Read + ?Sized>(
+    s: &'s S,
+    v: S::Ref<'s>,
+    [m, n]: [i64; 2],
+    len: usize,
+) -> Result<(), OpFault> {
     for b in [m, n] {
         if b < 1 || b > len as i64 {
             return Err(OpFault::IndexOutOfBounds {
-                class: OpErrorClass::Module,
+                class: printing(s, OpErrorClass::Module, v),
                 index: b,
                 len,
             });
@@ -344,7 +371,7 @@ pub fn subseq<'s, S: Build + ?Sized, E: OpErr>(
             return Ok(s.make_str("")?);
         }
         let units: Vec<u16> = text.encode_utf16().collect();
-        check_bounds(m, n, units.len())?;
+        check_bounds(s, v, [m, n], units.len())?;
         let sub = String::from_utf16(&units[m as usize - 1..n as usize]).map_err(|_| {
             Decline::Refused(Refusal::Unsupported(
                 "a string SubSeq cuts inside a character outside the BMP, which TLC keeps as a lone UTF-16 surrogate".into(),
@@ -356,7 +383,7 @@ pub fn subseq<'s, S: Build + ?Sized, E: OpErr>(
     if m > n {
         return seq(s, Vec::new());
     }
-    check_bounds(m, n, xs.len())?;
+    check_bounds(s, v, [m, n], xs.len())?;
     seq(s, xs[m as usize - 1..n as usize].to_vec())
 }
 
@@ -944,7 +971,7 @@ pub fn is_injective<'s, S: Store + ?Sized, E: From<OpFault> + From<Decline>>(
 }
 
 /// `f @@ g`: on `DOMAIN f \cup DOMAIN g`, `f`'s value where `f` is defined and `g`'s elsewhere;
-/// declined when a key of one is not comparable with the other's
+/// TLC asks each key of `g` whether it equals one of `f`
 pub fn merge_fcn<'s, S: Build + ?Sized, E: OpErr>(
     s: &'s S,
     f: S::Ref<'s>,
@@ -960,16 +987,8 @@ pub fn merge_fcn<'s, S: Build + ?Sized, E: OpErr>(
     if a.is_empty() {
         return Ok(s.own(g));
     }
-    let key = match s.sorts().join(key_sort(s, f, a)?, key_sort(s, g, b)?) {
-        Some(k) => k,
-        None => {
-            return Err(Decline::Incomparable {
-                op: "merge the domains of",
-                a: to_tlc_string(s, f),
-                b: to_tlc_string(s, g),
-            }
-            .into());
-        }
+    let Some(key) = s.sorts().join(key_sort(s, f, a)?, key_sort(s, g, b)?) else {
+        return merge_mixed(s, a, b);
     };
     let mut out = Vec::with_capacity(a.len() + b.len());
     let (mut i, mut j) = (0, 0);
@@ -997,6 +1016,29 @@ pub fn merge_fcn<'s, S: Build + ?Sized, E: OpErr>(
         .map(|(k, v)| Ok((key_child(s, k)?, v.clone())))
         .collect::<Result<Vec<_>, ResourceStop>>()?;
     Ok(Function::ordered(s, kv, key)?.build()?)
+}
+
+/// [`merge_fcn`] of functions whose keys are of several kinds
+fn merge_mixed<'s, S: Build + ?Sized, E: OpErr>(
+    s: &'s S,
+    f: Fcn<'s, S>,
+    g: Fcn<'s, S>,
+) -> Result<S::Child, E> {
+    let keys = |f: Fcn<'s, S>| {
+        let keys = (0..f.len()).map(|i| key_child(s, f.key(s, i)));
+        keys.collect::<Result<Vec<_>, ResourceStop>>()
+    };
+    let (ks, more) = (keys(f)?, keys(g)?);
+    let lacked = lacked(s, &ks, &more).map_err(checked::<E>)?;
+    let mut kv: Vec<_> = (ks.into_iter().enumerate())
+        .map(|(i, k)| (k, f.val_child(i).clone()))
+        .collect();
+    kv.extend(
+        lacked
+            .into_iter()
+            .map(|i| (more[i].clone(), g.val_child(i).clone())),
+    );
+    function(s, kv)
 }
 
 /// `x :> v`, the function on `{x}`

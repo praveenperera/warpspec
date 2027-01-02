@@ -292,7 +292,12 @@ fn always_sorts(shapes: &ProvenShapes<'_>, a: ProvenShape) -> bool {
         Shape::Records(rows) => rows
             .iter()
             .all(|row| row.0.iter().all(|(_, x)| always_sorts(shapes, *x))),
-        Shape::Fun { range, .. } | Shape::Map { range, .. } => always_sorts(shapes, *range),
+        Shape::Fun { range, .. } => always_sorts(shapes, *range),
+        // TLC sorts the keys as it does a set
+        Shape::Map { keys, range } => {
+            let every = |x| keys.iter().all(|y| shapes.tree.eq(x, y).is_ok());
+            keys.iter().all(every) && always_sorts(shapes, *range)
+        }
         Shape::Dynamic => false,
     }
 }
@@ -793,7 +798,8 @@ impl Spec<'_> {
             ArenaOp::First => return self.shapes.elem(xs[0]),
             ArenaOp::Apply => return self.shapes.apply(xs[0], xs[1]),
             ArenaOp::Except => return self.shapes.updated(xs[0], xs[1], xs[2]),
-            ArenaOp::Single | ArenaOp::Merge => return ProvenShapes::DYNAMIC,
+            ArenaOp::Single => B::ColonGt,
+            ArenaOp::Merge => B::AtAt,
             ArenaOp::Combine(SetOp::Union) => B::Union,
             ArenaOp::Combine(SetOp::Intersect) => B::Intersect,
             ArenaOp::Combine(SetOp::Difference) => B::SetMinus,

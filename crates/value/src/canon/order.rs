@@ -559,6 +559,38 @@ impl Found {
     }
 }
 
+/// Which keys of `g` the function `f` lacks, each of them in turn asked about the keys of `f`
+pub(crate) fn lacked<'s, S: Store + ?Sized>(
+    s: &'s S,
+    f: &'s [S::Child],
+    g: &'s [S::Child],
+) -> Result<Vec<usize>, CheckError> {
+    let op = "check equality of";
+    let found = |k: S::Ref<'s>| in_some_order(f.len(), |i| compare(s, k, s.child(&f[i])));
+    let (mut lacked, mut unfixed) = (Vec::new(), None);
+    for (i, k) in g.iter().map(|k| s.child(k)).enumerate() {
+        match found(k) {
+            Found::At(_) => {}
+            Found::Absent => lacked.push(i),
+            // TLC reaches this key whatever it makes of the others
+            Found::Fails => {
+                let clash = |x: &&'s S::Child| compare(s, k, s.child(x)) == Compared::Fails;
+                let with = f.iter().find(clash).map_or(k, |x| s.child(x));
+                return Err(Compared::Fails
+                    .answer(s, op, k, with)
+                    .expect_err("a failure"));
+            }
+            Found::Unfixed => unfixed = Some(k),
+        }
+    }
+    match (unfixed, f.first()) {
+        (Some(k), Some(x)) => Err(Compared::Unfixed
+            .answer(s, op, k, s.child(x))
+            .expect_err("a refusal")),
+        (None, _) | (_, None) => Ok(lacked),
+    }
+}
+
 /// A search from the first of `n` values, in an order that is not known
 fn in_some_order(n: usize, part: impl Fn(usize) -> Compared) -> Found {
     let (mut at, mut failed, mut unfixed) = (None, false, false);

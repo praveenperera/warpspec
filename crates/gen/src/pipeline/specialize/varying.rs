@@ -13,7 +13,7 @@ use warpspec_sema::hir::ExprId;
 use warpspec_sema::order::model_type;
 use warpspec_value::canon::{CanonValue, Node, Tree};
 
-use super::{R, Spec, sorts, unsupported};
+use super::{R, Raising, Spec, sorts, static_bool, unsupported};
 use crate::pipeline::core_ir::{
     ArenaOp, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, FaultSiteId, Sort, Stmt,
 };
@@ -147,8 +147,58 @@ impl Spec<'_> {
         (cause, label): (FaultCause, String),
         id: Option<ExprId>,
     ) -> CoreVal {
-        let site = self.site(cause, label, id);
+        let raising = self.raising_on([&v], cause);
+        let site = self.raising(raising, |s| s.site(cause, label, id));
         self.converted(v, to, site)
+    }
+
+    /// What an error of `cause` on the operands `vs` does. TLC sorts the sets in a value its
+    /// message prints, and one it cannot sort raises the evaluator's error in place of a
+    /// module's, which the point cannot tell apart at run time
+    pub(super) fn raising_on<'v>(
+        &mut self,
+        vs: impl IntoIterator<Item = &'v CoreVal>,
+        cause: FaultCause,
+    ) -> Raising {
+        let sorts =
+            cause != FaultCause::ModuleError || vs.into_iter().all(|v| self.always_sorted(v));
+        match sorts {
+            true => self.raising,
+            false => self.raising.entry(),
+        }
+    }
+
+    /// The error of `cause` that TLC raises on `v`, or on sorting `v` to print it
+    pub(super) fn fail_on<T>(
+        &mut self,
+        v: &CoreVal,
+        cause: FaultCause,
+        label: String,
+        id: Option<ExprId>,
+    ) -> R<T> {
+        if cause != FaultCause::ModuleError || self.always_sorted(v) {
+            return self.fail(cause, label, id);
+        }
+        if self.written_union {
+            return self.raising(self.raising.entry(), |s| s.fail(cause, label, id));
+        }
+        self.sort_whole(v)?;
+        self.fail(cause, label, id)
+    }
+
+    /// Raises [`Self::fail_on`]'s error where `ok` does not hold
+    pub(super) fn check_on(
+        &mut self,
+        v: &CoreVal,
+        ok: CoreVal,
+        (cause, label): (FaultCause, String),
+        id: Option<ExprId>,
+    ) -> R<()> {
+        if static_bool(&ok) == Some(false) {
+            return self.fail_on(v, cause, label, id);
+        }
+        let raising = self.raising_on([v], cause);
+        self.raising(raising, |s| s.check(ok, cause, label, id))
     }
 
     /// The values `stmts` compute with `v` in the sort `to`
@@ -172,20 +222,56 @@ impl Spec<'_> {
         args: [CoreVal; N],
         id: Option<ExprId>,
     ) -> R<CoreVal> {
+        self.on_arena_as(op, args, op.fault_cause(), id)
+    }
+
+    /// `f @@ g`, which fails on an operand that is no function as its module does and on two keys
+    /// TLC cannot compare as the evaluator does
+    pub(super) fn merge_whole(&mut self, [f, g]: [CoreVal; 2], id: Option<ExprId>) -> R<CoreVal> {
+        for v in [&f, &g] {
+            self.graph(v, id)?;
+        }
+        self.on_arena_as(ArenaOp::Merge, [f, g], FaultCause::EvalError, id)
+    }
+
+    /// `IsInjective(f)`, whose comparisons fail as the evaluator does
+    pub(super) fn injective_whole(&mut self, f: CoreVal, id: Option<ExprId>) -> R<CoreVal> {
+        self.graph(&f, id)?;
+        self.on_arena_as(ArenaOp::IsInjective, [f], FaultCause::EvalError, id)
+    }
+
+    /// Raises the error of a module's method on `f` where it is no function
+    fn graph(&mut self, f: &CoreVal, id: Option<ExprId>) -> R<()> {
+        match sorts::of(f).is_function() {
+            true => Ok(()),
+            false => self
+                .on_arena(ArenaOp::ModuleDomain, [f.clone()], id)
+                .map(drop),
+        }
+    }
+
+    fn on_arena_as<const N: usize>(
+        &mut self,
+        op: ArenaOp,
+        args: [CoreVal; N],
+        cause: FaultCause,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
         if !self.has_arena() {
             return unsupported(format!("{op:?} of values of varying shape on this target"));
         }
         let (wants, result) = op.sorts();
+        let label = format!("{op:?} of values TLC fails on");
+        if let Some(set) = self.set_for_function(op, &args, id)? {
+            return self.fail_on(&set, cause, label, id);
+        }
+        let raising = self.raising_on(&args, cause);
         let args: Vec<CoreVal> = args
             .into_iter()
             .zip(wants)
             .map(|(v, want)| self.convert(v, want, id))
             .collect();
-        let site = self.site(
-            op.fault_cause(),
-            format!("{op:?} of values TLC fails on"),
-            id,
-        );
+        let site = self.raising(raising, |s| s.site(cause, label, id));
         let held = self.functions;
         Ok(self.bind(
             CoreExpr::Arena {
@@ -196,6 +282,54 @@ impl Spec<'_> {
             },
             result,
         ))
+    }
+
+    /// The operand of the module method `op` that is a set where `op` takes only a function, once
+    /// those TLC tests before it have passed
+    fn set_for_function(
+        &mut self,
+        op: ArenaOp,
+        args: &[CoreVal],
+        id: Option<ExprId>,
+    ) -> R<Option<CoreVal>> {
+        let first = match op {
+            ArenaOp::Len
+            | ArenaOp::ModuleDomain
+            | ArenaOp::Head
+            | ArenaOp::Tail
+            | ArenaOp::Append
+            | ArenaOp::SubSeq
+            | ArenaOp::IsInjective => None,
+            ArenaOp::Concat => Some(ArenaOp::Len),
+            ArenaOp::Merge => Some(ArenaOp::ModuleDomain),
+            ArenaOp::Eq { .. }
+            | ArenaOp::IsABag
+            | ArenaOp::In
+            | ArenaOp::SubsetEq
+            | ArenaOp::IsEmptySet
+            | ArenaOp::Combine(_)
+            | ArenaOp::Flatten
+            | ArenaOp::Power
+            | ArenaOp::SetSize
+            | ArenaOp::First
+            | ArenaOp::Domain
+            | ArenaOp::TupleLen
+            | ArenaOp::ProductArity(_)
+            | ArenaOp::RecordKey
+            | ArenaOp::Apply
+            | ArenaOp::Except
+            | ArenaOp::InNatSeq
+            | ArenaOp::Card
+            | ArenaOp::Single => return Ok(None),
+        };
+        if self.always_a_set(&args[0]) {
+            return Ok(Some(args[0].clone()));
+        }
+        let Some(test) = first.filter(|_| self.always_a_set(&args[1])) else {
+            return Ok(None);
+        };
+        self.on_arena(test, [args[0].clone()], id)?;
+        Ok(Some(args[1].clone()))
     }
 
     /// [`Self::on_arena`] where TLC may answer a value of another kind rather than fail, so a
@@ -245,6 +379,10 @@ impl Spec<'_> {
         match &set {
             CoreVal::Dynamic(_, Sort::Set(_)) => {
                 Ok(self.bind(CoreExpr::Unary(CoreUnOp::Card, set), Sort::Int))
+            }
+            // only the sort of its members can fail on a set
+            CoreVal::Static(_) | CoreVal::Dynamic(..) if self.always_a_set(&set) => {
+                self.on_arena(ArenaOp::SetSize, [set], id)
             }
             CoreVal::Static(_) | CoreVal::Dynamic(..) => self.on_arena(ArenaOp::Card, [set], id),
         }
@@ -297,7 +435,8 @@ impl Spec<'_> {
         id: Option<ExprId>,
     ) -> R<CoreVal> {
         let one = self.on_arena(ArenaOp::Single, [key, value], id)?;
-        self.on_arena(ArenaOp::Merge, [f, one], id)
+        // TLC builds this function over its keys, and compares none of them here
+        self.on_arena_or_trap(ArenaOp::Merge, [f, one], id)
     }
 
     /// `f[k]` where the function `f`, or a key its sort does not decide a register for, is

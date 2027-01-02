@@ -18,7 +18,7 @@ use super::compare::{comparable, mixed};
 use super::quantify::{CHOOSE_NONE, INIT_LISTED};
 use crate::pipeline::analysis::{LazyForm, SetClass};
 use crate::pipeline::core_ir::{
-    Collect, CoreExpr, CoreVal, Domain, EffectPhase, End, FoldSource, SetSource, Sort,
+    Collect, CoreBinOp, CoreExpr, CoreVal, Domain, EffectPhase, End, FoldSource, SetSource, Sort,
 };
 use crate::pipeline::types::TrapReason;
 
@@ -290,7 +290,11 @@ impl<'a> Spec<'a> {
                 });
             }
         }
-        let sets = self.bind_sets(binds, env, st, id)?;
+        let listing = match builds {
+            true => self.raising,
+            false => raising,
+        };
+        let sets = self.bind_sets_listed(binds, env, st, id, listing)?;
         // The canonical empty graph is a sequence. A multi-argument lambda
         // never is, even after conversion, and EXCEPT still checks its arity.
         if binds.len() > 1
@@ -569,6 +573,47 @@ impl<'a> Spec<'a> {
     ) -> R<CoreVal> {
         let dom = self.value(d, env, st)?;
         let rng = self.value(r, env, st)?;
+        self.func_set_on([(dom, d), (rng, r)], id, env, st, normalize)
+    }
+
+    /// `Cardinality([d -> r])`, which sorts the keys only where the range has two members
+    pub(in crate::pipeline::specialize) fn func_set_size(
+        &mut self,
+        [d, r]: [&'a Expr; 2],
+        id: Option<ExprId>,
+        env: &Env<'a>,
+        st: &St,
+    ) -> R<CoreVal> {
+        let dom = self.value(d, env, st)?;
+        let rng = self.value(r, env, st)?;
+        let count = |s: &mut Self, dom, rng| {
+            let set = s.func_set_on([(dom, d), (rng, r)], id, env, st, false)?;
+            s.size(set, id)
+        };
+        if self.always_sorted(&dom) {
+            return count(self, dom, rng);
+        }
+        let one = self.int(1)?;
+        let no_key = self.any_empty(std::slice::from_ref(&dom), id)?;
+        self.cond(
+            no_key,
+            |_| Ok(one.clone()),
+            |s| {
+                let values = s.set_count(&rng, id)?;
+                let few = s.compare(CoreBinOp::Le, values.clone(), one.clone(), id)?;
+                s.cond(few, |_| Ok(values), |s| count(s, dom, rng))
+            },
+        )
+    }
+
+    fn func_set_on(
+        &mut self,
+        [(dom, d), (rng, r)]: [(CoreVal, &'a Expr); 2],
+        id: Option<ExprId>,
+        env: &Env<'a>,
+        st: &St,
+        normalize: bool,
+    ) -> R<CoreVal> {
         let build =
             |s: &mut Self, dom, rng| s.func_set_of([(dom, d), (rng, r)], id, env, st, normalize);
         if self.always_sorted(&dom) && self.always_sorted(&rng) {
