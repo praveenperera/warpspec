@@ -95,8 +95,10 @@ enum EnabledState {
     ActionSource,
     /// The least image of a stored state under SYMMETRY, which is not the state itself
     LeastImage,
-    /// A state still being assigned, a successor the search has not stored, or the second
-    /// state of a step
+    /// The state an evaluation of Init or a constraint assigned so far, which the search has not
+    /// stored. Reading a variable it has yet to assign is TLC's error
+    Assigned,
+    /// The second state of a step
     NotStored,
 }
 
@@ -106,12 +108,8 @@ impl EnabledState {
             Mode::View if symmetry => Self::LeastImage,
             Mode::State | Mode::View | Mode::Atom | Mode::Edge => Self::Stored,
             Mode::Next | Mode::Witness => Self::ActionSource,
-            Mode::Init
-            | Mode::Candidate
-            | Mode::Step
-            | Mode::Primed
-            | Mode::WitnessPrime
-            | Mode::Post => Self::NotStored,
+            Mode::Init | Mode::Candidate => Self::Assigned,
+            Mode::Step | Mode::Primed | Mode::WitnessPrime | Mode::Post => Self::NotStored,
         }
     }
 }
@@ -154,6 +152,14 @@ impl<'a> Spec<'a> {
                     return self.enabled(a, None, env);
                 }
                 "an ENABLED outside a predicate over a stored state"
+            }
+            EnabledState::Assigned => {
+                let outer = self.intermediate.replace(st.clone());
+                let names = std::mem::take(&mut self.names);
+                let enabled = self.enabled(a, None, env);
+                self.names = names;
+                self.intermediate = outer;
+                return enabled;
             }
             EnabledState::LeastImage => "an ENABLED in a VIEW under SYMMETRY",
             EnabledState::NotStored => "an ENABLED outside a predicate over a stored state",
