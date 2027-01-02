@@ -512,7 +512,7 @@ mod tests {
     /// - `2`: `OrderedWalk::Missing`
     /// - `3`: saturated `OrderedWalk::Walked(u32::MAX)`
     /// - `4`: valid early stop on `BuildOutcome::Failed` after a later successor
-    /// - 5 through 14: bare overflow followed by the nine packed trap codes
+    /// - 5 through 15: bare overflow followed by the ten packed trap codes
     struct LaterModel<const WALK_MODE: u8>;
 
     impl<const WALK_MODE: u8> Spec for LaterModel<WALK_MODE> {
@@ -679,7 +679,7 @@ mod tests {
                     assert!(stopped);
                     OrderedWalk::Walked(3)
                 }
-                5..=14 => {
+                5..=15 => {
                     let fault = warpspec_abi::FAULT_OVERFLOW | (u32::from(WALK_MODE - 5) << warpspec_abi::FAULT_TRAP_SHIFT);
                     visit(OrderedBuild {
                         slot: 0, copies: 1, cursor: &[], outcome: BuildOutcome::Failed { fault, site: 7 }, state: &[1],
