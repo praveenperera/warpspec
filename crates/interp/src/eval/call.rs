@@ -38,7 +38,7 @@ impl<'p> Machine<'p> {
         let (b, frame) = lookup(env, s);
         match b {
             Binding::Val(v, _) => Ok(v.clone()),
-            Binding::Thunk(x, tenv) => self.eval(x, tenv, cx),
+            Binding::Thunk(x, tenv) => self.held(x, tenv, cx),
             Binding::Arg(x, tenv, memo) => {
                 match memo.get_callable(cx, self, None) {
                     Some(Callable::Val(v, _)) => return Ok(v),
@@ -49,7 +49,7 @@ impl<'p> Machine<'p> {
                     }
                     None => {}
                 }
-                let v = self.eval(x, tenv, cx)?;
+                let v = self.held(x, tenv, cx)?;
                 memo.put(cx, &v);
                 Ok(v)
             }
@@ -70,7 +70,7 @@ impl<'p> Machine<'p> {
                     }
                 }
                 let fenv = self.let_env(d, *from, frame);
-                let v = self.eval(&d.body, &fenv, cx)?;
+                let v = self.held(&d.body, &fenv, cx)?;
                 if keep {
                     memo.put(cx, &v);
                 }
@@ -83,6 +83,14 @@ impl<'p> Machine<'p> {
                 _ => Err(Fault::unsupported("an operator used as a value")),
             },
         }
+    }
+
+    /// Whether each use of the definition with this body is a function of its own that TLC holds
+    /// unbuilt here. One built at another use differs: it has no value at a key longer than its
+    /// bounds
+    fn holds_afresh(&self, body: &Expr) -> bool {
+        self.lazy.keep.get()
+            && matches!(&body.kind, ExprKind::FuncCons(binds, _) if binds.len() > 1)
     }
 
     pub(super) fn call_global_lazy(
@@ -126,7 +134,7 @@ impl<'p> Machine<'p> {
                 mode
             };
             let frames = self.definition_env(id, env);
-            if frames.is_some() {
+            if frames.is_some() || self.holds_afresh(&op.body) {
                 return self.eval_lazy_mode(&op.body, &frames, cx, body_mode);
             }
             // use `subst` / `state_memo` only when already cached; never force an uncached
@@ -238,6 +246,7 @@ impl<'p> Machine<'p> {
     ) -> R<Callable<'p>> {
         let (binds, sets, body, fenv, state) = match target {
             Callable::Val(fv, source) => {
+                let fv = self.taken_whole(fv)?;
                 // TLC checks it applies a function before it evaluates the argument
                 if !fv.is_fcn() {
                     let reason = format!(
@@ -271,6 +280,7 @@ impl<'p> Machine<'p> {
                 }
                 let Key { value: k, built } = key;
                 let of_key = || built.as_deref().cloned().unwrap_or(Provenance::UNKNOWN);
+                self.tests_key_width(&fv, &k)?;
                 return fv
                     .select_placing_miss(&k, self.budget(), |miss, reason| {
                         // TLC's `TupleValue.apply` and `RecordValue.apply` format only the key
@@ -338,6 +348,7 @@ impl<'p> Machine<'p> {
             } => (binds, sets, body, env, state),
         };
         let key = self.function_key(args, env, cx)?;
+        state.tests_key_width(binds, &key.value)?;
         let use_cx = cx;
         let cx = &state.context(cx);
         let _domain = self.early_domain(body, &sets);
@@ -355,7 +366,7 @@ impl<'p> Machine<'p> {
         if let Some(mode) = result_mode {
             self.eval_entry(body, &inner, &state, use_cx, mode)
         } else {
-            self.eval(body, &inner, cx)
+            self.held(body, &inner, cx)
                 .map(|v| Callable::Val(v, ValueSource::Unknown))
         }
     }
@@ -441,14 +452,14 @@ impl<'p> Machine<'p> {
             }
             // what TLC's context decides differs between uses, so no value is kept
             let frames = self.definition_env(id, env);
-            if frames.is_some() {
-                return self.eval(&op.body, &frames, cx);
+            if frames.is_some() || self.holds_afresh(&op.body) {
+                return self.held(&op.body, &frames, cx);
             }
             if let Some(memo) = &cache.subst {
                 if let Some(v) = memo.get(cx) {
                     return Ok(v);
                 }
-                let v = self.eval(&op.body, &None, cx)?;
+                let v = self.held(&op.body, &None, cx)?;
                 memo.put(cx, &v);
                 return Ok(v);
             }
@@ -457,21 +468,21 @@ impl<'p> Machine<'p> {
                     Memoized::Hit(v) => return Ok(v),
                     Memoized::Miss(key) => key,
                 };
-                let v = self.eval(&op.body, &None, cx)?;
+                let v = self.held(&op.body, &None, cx)?;
                 if let Some(key) = key {
                     memo.put(key, &v);
                 }
                 return Ok(v);
             }
-            return self.eval(&op.body, &None, cx);
+            return self.held(&op.body, &None, cx);
         }
         if let Some(owner) = self.prog.hir.ops.saved_domain_owner(id) {
             let entry = self.saved_entry(op, owner, args, env, cx)?;
-            return self.eval(entry.body, &entry.env, &entry.state.context(cx));
+            return self.held(entry.body, &entry.env, &entry.state.context(cx));
         }
         let slots = self.global_args(id, args, env, cx)?;
         let fenv = push(&None, slots);
-        self.eval(&op.body, &fenv, cx)
+        self.held(&op.body, &fenv, cx)
     }
 
     /// The value of the application `applied` of the operator value `c` to `args`
@@ -494,12 +505,12 @@ impl<'p> Machine<'p> {
                     return Err(Fault::unsupported("a LAMBDA applied to the wrong arity"));
                 }
                 let fenv = push(lenv, slots);
-                self.eval(&l.body, &fenv, cx)
+                self.held(&l.body, &fenv, cx)
             }
             Closure::Let(d, frame) => {
                 let fenv = Some(frame.clone());
                 if d.params.is_empty() {
-                    return self.eval(&d.body, &fenv, cx);
+                    return self.held(&d.body, &fenv, cx);
                 }
                 let slots = args
                     .iter()
@@ -507,7 +518,7 @@ impl<'p> Machine<'p> {
                     .map(|(a, &k)| self.arg_binding(a, k, env, cx, Defer::FirstUse))
                     .collect::<R<Vec<_>>>()?;
                 let fenv = push(&fenv, slots);
-                self.eval(&d.body, &fenv, cx)
+                self.held(&d.body, &fenv, cx)
             }
             Closure::Undefined => Err(self.undefined_application(applied)),
         }
@@ -619,8 +630,7 @@ impl<'p> Machine<'p> {
             sets,
             body,
             env: fenv,
-            // an action walks the entry on the step being built, not on the function's state
-            state: _,
+            state,
             object: _,
         } = target
         else {
@@ -639,7 +649,9 @@ impl<'p> Machine<'p> {
             };
             return Ok(ActionApplication::Value(v));
         };
+        // an action walks the entry on the step being built, not on the function's state
         let arg = self.function_key(args, env, cx)?;
+        state.tests_key_width(binds, &arg.value)?;
         let of = Constructor {
             binds,
             sets: &sets,

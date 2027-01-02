@@ -11,7 +11,10 @@ use std::{fs, path::PathBuf, process::Command};
 use harness::{counts, json, repo, stdout, warpspec};
 use tempfile::TempDir;
 
-const COMPILED: [&str; 2] = ["jit", "rustc"];
+const COMPILED: crate::harness::BackendList = crate::harness::BackendList {
+    all: &["jit", "rustc"],
+    fast: &["jit"],
+};
 const CHECKED: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
 
 /// What TLC reports: its exit code, `(distinct, generated, depth)`, and each state of the

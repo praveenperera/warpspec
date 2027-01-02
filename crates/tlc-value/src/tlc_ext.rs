@@ -32,6 +32,7 @@ impl ValueFp64 {
             Value::Bool(b) => Ok(f.bool_value(fp, *b)),
             Value::Int(i) => Ok(f.int_value(fp, int(*i, budget)?)),
             Value::Str(a) => Ok(f.string_value(fp, a.as_str())),
+            Value::Misread(m) => self.extend(fp, m.look(), budget),
             Value::Model(a) => Err(Fault::unsupported(format!(
                 "fingerprinting model value {}, whose TLC FP64 depends on SANY's internal UniqueString token numbering",
                 a.as_str()
@@ -85,7 +86,7 @@ impl ValueFp64 {
                 _ => {
                     let xs = v.members(budget)?;
                     // Fingerprinting a SetPredValue in TLC caches its listing.
-                    crate::fingerprinted(v);
+                    crate::fingerprinted(v)?;
                     let mut fp = f.set_value(fp, size(xs.len(), budget)?);
                     for x in xs.iter() {
                         fp = self.extend(fp, x, budget)?;

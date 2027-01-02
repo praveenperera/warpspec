@@ -1,0 +1,258 @@
+{
+  "case": {
+    "id": "FullInitPruned-slots-2",
+    "spec": "tests/specs/FullInit.tla",
+    "cfg": "FullInitPruned",
+    "flags": {
+      "slots": 2
+    }
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "FullInit.tla": "3a0c5b2dc4f2853d448e51bce28e05f1043dc5645966a6569900cdec34d1118d",
+    "FullInitPruned.cfg": "6fd4e835d019d6039f093cad0c353ed9d3121a4c2bd9de943fc46317b72739a3"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "Pruned"
+        },
+        "trace": [
+          {
+            "x": "3"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 7,
+          "distinct": 3,
+          "depth": 1
+        },
+        "failure": {
+          "invariant": "Pruned"
+        },
+        "trace": [
+          {
+            "x": "3"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "Pruned"
+        },
+        "trace": [
+          {
+            "x": "3"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "Pruned"
+        },
+        "trace": [
+          {
+            "x": "3"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "Pruned"
+        },
+        "trace": [
+          {
+            "x": "3"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_cold": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_warm": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_unprobed": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_table": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_fp128": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "jit_fp128": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_compact": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_compact": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_spill": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_spill": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_checkpoint": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_checkpoint": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--recover saved: no checkpoint here (manifest.json is missing); --checkpoint DIR saves one"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "runner",
+        "message": "--recover saved: no checkpoint here (manifest.json is missing); --checkpoint DIR saves one"
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "capacity",
+        "message": "table full"
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "capacity",
+        "message": "table full"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "usage",
+        "message": "the argument '--slots <N>' cannot be used with '--dfid <MAX_DEPTH>'\n\nUsage: warpspec check --cpu --json --threads <N|auto> --slots <N> --cache-dir <DIR> --cpu-backend <BACKEND> <SPEC> <CFG>"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "usage",
+        "message": "the argument '--slots <N>' cannot be used with '--dfid <MAX_DEPTH>'\n\nUsage: warpspec check --cpu --json --threads <N|auto> --slots <N> --cache-dir <DIR> --cpu-backend <BACKEND> <SPEC> <CFG>"
+      }
+    },
+    "auto_simulate": {
+      "stopped": {
+        "kind": "usage",
+        "message": "the argument '--slots <N>' cannot be used with '--simulate'\n\nUsage: warpspec check --cpu --json --threads <N|auto> --slots <N> --cache-dir <DIR> --cpu-backend <BACKEND> --num-traces <N> --depth <N> --seed <N> --aril <N> <--simulate|--generate> <SPEC> <CFG>"
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "usage",
+        "message": "the argument '--slots <N>' cannot be used with '--simulate'\n\nUsage: warpspec check --cpu --json --threads <N|auto> --slots <N> --cache-dir <DIR> --cpu-backend <BACKEND> --num-traces <N> --depth <N> --seed <N> --aril <N> <--simulate|--generate> <SPEC> <CFG>"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "usage",
+        "message": "the argument '--slots <N>' cannot be used with '--generate'\n\nUsage: warpspec check --cpu --json --threads <N|auto> --slots <N> --cache-dir <DIR> --cpu-backend <BACKEND> --num-traces <N> --depth <N> --seed <N> --aril <N> <--simulate|--generate> <SPEC> <CFG>"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "usage",
+        "message": "the argument '--slots <N>' cannot be used with '--generate'\n\nUsage: warpspec check --cpu --json --threads <N|auto> --slots <N> --cache-dir <DIR> --cpu-backend <BACKEND> --num-traces <N> --depth <N> --seed <N> --aril <N> <--simulate|--generate> <SPEC> <CFG>"
+      }
+    }
+  }
+}

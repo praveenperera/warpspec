@@ -1,6 +1,8 @@
 //! The checks of a simulated state or step in TLC's simulator order, and the verdict and trace
 //! of the one that failed
 
+use std::iter;
+
 use serde_json::json;
 
 use crate::action::Label;
@@ -10,6 +12,7 @@ use crate::check::{
 use crate::constraints::Asked;
 use crate::error::{Fault, R};
 use crate::eval::{Ctx, Machine, St};
+use crate::fingerprint::normalize;
 use crate::render::show_state;
 use crate::startup::{ActionPart, InitialPart, Invariant, Ordinal, ResolvedChecks};
 use crate::value::Value;
@@ -365,6 +368,20 @@ fn check_action_props<'a>(
     Ok(None)
 }
 
+/// Sorts the fields of every record and function in `st`, as the breadth-first search's trace
+/// shows them. TLC's simulator normalizes its initial states and, comparing each state with the
+/// one before it, the variables it reads until two differ. Where it stops, a value nested in a
+/// later variable keeps the order it was built in, which this does not follow. An ALIAS can
+/// read that order, so its states keep theirs
+fn sort_fields(m: &Machine<'_>, st: &[Value]) -> R<()> {
+    st.iter()
+        .try_for_each(|v| match normalize(iter::once(v), m.budget()) {
+            // the value prints as it was built
+            Err(f) if f.is_tlc_error() => Ok(()),
+            sorted => sorted,
+        })
+}
+
 pub(super) fn render_sim_trace(
     m: &Machine<'_>,
     path: &[(Vec<Value>, Option<Label>)],
@@ -385,6 +402,9 @@ pub(super) fn render_sim_trace(
         let action = label.as_ref().map_or("Initial predicate", |l| &*l.name);
         if behavior {
             text.push_str(&format!("State {}: <{action}>\n", i + 1));
+        }
+        if behavior && m.prog.plan.alias.is_none() {
+            sort_fields(m, st)?;
         }
         let (shown, vars, tla) = show_state(m.prog, m.budget(), st.iter().map(Some))?;
         text.push_str(&shown);

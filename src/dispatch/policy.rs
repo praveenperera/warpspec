@@ -3,16 +3,12 @@
 //! A [`Policy`] joins the CPU engine asked for with what the options admit. Once an attempt
 //! gives no answer, [`Policy::decide`] alone says whether the interpreter takes the check over
 use super::plan::{MayInterpret, NeedsCompiled};
-use super::{COMPILE_DEADLINE_REASON, ClaimStop, Engine, Path, TrapStage, tier0};
-use crate::{progress, report, request::Cpu};
+use super::{COMPILE_DEADLINE_REASON, CPU_REQUEST, ClaimStop, Engine, Path, TrapStage, tier0};
+use crate::{progress, report, request::Cpu, runner::storage::Storage};
 use report::{Completion, Decline, Fallback, FallbackKind};
 use std::time::Instant;
-use warpspec_abi::TrapClass;
-use warpspec_gen::pipeline::{
-    DeclineReason,
-    lower::LowerError,
-    types::{GenerationLimit, LimitSource},
-};
+use warpspec_abi::{TrapClass, TrapReason};
+use warpspec_gen::pipeline::{DeclineReason, lower::LowerError, types::GenerationLimit};
 use warpspec_interp::{LiveEffects, ReadyRun, Stop};
 
 type Outcome = Result<Completion, Stop>;
@@ -106,7 +102,10 @@ pub(crate) fn neither(why: String, stop: Stop) -> Outcome {
         Stop::Startup { .. }
         | Stop::Limit(_)
         | Stop::MaybeEval(_)
+        | Stop::NoBehavior
+        | Stop::UncountedPossible(_)
         | Stop::Fault(_)
+        | Stop::Output(_)
         | Stop::InvariantLevel { .. }
         | Stop::Tautology
         | Stop::Spec(_)
@@ -154,10 +153,17 @@ pub(super) enum AfterDecline {
 
 impl Policy {
     /// What `cpu` asks of the compiled engines under options that leave `interpreter`, none
-    /// where the interpreter alone searches
-    pub(super) fn of(cpu: Cpu, interpreter: Result<MayInterpret, NeedsCompiled>) -> Option<Self> {
+    /// where the interpreter alone searches. When `forbid_fallback` is true (cross-engine
+    /// comparison mode), `Cpu::Auto` requires the compiled JIT directly so a compiled decline or
+    /// failure is never silently masked by interpreter takeover
+    pub(super) fn of(
+        cpu: Cpu,
+        interpreter: Result<MayInterpret, NeedsCompiled>,
+        forbid_fallback: bool,
+    ) -> Option<Self> {
         match cpu {
             Cpu::Interp => None,
+            Cpu::Auto if forbid_fallback => Some(Self::Require(Engine::Jit)),
             Cpu::Auto => Some(match interpreter {
                 Ok(may) => Self::PreferJit(may),
                 Err(barred) => Self::CompiledOnly(barred),
@@ -237,16 +243,15 @@ impl Policy {
                     return AfterDecline::Stop(Err(Stop::Limit(stop.to_string())));
                 }
             },
-            DeclineReason::Encoding { .. }
-            | DeclineReason::Budget { .. }
+            DeclineReason::Budget { .. }
             | DeclineReason::Expansion(_)
             | DeclineReason::IntegerWidth
-            | DeclineReason::StateArithmetic
             | DeclineReason::IdentitySensitive { .. }
             | DeclineReason::StartupAdmission { .. }
             | DeclineReason::UnboundedRecursion { .. }
             | DeclineReason::InternedHandle { .. }
             | DeclineReason::LayoutLimit { .. }
+            | DeclineReason::StateWidth { .. }
             | DeclineReason::DeviceLiveness(_)
             | DeclineReason::UncompiledTemporal { .. } => None,
         };
@@ -259,22 +264,10 @@ impl Policy {
         }
     }
 
-    /// The stop of a model past a limit that no other engine may answer past: an encoding the
-    /// command line asked for, or that nothing else may replace, and a requested budget
+    /// The stop of a model past a budget the command line set, which no other engine may
+    /// answer past
     pub(super) fn limited(self, reason: &DeclineReason) -> Option<Outcome> {
         match reason {
-            DeclineReason::Encoding { name, limit } => {
-                let stands = match limit.source() {
-                    LimitSource::Requested => true,
-                    LimitSource::Default => self.may_interpret().is_none(),
-                };
-                stands.then(|| {
-                    Ok(Completion::Encoding {
-                        name: name.clone(),
-                        limit: limit.clone(),
-                    })
-                })
-            }
             DeclineReason::Budget { limit, .. } => match limit {
                 GenerationLimit::Requested(_) => Some(Err(Stop::Limit(reason.to_string()))),
                 GenerationLimit::Automatic(_) => None,
@@ -286,12 +279,12 @@ impl Policy {
             | DeclineReason::UnboundedSet { .. }
             | DeclineReason::Expansion(_)
             | DeclineReason::IntegerWidth
-            | DeclineReason::StateArithmetic
             | DeclineReason::IdentitySensitive { .. }
             | DeclineReason::StartupAdmission { .. }
             | DeclineReason::UnboundedRecursion { .. }
             | DeclineReason::InternedHandle { .. }
             | DeclineReason::LayoutLimit { .. }
+            | DeclineReason::StateWidth { .. }
             | DeclineReason::DeviceLiveness(_)
             | DeclineReason::UncompiledTemporal { .. } => None,
         }
@@ -340,11 +333,12 @@ pub(crate) fn lower_decline(error: LowerError) -> Result<DeclineReason, Stop> {
 pub(super) fn claim_decline(
     engine: Engine,
     reason: &ClaimStop,
+    storage: &Storage,
     output: &mut report::Output,
 ) -> Result<Fallback, Stop> {
     let (kind, why) = match reason {
         ClaimStop::Internal { message } => return Err(Stop::Fault(message.as_str().into())),
-        ClaimStop::Capacity { limit } => return Err(output.capacity_stop(*limit)),
+        ClaimStop::Capacity { limit } => return Err(output.capacity_stop(*limit, storage)),
         ClaimStop::Refusal {
             reason,
             trap,
@@ -381,6 +375,20 @@ pub(super) fn claim_decline(
         ),
     };
     Ok(Fallback::new(kind, why))
+}
+
+/// `reason` with the order of the SYMMETRY's group where a state related two of its factors, as
+/// the interpreter's refusal gives it. The trap of a compiled run does not hold it
+pub(super) fn name_symmetry(ready: &ReadyRun<'_, LiveEffects>, mut reason: Fallback) -> Fallback {
+    if matches!(
+        reason.kind,
+        FallbackKind::Trapped(TrapReason::CoupledSymmetry, _)
+    ) && let Ok(snapshot) = ready.snapshot()
+        && let Ok(input) = snapshot.compiler_input(CPU_REQUEST)
+    {
+        reason.why = input.symmetry.coupled().to_string();
+    }
+    reason
 }
 
 /// Checks the initial states with the interpreter once the compiler declined the spec for `why`,

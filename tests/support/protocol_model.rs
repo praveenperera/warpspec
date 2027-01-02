@@ -51,9 +51,15 @@ impl Report {
 pub struct Model(pub &'static str, pub &'static str);
 
 impl Model {
-    /// `broken` is the invariant the configuration must break, none for a pass. With
-    /// several `workers`, at least two must share a batch of a passing run
-    pub fn run(&self, config: &str, workers: Option<u32>, broken: Option<&str>, counts: Counts) {
+    /// `broken` is the invariant the configuration must break, none for a pass. How
+    /// many of the `workers` took part, which only a passing run reports
+    pub fn run(
+        &self,
+        config: &str,
+        workers: Option<u32>,
+        broken: Option<&str>,
+        counts: Counts,
+    ) -> Option<u32> {
         let Self(dir, model) = self;
         let mut command = Command::new(env!("CARGO_BIN_EXE_warpspec"));
         command.current_dir(dir).args([
@@ -74,7 +80,7 @@ impl Model {
             Some(if broken.is_some() { 12 } else { 0 }),
             "{config}: {output:?}"
         );
-        let (stats, actual) = match Report::parse(config, &output) {
+        let (stats, actual, ran) = match Report::parse(config, &output) {
             Report::Ok {
                 stats,
                 cpu_backend,
@@ -83,11 +89,11 @@ impl Model {
                 assert_eq!(cpu_backend, "interp", "{config}");
                 if let Some(workers) = workers {
                     assert!(
-                        (workers.min(2)..=workers).contains(&workers_ran),
+                        (1..=workers).contains(&workers_ran),
                         "{config}: {workers_ran} of {workers} workers"
                     );
                 }
-                (stats, None)
+                (stats, None, Some(workers_ran))
             }
             Report::Violation {
                 stopped_bfs,
@@ -95,10 +101,11 @@ impl Model {
                 trace,
             } => {
                 assert_eq!(trace.len(), stopped_bfs.depth, "{config}");
-                (stopped_bfs, Some(violation.property))
+                (stopped_bfs, Some(violation.property), None)
             }
         };
         assert_eq!(actual.as_deref(), broken, "{config}");
         assert_eq!(stats.counts(), counts, "{config}");
+        ran
     }
 }

@@ -1,4 +1,7 @@
 //! End-to-end TLC protocol checks for both launchers
+#[path = "support/harness.rs"]
+mod harness;
+
 use std::{
     fs,
     path::Path,
@@ -227,7 +230,7 @@ fn a_refused_check_touches_a_user_file_only_to_keep_prints() {
     let dir = tempfile::tempdir().unwrap();
     let file = |name: &str| dir.path().join(name);
     let cfg = "INIT Init\nNEXT Next\nALIAS A\n";
-    let body = "VARIABLE x\nInit == x = 0\nNext == x' = 1 - x\nA == [y |-> x]";
+    let body = "VARIABLE x\nInit == x = 0\nNext == x' = 1 - x\nA == [y |-> TLCGet(\"distinct\")]";
     for (prints, kept) in [
         ("", None),
         ("ASSUME PrintT(\"start\")\n", Some("\"start\"\n")),
@@ -238,6 +241,8 @@ fn a_refused_check_touches_a_user_file_only_to_keep_prints() {
         let out = run(&[
             "tlc",
             "-tool",
+            "--cpu-backend",
+            "jit",
             "-userFile",
             file("old.log").to_str().unwrap(),
             "-userFile",
@@ -307,7 +312,7 @@ Inv == x = "from-env"
         "INIT Init\nNEXT Next\nINVARIANT Inv\n",
     )
     .unwrap();
-    for cpu in ["jit", "rustc"] {
+    for cpu in crate::harness::active_backends(&["jit", "rustc"]) {
         let out = command()
             .env("WARPSPEC_CPU_BACKEND", cpu)
             .env("JAVA_TOOL_OPTIONS", "-Dtest.option=from-env")
@@ -345,29 +350,36 @@ fn bad_arguments_and_unsupported_requests_never_publish_search_results() {
         &["--max-code-mb", "17592186044416"],
         &["-postCondition", "X"],
         &["-view", "-dfid", "3"],
-        &["-lncheck", "off"],
     ] {
         assert_eq!(
             frames(&run(&[&["tlc", "-tool"], args, &["Missing"]].concat()), 1),
             [(2262, 0), (1102, 1)]
         );
     }
-    assert_eq!(
-        frames(
-            &run(&["tlc", "-tool", "-simulate", "-difftrace", "Missing"]),
-            1
-        ),
-        [(2262, 0), (1000, 1), (2186, 0)]
-    );
     // accepted options reach configuration loading, not an unsupported-mode error
     for args in [
         &["-continue"][..],
         &["-checkpoint", "1", "-metadir", "dir"],
         &["-recover", "dir"],
+        &["-metadir", "dir"],
+        &["-lncheck", "off"],
+        &["-difftrace", "-continue"],
+        &["-dumpTrace", "json", "t.json", "-continue"],
     ] {
         assert_eq!(
             frames(&run(&[&["tlc", "-tool"], args, &["Missing"]].concat()), 151),
             [(2262, 0), (2187, 0), (5001, 1)],
+            "{args:?}"
+        );
+    }
+    for args in [
+        &["-simulate", "-difftrace"][..],
+        &["-simulate", "-dumpTrace", "json", "t.json"],
+        &["-generate", "-dumpTrace", "tla", "t.tla", "-difftrace"],
+    ] {
+        assert_eq!(
+            frames(&run(&[&["tlc", "-tool"], args, &["Missing"]].concat()), 151),
+            [(2262, 0), (2188, 0), (5001, 1)],
             "{args:?}"
         );
     }
@@ -1362,10 +1374,7 @@ fn diagnostics_do_not_depend_on_reopening_the_input() {
 fn environment_options_and_refusals_use_the_requested_names() {
     for (key, value, code) in [
         ("WARPSPEC_CACHE_DIR", "  ", 1102),
-        ("WARPSPEC_CODE_CACHE_MAX", "bad", 1102),
-        ("WARPSPEC_LIVE_SPILL_RAM", "bad", 1102),
         ("WARPSPEC_CPU_BACKEND", "invalid", 1102),
-        ("WARPSPEC_CACHE_MAX", "bad", 1102),
     ] {
         let out = command()
             .env(key, value)
@@ -1375,25 +1384,45 @@ fn environment_options_and_refusals_use_the_requested_names() {
         assert_eq!(frames(&out, 1)[1], (code, 1));
         assert!(String::from_utf8(out.stdout).unwrap().contains(key));
     }
-    // the budget is for a temporal graph, so only a check that builds one is refused
-    let budgeted = |spec: &str| {
-        command()
-            .env("WARPSPEC_LIVE_SPILL_RAM", "1M")
-            .args(["tlc", "-tool", spec])
-            .output()
-            .unwrap()
+    // a value replaced by the default leaves the frames alone, with its note on stderr
+    let set = |key: &str, value: &str, spec: &str| {
+        let mut cmd = command();
+        cmd.env(key, value).args(["tlc", "-tool", spec]);
+        cmd.output().unwrap()
     };
-    let safety = frames(&budgeted("tests/specs/tlc/Counter"), 0);
-    assert!(safety.contains(&(2193, 0)), "{safety:?}");
-    let live = budgeted("tests/specs/tlc/LiveCounter");
-    let codes = frames(&live, 1);
+    let noted = |out: &std::process::Output, key: &str| {
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).contains(key);
+        (text(&out.stdout), text(&out.stderr))
+    };
+    let framed = |out: &std::process::Output, code| {
+        let mut stdout_only = out.clone();
+        stdout_only.stderr.clear();
+        frames(&stdout_only, code)
+    };
+    for (key, value) in [
+        ("WARPSPEC_CODE_CACHE_MAX", "bad"),
+        ("WARPSPEC_CACHE_MAX", "bad"),
+        ("WARPSPEC_LIVE_SPILL_RAM", "bad"),
+    ] {
+        let out = set(key, value, "tests/specs/tlc/Counter");
+        let codes = framed(&out, 0);
+        assert!(codes.contains(&(2193, 0)), "{key}: {codes:?}");
+        assert_eq!(noted(&out, key), (false, true), "{key}: {out:?}");
+    }
+    // the interpreter's graph stays in memory, so the budget of a temporal check has no effect,
+    // and one that is no byte count gives no answer
+    let key = "WARPSPEC_LIVE_SPILL_RAM";
+    let safety = set(key, "1M", "tests/specs/tlc/Counter");
+    assert!(framed(&safety, 0).contains(&(2193, 0)), "{safety:?}");
+    assert_eq!(noted(&safety, key), (false, false), "{safety:?}");
+    let live = set(key, "1M", "tests/specs/tlc/LiveCounter");
+    assert!(framed(&live, 0).contains(&(2193, 0)), "{live:?}");
+    assert_eq!(noted(&live, key), (false, true), "{live:?}");
+    let bad = set(key, "bad", "tests/specs/tlc/LiveCounter");
+    let codes = framed(&bad, 1);
     assert!(codes.contains(&(1000, 1)), "{codes:?}");
     assert!(!codes.iter().any(|&(c, _)| c == 2193 || c == 2199));
-    assert!(
-        String::from_utf8(live.stdout)
-            .unwrap()
-            .contains("WARPSPEC_LIVE_SPILL_RAM")
-    );
+    assert!(noted(&bad, key).0, "{bad:?}");
     let dir = tempfile::tempdir().unwrap();
     let out = command()
         .env("WARPSPEC_CACHE_DIR", dir.path())
@@ -1684,8 +1713,6 @@ fn refusals_keep_tlc_spelling_and_one_error_prefix() {
         &["-coverage", "x"],
         &["-coverage", "1", "-continue"],
         &["-dump", "dot,strict", "ignored"],
-        &["-dumpTrace", "json", "ignored", "-simulate"],
-        &["-difftrace", "-continue"],
     ] {
         let out = run(&[&["tlc"], args, &["Missing"]].concat());
         assert_eq!(out.status.code(), Some(1));
@@ -2176,7 +2203,7 @@ fn outdegree_counts_new_successors_once_per_expansion() {
 
 #[test]
 fn compiled_search_omits_unmeasured_outdegree() {
-    for cpu in ["jit", "rustc"] {
+    for cpu in crate::harness::active_backends(&["jit", "rustc"]) {
         let out = run(&[
             "tlc",
             "-tool",
@@ -3133,7 +3160,7 @@ fn undefined_primed_variable_in_next_is_a_wrapped_runtime_exception() {
             assert_totals(text, 1, 1, 0, 1);
         }
         // a compiled run's claim must agree with the interpreter's replay of the error
-        for backend in ["jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
             let out = command()
                 .env("WARPSPEC_CPU_BACKEND", backend)
                 .args(["tlc", "-tool", "-workers", "1", "-fp", "0", &spec])
@@ -3246,7 +3273,7 @@ fn compiled_backends_place_initial_check_errors_as_the_interpreter_does() {
         for text in [&tool, &plain] {
             assert_totals(text, generated, 1, 1, 1);
         }
-        for backend in ["auto", "jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["auto", "jit", "rustc"]) {
             for (flags, interpreted) in [(&["-tool"][..], &tool), (&[][..], &plain)] {
                 let out = command()
                     .env("WARPSPEC_CPU_BACKEND", backend)
@@ -3934,12 +3961,15 @@ Next == x' = 3 - x
     )
     .unwrap();
     let spill = dir.path().join("spill");
-    for flags in [
-        &["--cpu-backend", "jit"][..],
-        &["--cpu-backend", "rustc"],
-        &["--compact", "64"],
-        &["--spill", spill.to_str().unwrap()],
-    ] {
+    for flags in crate::harness::active_rows(
+        [
+            &["--cpu-backend", "jit"][..],
+            &["--cpu-backend", "rustc"],
+            &["--compact", "64"],
+            &["--spill", spill.to_str().unwrap()],
+        ],
+        |flags| crate::harness::selected(flags),
+    ) {
         let out = command()
             .env_remove("WARPSPEC_CPU_BACKEND")
             .args(["check", "--json", "--cpu"])

@@ -5,14 +5,14 @@ use std::cell::{Cell, OnceCell};
 
 pub use warpspec_sema::{Atom, Interner};
 pub use warpspec_tlc_value::{
-    Budget, Cancel, Cutoff, Dom, FilterFailure, Items, Lazy, LazyEval, LazyFilterId, LazyFunId,
-    LazySet, Listed, Origin, RecordForm, TICKS_PER_CLOCK, TICKS_PER_MEMORY, Value, Walk,
-    any_lazy_filter, check_diagnostic, cmp, contains_failed_filter, definitely_non_enumerable, eq,
-    failed_filter_error, filter_failure, fingerprinted, fun_sorted, holds_unsorted,
-    is_empty_reducible, is_reducible, is_unlisted, is_user_value, lazy_len, member, model_type,
-    same, shares, still_holds, strictly_sorted, subset_at, subseteq, tlc_is_empty, tlc_prints,
-    tlc_size, to_set_enum, union_walk_refused, unprintable, unsorted_enum, unsorted_error,
-    walkable,
+    Budget, Cancel, Cutoff, Dom, FilterFailure, Items, KeyWalk, Lazy, LazyEval, LazyFilterId,
+    LazyFunId, LazySet, Listed, Origin, RecordForm, SetCount, TICKS_PER_CLOCK, TICKS_PER_MEMORY,
+    Value, Walk, any_lazy_filter, check_diagnostic, check_interval_size, cmp,
+    contains_failed_filter, definitely_non_enumerable, eq, failed_filter_error, filter_failure,
+    fingerprinted, fun_sorted, holds_unsized, holds_unsorted, is_empty_reducible, is_reducible,
+    is_unlisted, is_user_value, lazy_count, lazy_len, listing_size, member, model_type, same,
+    shares, still_holds, strictly_sorted, subset_at, subseteq, tlc_is_empty, tlc_prints, tlc_size,
+    to_set_enum, union_walk_refused, unprintable, unsorted_enum, unsorted_error, walkable,
 };
 pub use warpspec_value::LIST_LIMIT;
 
@@ -32,7 +32,7 @@ pub(crate) fn check_replay_text(v: &Value) -> crate::error::R<()> {
     let mut result = Ok(());
     visit_values(v, &mut |v| {
         if let Value::Rec(fs, RecordForm::Record) = v {
-            for (name, _) in fs.iter() {
+            for (name, _) in fs.stored() {
                 let key = name.as_str();
                 if key.contains("|->") || key.contains([']', ',']) || key.trim() != key {
                     result = Err(crate::error::Fault::unsupported(format!(
@@ -95,18 +95,19 @@ fn visit_values(v: &Value, f: &mut impl FnMut(&Value)) {
     f(v);
     match v {
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => {}
+        Value::Misread(m) => m.readings().into_iter().for_each(|x| visit_values(x, f)),
         Value::Set(xs) | Value::Seq(xs, _) => {
-            for x in xs.iter() {
+            for x in xs.stored() {
                 visit_values(x, f);
             }
         }
         Value::Rec(fs, _) => {
-            for (_, x) in fs.iter() {
+            for (_, x) in fs.stored() {
                 visit_values(x, f);
             }
         }
         Value::Fun(kv, _) => {
-            for (k, x) in kv.iter() {
+            for (k, x) in kv.stored() {
                 visit_values(k, f);
                 visit_values(x, f);
             }
@@ -174,11 +175,12 @@ pub(crate) fn changes_when_read_back(v: &Value) -> bool {
     v.has_model()
         && match v {
             Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => false,
-            Value::Set(xs) | Value::Seq(xs, _) => xs.iter().any(changes_when_read_back),
-            Value::Rec(fs, _) => fs.iter().any(|(_, x)| changes_when_read_back(x)),
-            Value::Fun(kv, _) => {
-                (kv.iter()).any(|(k, x)| changes_when_read_back(k) || changes_when_read_back(x))
-            }
+            // whatever looks into one is refused, in whichever form the state holds it
+            Value::Misread(_) => false,
+            Value::Set(xs) | Value::Seq(xs, _) => xs.stored().iter().any(changes_when_read_back),
+            Value::Rec(fs, _) => fs.stored().iter().any(|(_, x)| changes_when_read_back(x)),
+            Value::Fun(kv, _) => (kv.stored().iter())
+                .any(|(k, x)| changes_when_read_back(k) || changes_when_read_back(x)),
             Value::LazyFun(_) | Value::Lazy(_) => true,
         }
 }

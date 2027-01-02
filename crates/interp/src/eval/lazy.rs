@@ -8,6 +8,7 @@ use warpspec_sema::evaluation::FunctionTarget;
 use warpspec_sema::hir::{Bind, Expr, ExprKind, OpId};
 use warpspec_tlc_value::SetSource;
 use warpspec_tlc_value::val::ValueSources;
+use warpspec_value::canon::LazyState;
 
 use crate::diagnostic::{Maker, ValueSource};
 use crate::error::{Fault, R};
@@ -18,6 +19,7 @@ use crate::eval::env::{Binding, Closure, Env, Frame, lookup};
 use crate::eval::filter::LazyFilterEntry;
 use crate::eval::function::{FunctionBuild, LazyExcept, LazyFunEntry};
 use crate::eval::members::Members;
+use crate::eval::misread::Read;
 use crate::eval::node::Branch;
 use crate::eval::provenance::{made_alike, sorted_members};
 use crate::eval::recursion::EntryState;
@@ -63,6 +65,21 @@ impl FunctionObject {
 }
 
 impl<'p> Machine<'p> {
+    /// What TLC holds of `v`, a value with a lazy function or filter
+    pub(crate) fn lazy_state(&self, v: &Value) -> LazyState {
+        let funs = self.lazy.funs.borrow();
+        if let Value::LazyFun(id) = v
+            && funs[id.0 as usize].built().is_some()
+        {
+            return LazyState::Built;
+        }
+        let unbuilt = |id: &value::LazyFunId| funs[id.0 as usize].graph().is_none();
+        match crate::par::value_holds_filter(v) || !value::lazy_functions(v).iter().all(unbuilt) {
+            true => LazyState::Unsettled,
+            false => LazyState::Unbuilt,
+        }
+    }
+
     /// A cache miss must leave the predicate to the action walker: evaluating
     /// it here could test a variable that the predicate is meant to assign
     pub(crate) fn cached_guard(
@@ -220,6 +237,7 @@ impl<'p> Machine<'p> {
                 v.domain(self.budget()).inspect_err(|f| self.raised_here(f))
             }
             Callable::Val(v, _) => {
+                let v = self.taken_whole(v)?;
                 let keys = v.domain(self.budget())?;
                 // TLC hands out the interval or the bound the function was built on itself
                 let held = v.unbuilt()
@@ -245,7 +263,8 @@ impl<'p> Machine<'p> {
         cx: &Ctx,
         mode: FunctionTarget,
     ) -> R<Callable<'p>> {
-        self.frame(e, || self.lazy_node(e, env, cx, mode))
+        // a memo may keep what this gives
+        self.for_any_reading(|| self.frame(e, || self.lazy_node(e, env, cx, mode)))
     }
 
     fn lazy_node(
@@ -261,7 +280,15 @@ impl<'p> Machine<'p> {
         {
             return self.eval_entry(entry.body, &entry.env, &entry.state, cx, mode);
         }
-        if let Branch::Into { expr, env: inner } = self.branch(e, env, cx)? {
+        let branch = match self.read(|| self.branch(e, env, cx))? {
+            // the condition made no effect, so it can be evaluated again
+            Read::Each(own, beside) if !own.is_one_with(&beside) => {
+                let value = self.eval_node(e, env, cx)?;
+                return Ok(Callable::Val(value, ValueSource::Unknown));
+            }
+            Read::One(branch) | Read::Each(branch, _) => branch,
+        };
+        if let Branch::Into { expr, env: inner } = branch {
             return self.eval_lazy_mode(expr, inner.as_ref().unwrap_or(env), cx, mode);
         }
         match &e.kind {
@@ -820,7 +847,7 @@ impl<'p> Machine<'p> {
             // runtime error on non-enumerable domains or 32-bit product overflow
             let mut total = 1u64;
             for (bind, set) in entry.binds.iter().zip(&entry.sets) {
-                let sz = value::tlc_size(set, budget).inspect_err(|f| {
+                let sz = value::listing_size(set, budget).inspect_err(|f| {
                     let from = || {
                         self.as_made(entry.maker, || {
                             self.provenance(&bind.set, &entry.env, &entry.ctx.as_ctx())
@@ -829,12 +856,7 @@ impl<'p> Machine<'p> {
                     self.listing_refused(set, from, None, f);
                 })?;
                 total = total.saturating_mul(sz);
-                if total > *self.prog.integers.range().end() as u64 {
-                    if self.prog.integers == crate::IntegerPolicy::Math {
-                        return Err(Fault::unsupported(
-                            "function domain size exceeds the signed 64-bit range",
-                        ));
-                    }
+                if total > i32::MAX as u64 {
                     return Err(Fault::eval(
                         "Overflow when computing the number of elements in a function's domain",
                     ));

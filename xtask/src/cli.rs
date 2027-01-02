@@ -229,12 +229,33 @@ pub enum VerifyCmd {
     /// with warpspec and compare them; writes results/tlc-suite/tlc-suite.tsv and gates on
     /// results/tlc-suite/baseline.tsv
     TlcSuite(TlcSuiteArgs),
+    /// Check that a build still gives every answer the previous release gave, against TLC's
+    /// recorded answers in results/kept-answers
+    #[command(subcommand)]
+    KeptAnswers(crate::verify::kept_answers::Command),
+    /// Fail where a test was deleted, switched off or made to expect less than at the merge
+    /// base or in the previous release (see `xtask/src/verify/kept_tests.rs`)
+    #[command(subcommand)]
+    KeptTests(crate::verify::kept_tests::Command),
+    /// Compare results/release-inventory.json with the release audits' tests in the sources,
+    /// for Linux and macOS, without building them
+    ReleaseInventory {
+        /// Write the file instead
+        #[arg(long)]
+        write: bool,
+    },
     /// The chaos-sizing and metamorphic suites at full depth on the CPU: larger models,
     /// every spill budget, a thread list and repeats
     Stress(StressArgs),
     /// The host's unit, chaos and spill tests under AddressSanitizer and ThreadSanitizer
     /// (needs a nightly toolchain with rust-src)
     Sanitizers(SanitizerArgs),
+    /// The CUDA kernels of a built WarpSpec under compute-sanitizer, with planted faults that
+    /// it must find. Runs only in a job of the GPU queue, and goes on where a job stopped
+    Gpu(crate::verify::gpu::GpuArgs),
+    /// Launch one planted kernel, as `verify gpu` does under compute-sanitizer
+    #[command(hide = true)]
+    GpuFault { fault: crate::verify::gpu::Fault },
     /// Generate or verify the release record that binds a candidate commit and version to its
     /// archives, workflow runs, soundness-audit shards, TLC comparisons and hardware checks
     #[command(subcommand)]
@@ -970,6 +991,17 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
                 };
                 return Ok(code(tlc_suite::tlc_suite(&opts)?));
             }
+            VerifyCmd::KeptAnswers(command) => {
+                return Ok(code(crate::verify::kept_answers::run(&root, command)?));
+            }
+            VerifyCmd::KeptTests(command) => {
+                return Ok(code(crate::verify::kept_tests::run(&root, &command)?));
+            }
+            VerifyCmd::ReleaseInventory { write } => {
+                return Ok(code(release_record::collect::check_inventory(
+                    &root, write,
+                )?));
+            }
             VerifyCmd::Traces(a) => {
                 let file = if a.warpspec.is_some() {
                     "results/gen/trace-check-metal.tsv"
@@ -1056,6 +1088,10 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
                     threads: a.threads,
                 };
                 return Ok(code(sanitizers::sanitizers(&root, &opts)?));
+            }
+            VerifyCmd::Gpu(a) => return crate::verify::gpu::run(&root, a),
+            VerifyCmd::GpuFault { fault } => {
+                fault.launch(&crate::verify::gpu::GpuJob::from_env()?)?;
             }
             VerifyCmd::Handoff(a) => {
                 let opts = HandoffOpts {

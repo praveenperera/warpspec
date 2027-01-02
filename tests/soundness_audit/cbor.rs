@@ -231,7 +231,7 @@ Inv == x # 0 \/ {comparison}
 /// first, stops with no part of an answer
 fn assert_interpreted(what: &str, tla: &str, cfg: &str, want: Verdict) {
     assert_verdict_past(what, tla, cfg, &[], Verdict::Refused, want);
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         for (at, (code, v)) in check_modes(tla, cfg, &[], backend) {
             assert_no_answer(&format!("{what} on {at}"), code, &v);
         }

@@ -14,7 +14,10 @@ use crate::harness::AUTO_COLD;
 use crate::support::{check, check_all_modes, stopped_counts, tlc, write_spec};
 
 /// Every mode runs on both forced compilers, the interpreter and a cold automatic check
-const BACKENDS: [&str; 4] = ["interp", AUTO_COLD, "jit", "rustc"];
+const BACKENDS: crate::harness::BackendList = crate::harness::BackendList {
+    all: &["interp", AUTO_COLD, "jit", "rustc"],
+    fast: &["interp", AUTO_COLD, "jit"],
+};
 
 /// The modes a case is checked in, in the order its [`Case::tlc`] and [`Case::declines`] name
 /// them, as `warpspec check` takes them; `-continue` goes through `warpspec tlc`, which

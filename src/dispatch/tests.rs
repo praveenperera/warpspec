@@ -1,11 +1,15 @@
 use super::plan::{NeedsCompiled, test_support::may_interpret};
 use super::policy::{AfterDecline, FallbackDecision, Policy};
 use super::*;
+use crate::request::settings::Setting;
 use std::fs;
 use warpspec_abi::wire::claim::{
     BfsExit, ExpansionFault, ExpansionStop, Occurrence, Predicate, SuccessorCheck,
 };
-use warpspec_gen::pipeline::{DeclineReason, lower::LowerError};
+use warpspec_gen::pipeline::{DeclineReason, DeclineRule, lower::LowerError};
+
+#[path = "../../tests/support/backends.rs"]
+mod backends;
 
 #[test]
 fn invariant_overflow_keeps_the_second_arm_of_one_action() {
@@ -47,7 +51,11 @@ Inv == x # 2 \/ Cardinality({x + 40, 1}) = 1
                 .unwrap();
             let package = pipeline::compile(&input, Default::default()).unwrap();
             assert_eq!(package.lir().unwrap().meta.tlc_action_ids, [0, 0]);
-            for engine in [Engine::Jit, Engine::Rustc] {
+            for (_, engine) in
+                backends::active_rows([("jit", Engine::Jit), ("rustc", Engine::Rustc)], |row| {
+                    row.0
+                })
+            {
                 let request = ready.packed_request(&ready.bind_input(&input).unwrap(), &package)?;
                 let exit = match engine {
                     Engine::Jit => JitRun::new(&package, &request)
@@ -127,7 +135,7 @@ fn internal_failures_cannot_enter_the_retry_policy() {
             message: "missing walk".to_owned().try_into().unwrap(),
         };
         assert!(
-            matches!(claim_decline(engine, &internal, &mut report::Output::default()), Err(Stop::Fault(m)) if m == "missing walk")
+            matches!(claim_decline(engine, &internal, &Storage::default(), &mut report::Output::default()), Err(Stop::Fault(m)) if m == "missing walk")
         );
         let unsupported = ClaimStop::Refusal {
             trap: None,
@@ -135,7 +143,12 @@ fn internal_failures_cannot_enter_the_retry_policy() {
             reason: "no temporal support".to_owned().try_into().unwrap(),
         };
         assert!(matches!(
-            claim_decline(engine, &unsupported, &mut report::Output::default()),
+            claim_decline(
+                engine,
+                &unsupported,
+                &Storage::default(),
+                &mut report::Output::default()
+            ),
             Ok(Fallback {
                 kind: FallbackKind::Unsupported,
                 ..
@@ -150,11 +163,11 @@ fn internal_failures_cannot_enter_the_retry_policy() {
                 .unwrap(),
         };
         assert!(matches!(
-            claim_decline(engine, &unsettled, &mut report::Output::default()),
+            claim_decline(engine, &unsettled, &Storage::default(), &mut report::Output::default()),
             Ok(Fallback { kind: FallbackKind::Unsettled, why: ref m }) if m == "the value core declined an operation: probe"
         ));
         assert!(matches!(
-            claim_decline(engine, &unsettled, &mut report::Output::default()).unwrap().into_forced(),
+            claim_decline(engine, &unsettled, &Storage::default(), &mut report::Output::default()).unwrap().into_forced(),
             Err(Stop::MaybeEval(ref m)) if m == "the value core declined an operation: probe"
         ));
         let encoding = ClaimStop::Encoding {
@@ -163,13 +176,18 @@ fn internal_failures_cannot_enter_the_retry_policy() {
             reason: None,
         };
         assert!(matches!(
-            claim_decline(engine, &encoding, &mut report::Output::default()),
+            claim_decline(engine, &encoding, &Storage::default(), &mut report::Output::default()),
             Ok(Fallback { why: ref message, kind: FallbackKind::Encoding(None) }) if message == &format!("a value left the {} runner's encoding", engine.name())
         ));
         assert!(matches!(
-            claim_decline(engine, &encoding, &mut report::Output::default())
-                .unwrap()
-                .into_forced(),
+            claim_decline(
+                engine,
+                &encoding,
+                &Storage::default(),
+                &mut report::Output::default()
+            )
+            .unwrap()
+            .into_forced(),
             Ok(report::Completion::RunnerEncoding { reason: None, .. })
         ));
         let typed_encoding = ClaimStop::Encoding {
@@ -178,14 +196,19 @@ fn internal_failures_cannot_enter_the_retry_policy() {
             reason: Some(warpspec_abi::TrapReason::Capacity),
         };
         assert!(matches!(
-            claim_decline(engine, &typed_encoding, &mut report::Output::default()),
+            claim_decline(engine, &typed_encoding, &Storage::default(), &mut report::Output::default()),
             Ok(Fallback { why: ref message, kind: FallbackKind::Trapped(warpspec_abi::TrapReason::Capacity, None) })
                 if message.contains(warpspec_abi::TrapReason::Capacity.description())
         ));
         assert!(matches!(
-            claim_decline(engine, &typed_encoding, &mut report::Output::default())
-                .unwrap()
-                .into_forced(),
+            claim_decline(
+                engine,
+                &typed_encoding,
+                &Storage::default(),
+                &mut report::Output::default()
+            )
+            .unwrap()
+            .into_forced(),
             Ok(report::Completion::RunnerEncoding {
                 reason: Some(warpspec_abi::TrapReason::Capacity),
                 ..
@@ -195,7 +218,12 @@ fn internal_failures_cannot_enter_the_retry_policy() {
             limit: warpspec_abi::CapacityKind::TableFull,
         };
         assert!(matches!(
-            claim_decline(engine, &capacity, &mut report::Output::default()),
+            claim_decline(
+                engine,
+                &capacity,
+                &Storage::default(),
+                &mut report::Output::default()
+            ),
             Err(Stop::Limit(_))
         ));
     }
@@ -287,10 +315,10 @@ Next == x < 1 /\ PrintT("step") /\ x' = x + 1
             "--nocapture",
         ])
         .env(CHILD, "1")
-        .env_remove(tier0::ENV)
-        .env_remove(tier0::ENV_RACE)
-        .env_remove(tier0::ENV_MAX_MS)
-        .env_remove(tier0::ENV_MAX_STATES)
+        .env_remove(Setting::Tier0.name())
+        .env_remove(Setting::Tier0Race.name())
+        .env_remove(Setting::Tier0MaxMs.name())
+        .env_remove(Setting::Tier0MaxStates.name())
         .output()
         .unwrap();
     assert!(
@@ -426,7 +454,8 @@ fn warm_jit_cache_skips_pipeline_compile_and_recovers_from_corrupt_metadata() {
         .unwrap()
         .unwrap()
         .path();
-    fs::write(&meta_file, b"corrupt metadata").unwrap();
+    let good = fs::read(&meta_file).unwrap();
+    fs::write(&meta_file, &good[..good.len() / 2]).unwrap();
     let (recover_calls, recover_answer) = run_once(&[]);
     assert_eq!(
         recover_calls, 1,
@@ -437,6 +466,17 @@ fn warm_jit_cache_skips_pipeline_compile_and_recovers_from_corrupt_metadata() {
     // subsequent run hits the freshly rewritten metadata and skips compile again
     let (after_recover_calls, _) = run_once(&[]);
     assert_eq!(after_recover_calls, 0);
+
+    // a file at that name without warpspec's header is somebody else's: it is never used and
+    // never replaced, and every run answers by compiling
+    fs::write(&meta_file, b"mine").unwrap();
+    for _ in 0..2 {
+        let (foreign_calls, foreign_answer) = run_once(&[]);
+        assert_eq!(foreign_calls, 1);
+        assert_eq!(foreign_answer.verdict(), &interp::Verdict::Passed);
+        assert_eq!(fs::read(&meta_file).unwrap(), b"mine");
+    }
+    fs::remove_file(&meta_file).unwrap();
 
     // --no-cache and --cache-max 0 still compile normally
     let (no_cache_calls, _) = run_once(&["--no-cache"]);
@@ -773,8 +813,13 @@ fn every_trap_stage_survives_the_runner_wire() {
             let encoded = serde_json::to_vec(&claim).unwrap();
             let decoded = serde_json::from_slice(&encoded).unwrap();
             for engine in [Engine::Jit, Engine::Rustc] {
-                let fallback =
-                    claim_decline(engine, &decoded, &mut report::Output::default()).unwrap();
+                let fallback = claim_decline(
+                    engine,
+                    &decoded,
+                    &Storage::default(),
+                    &mut report::Output::default(),
+                )
+                .unwrap();
                 assert_eq!(fallback.kind, FallbackKind::Trapped(reason, stage));
                 let forced = fallback.into_forced();
                 match reason.class() {
@@ -833,7 +878,8 @@ fn forced_and_automatic_attempts_keep_every_typed_trap() {
                         .unwrap();
                     let package = pipeline::compile(&input, Default::default()).unwrap();
                     output.generated(&package, std::time::Duration::ZERO);
-                    let fallback = claim_decline(Engine::Jit, &stop, &mut output)?;
+                    let fallback =
+                        claim_decline(Engine::Jit, &stop, &Storage::default(), &mut output)?;
                     policy.decline(ready, fallback, &mut race, &mut output)
                 },
             );
@@ -910,7 +956,7 @@ fn policy_decline_handles_all_retry_variants_exhaustively_when_compiled_required
                 };
                 let plan = plan.load(&ready).expect("options the JIT has");
                 assert_eq!(plan.interpreter(), Err(NeedsCompiled::Storage));
-                let policy = Policy::of(Cpu::Auto, plan.interpreter()).unwrap();
+                let policy = Policy::of(Cpu::Auto, plan.interpreter(), false).unwrap();
                 policy.decline(ready, reason, &mut race, &mut output)
             },
         )
@@ -998,7 +1044,7 @@ fn stopped(decision: FallbackDecision) -> Option<(&'static str, String)> {
 #[test]
 fn a_policy_decides_every_fallback_the_same_way_each_time() {
     use warpspec_abi::TrapReason;
-    let barred = NeedsCompiled::GraphSpill;
+    let barred = NeedsCompiled::Checkpoint;
     for (kind, forced) in [
         (FallbackKind::Routed(Route::TlcRuntime), "declined"),
         (FallbackKind::Declined(report::Decline::Runner), "declined"),
@@ -1013,7 +1059,7 @@ fn a_policy_decides_every_fallback_the_same_way_each_time() {
         (FallbackKind::Limit, "limit"),
     ] {
         let decide = |cpu, interpreter| {
-            let policy = Policy::of(cpu, interpreter).unwrap();
+            let policy = Policy::of(cpu, interpreter, false).unwrap();
             stopped(policy.decide(Fallback::new(kind, "why".into())))
         };
         let required = Some((forced, "why".to_owned()));
@@ -1031,26 +1077,18 @@ fn a_policy_decides_every_fallback_the_same_way_each_time() {
         assert_eq!(decide(Cpu::Auto, Err(barred)), automatic, "{kind:?}");
     }
     for interpreter in [Ok(may_interpret()), Err(barred)] {
-        assert_eq!(Policy::of(Cpu::Interp, interpreter), None);
+        assert_eq!(Policy::of(Cpu::Interp, interpreter, false), None);
     }
 }
 
 #[test]
 fn only_a_requested_limit_stops_a_policy_with_an_interpreter() {
-    use warpspec_gen::pipeline::types::{Budget, EncodingLimit, GenerationLimit, LimitSource};
+    use warpspec_gen::pipeline::types::{Budget, GenerationLimit};
     let n = |n| NonZeroU64::new(n).unwrap();
     let budget = |limit| DeclineReason::Budget {
         what: Budget::Temporaries,
         size: 6,
         limit,
-    };
-    let encoding = |source| DeclineReason::Encoding {
-        name: "x".into(),
-        limit: EncodingLimit::Integer {
-            source,
-            bits: 9,
-            available: 8,
-        },
     };
     for policy in [
         Policy::PreferJit(may_interpret()),
@@ -1065,14 +1103,6 @@ fn only_a_requested_limit_stops_a_policy_with_an_interpreter() {
             policy
                 .limited(&budget(GenerationLimit::Automatic(n(5))))
                 .is_none()
-        );
-        assert!(matches!(
-            policy.limited(&encoding(LimitSource::Requested)),
-            Some(Ok(report::Completion::Encoding { name, .. })) if name == "x"
-        ));
-        assert_eq!(
-            policy.limited(&encoding(LimitSource::Default)).is_some(),
-            policy.may_interpret().is_none()
         );
         assert!(policy.limited(&DeclineReason::IntegerWidth).is_none());
     }
@@ -1091,9 +1121,7 @@ fn a_decline_falls_back_checks_the_initial_states_or_stops() {
         op: None,
         why: "print".into(),
     };
-    let feature = || DeclineReason::UnsupportedFeature {
-        why: "feature".into(),
-    };
+    let feature = || DeclineRule::UnprovenOperation.with_detail("feature");
     let barred = NeedsCompiled::Storage;
     for (reason, reads_registers, initial_only) in [
         (DeclineReason::InitialEvaluation, false, true),

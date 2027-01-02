@@ -29,6 +29,9 @@ pub(crate) enum FuncKind {
     Built,
     /// Single ordinary bound over a SetEnumValue. Its membership and graph key tests agree.
     LazyListed,
+    /// One ordinary bound over sets of one kind, or an enumeration. Testing a key of that kind
+    /// against the lazy domain never fails, and agrees with the test of the graph
+    LazyAlike,
     /// An unconverted constructor over an interval
     LazyInterval,
     /// A `FcnLambdaValue` with a lazy domain (`[i \in SUBSET S |-> ..]`):
@@ -64,6 +67,7 @@ impl FuncKind {
             Self::BuiltNonInterval | Self::Built => Some(GraphKeys::Mixed),
             Self::Lazy
             | Self::LazyListed
+            | Self::LazyAlike
             | Self::LazyInterval
             | Self::NonInterval
             | Self::Unknown
@@ -83,6 +87,7 @@ impl FuncKind {
             | Self::BuiltNonInterval
             | Self::Lazy
             | Self::LazyListed
+            | Self::LazyAlike
             | Self::NonInterval => Some(true),
             Self::Interval | Self::LazyInterval => Some(false),
             Self::Built | Self::NotFunction | Self::Unknown => None,
@@ -97,12 +102,33 @@ impl FuncKind {
         }
     }
 
+    /// This once TLC has built the graph of the function
+    fn converted(self) -> Self {
+        match self {
+            Self::Lazy | Self::LazyListed | Self::LazyAlike => Self::Listed,
+            Self::LazyInterval => Self::Interval,
+            Self::NonInterval => Self::BuiltNonInterval,
+            Self::Unknown => Self::Built,
+            Self::Tuple
+            | Self::Record
+            | Self::Listed
+            | Self::Interval
+            | Self::BuiltNonInterval
+            | Self::Built
+            | Self::NotFunction => self,
+        }
+    }
+
     pub(crate) fn join(self, other: Self) -> Self {
         if self == other || other == Self::NotFunction {
             return self;
         }
         if self == Self::NotFunction {
             return other;
+        }
+        let alike = |kind| matches!(kind, Self::Listed | Self::LazyListed | Self::LazyAlike);
+        if alike(self) && alike(other) {
+            return Self::LazyAlike;
         }
         let non_interval = self.converts_empty_to_record() == Some(true)
             && other.converts_empty_to_record() == Some(true);
@@ -151,11 +177,18 @@ impl<'a, 'v> Forms<'a, 'v> {
             } else {
                 FuncKind::Built
             }
+        } else if self.settled_as(Asked::Alike, e, frames, depth) {
+            FuncKind::LazyAlike
         } else if self.settled_as(Asked::NonInterval, e, frames, depth) {
             FuncKind::NonInterval
         } else {
             FuncKind::Unknown
         }
+    }
+
+    /// Whether `e` reads a variable of a state TLC fingerprinted, whose functions it built
+    fn reads_converted(&self, e: &Expr) -> bool {
+        matches!(e.kind, ExprKind::Var(_)) && self.vars.reads_fingerprinted(false)
     }
 
     /// How TLC represents the function `e` evaluates to in `frames`
@@ -170,7 +203,11 @@ impl<'a, 'v> Forms<'a, 'v> {
             return FuncKind::Unknown;
         };
         if let Some((body, inner)) = self.follow(e, frames) {
-            return self.through_alias(e, body, frames, |s| s.func_kind(body, &inner, next));
+            let kind = self.through_alias(e, body, frames, |s| s.func_kind(body, &inner, next));
+            return match self.reads_converted(e) {
+                true => kind.converted(),
+                false => kind,
+            };
         }
         match &e.kind {
             ExprKind::Lit(_)
@@ -212,6 +249,11 @@ impl<'a, 'v> Forms<'a, 'v> {
                         (true, SetClass::Reduced) => FuncKind::Built,
                         (false, SetClass::Interval) => FuncKind::LazyInterval,
                         (false, SetClass::Enumerated) if !b.tuple => FuncKind::LazyListed,
+                        (false, SetClass::Lazy(_))
+                            if !b.tuple && self.of_one_kind(&b.set, frames, next) =>
+                        {
+                            FuncKind::LazyAlike
+                        }
                         (false, SetClass::Enumerated | SetClass::Lazy(_)) => FuncKind::Lazy,
                         (true, SetClass::Lazy(_))
                         | (false, SetClass::Reduced)
@@ -318,9 +360,13 @@ impl<'a, 'v> Forms<'a, 'v> {
             return FuncKind::Unknown;
         };
         if let Some((body, inner)) = self.follow(e, frames) {
-            return self.through_alias(e, body, frames, |s| {
+            let kind = self.through_alias(e, body, frames, |s| {
                 s.func_kind_at(body, &inner, path_depth, next)
             });
+            return match self.reads_converted(e) {
+                true => kind.converted(),
+                false => kind,
+            };
         }
         match &e.kind {
             ExprKind::FuncCons(binds, body) => {

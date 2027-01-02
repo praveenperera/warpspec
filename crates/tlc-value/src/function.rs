@@ -138,7 +138,7 @@ impl<K: Keys> Keys for Visited<K> {
     }
 }
 
-impl<T: Clone> Items<(Value, T)> {
+impl Items<(Value, Value)> {
     /// How TLC's `select` visits this graph
     pub fn lookup_strategy(&self) -> LookupStrategy {
         LookupStrategy::of(self.len(), self.domain_order())
@@ -168,7 +168,7 @@ impl<T: Clone> Items<(Value, T)> {
     ) -> Search<'a, impl Fn(usize) -> Cow<'a, Value>> {
         Search {
             snapshot: self.order().visiting(),
-            key: |i: usize| Cow::Borrowed(&self[i].0),
+            key: |i: usize| Cow::Borrowed(&self.stored()[i].0),
             arg: key,
             budget,
         }
@@ -224,20 +224,30 @@ fn one_scalar_kind<T>(entries: &[(Value, T)]) -> bool {
         || entries.iter().all(|(k, _)| matches!(k, Value::Bool(_)))
 }
 
-/// Sorts keys a set enumeration has already put in order as `FcnRcdValue.normalize` does, for
-/// the error it may raise: the set asked each pair one way and the function may ask it the
-/// other, where a record refuses a tuple that would order the two by size
-pub(crate) fn check_sorted_domain<T>(entries: &[(Value, T)], b: Budget<'_>) -> R<()> {
-    if entries.len() <= 1 || one_scalar_kind(entries) {
-        return Ok(());
-    }
-    // storage order must not publish the effects of TLC comparisons
-    let b = b.for_storage();
-    let mut indices = b.collect(0..entries.len())?;
+/// The order a walk of a function's domain gives its keys in
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyWalk {
+    /// TLC's own, in which a normalized set enumeration lists its members
+    Sorted,
+    /// The order the domain generates them in
+    Domain,
+}
+
+/// Sorts the entries of a function being built by the comparisons TLC makes, raising the error
+/// of the first that fails
+pub(crate) fn sort_built<T: Clone>(kv: Vec<(Value, T)>, b: Budget<'_>) -> R<Vec<(Value, T)>> {
+    let mut indices = b.collect(0..kv.len())?;
     tlc_normalize(&mut indices, |i, j| {
         b.tick()?;
-        cmp(&entries[i].0, &entries[j].0, b)
-    })
+        let order = cmp(&kv[i].0, &kv[j].0, b)?;
+        if order.is_eq() {
+            return Err(Fault::unsupported(
+                "a function whose domain gives one key twice",
+            ));
+        }
+        Ok(order)
+    })?;
+    b.collect(indices.into_iter().map(|i| kv[i].clone()))
 }
 
 pub(crate) fn prepare_insertion<T: Clone>(
@@ -351,6 +361,7 @@ impl Value {
             Self::Lazy(l) if matches!(**l, Lazy::Any) => Top::Any,
             Self::Set(_) | Self::Lazy(_) => Top::Set,
             Self::Seq(..) | Self::Rec(..) | Self::Fun(..) | Self::LazyFun(_) => Top::Fcn,
+            Self::Misread(m) => m.look().top(),
         }
     }
 
@@ -407,10 +418,10 @@ impl Value {
             },
             Self::Rec(fs, _) => match (arg, listed) {
                 // names meet a string without error in any order
-                (Value::Str(a), _) => Ok(fs.binary_search_by(|(f, _)| f.cmp(a)).ok()),
+                (Value::Str(a), _) => Ok(fs.stored().binary_search_by(|(f, _)| f.cmp(a)).ok()),
                 (_, Some(order)) => Search {
                     snapshot: fs.order().visiting(),
-                    key: |i: usize| Cow::Owned(Value::Str(fs[i].0.clone())),
+                    key: |i: usize| Cow::Owned(Value::Str(fs.stored()[i].0.clone())),
                     arg,
                     budget: b,
                 }
@@ -528,6 +539,7 @@ impl Value {
             Self::Bool(x) => x.hash(state),
             Self::Int(x) => x.hash(state),
             Self::Str(x) | Self::Model(x) => x.hash(state),
+            Self::Misread(m) => m.look().hash_runtime_identity(state),
             Self::Set(xs) | Self::Seq(xs, _) => {
                 xs.len().hash(state);
                 for x in xs.snapshot_iter() {
@@ -537,7 +549,7 @@ impl Value {
             Self::Rec(fs, form) => {
                 form.hash(state);
                 fs.len().hash(state);
-                for (name, x) in fs.snapshot_iter() {
+                for (name, x) in fs.stored() {
                     name.hash(state);
                     x.hash_runtime_identity(state);
                 }

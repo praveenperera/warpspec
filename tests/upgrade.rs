@@ -440,6 +440,39 @@ fn verified_release_replaces_the_binary() {
     );
 }
 
+/// An older release's separate generator program beside the binary is not the upgrade's to touch
+#[cfg(unix)]
+#[test]
+fn an_upgrade_leaves_an_old_generator_program_alone() {
+    let server = Server::start();
+    let t = tmp();
+    let bin = t.path().join("bin");
+    let exe = install(&bin);
+    server.latest("v99.0.0");
+    publish(&server, t.path(), "v99.0.0");
+    let generator = bin.join("tla-gpu-gen");
+    std::fs::write(&generator, "legacy generator").unwrap();
+
+    let out = upgrade(&server, &exe, t.path(), &["--yes"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(
+        std::fs::read_to_string(&exe).unwrap(),
+        fake_binary("99.0.0")
+    );
+    assert_eq!(
+        std::fs::read_to_string(&generator).unwrap(),
+        "legacy generator"
+    );
+
+    // the option that removed it is gone, so asking for it changes nothing
+    let exe = install(&bin);
+    let before = sha256_file(&exe);
+    let out = upgrade(&server, &exe, t.path(), &["--yes", "--remove-legacy-gen"]);
+    assert!(!out.status.success(), "{}", text(&out));
+    assert_eq!(sha256_file(&exe), before);
+    assert!(generator.exists());
+}
+
 #[cfg(unix)]
 #[test]
 fn already_latest_downloads_nothing() {
@@ -1226,7 +1259,7 @@ fn check_lock(exe: &Path, work: &Path) {
 fn byte_identical_reinstall_keeps_warm_alias_checks() {
     let t = tmp();
     let spec = harness::repo().join("tests/specs/AliasTraceLen.tla");
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let work = t.path().join(format!("work-{backend}"));
         let bindir = work.join("bin");
         let exe = install_alone(&bindir);

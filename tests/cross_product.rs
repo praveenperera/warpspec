@@ -28,7 +28,7 @@ use std::sync::OnceLock;
 
 use serde_json::{Value, json};
 
-use harness::{AUTO_COLD, json, repo, target, warpspec};
+use harness::{AUTO_COLD, active_backends, json, repo, target, warpspec};
 use pipeline::Fixture;
 use warpspec_gen::pipeline::{CompileOptions, CompileRequest, CompileTarget, EffectGrant, VarRepr};
 
@@ -1502,7 +1502,9 @@ macro_rules! cell_tests {
     ($($name:ident: $rep:expr, $backend:expr;)*) => {$(
         #[test]
         fn $name() {
-            matrix($rep, $backend);
+            for backend in active_backends(&[$backend]) {
+                matrix($rep, backend);
+            }
         }
     )*};
 }
@@ -1735,7 +1737,7 @@ fn four_workers_keep_the_recorded_first_failure() {
     for rep in REPS {
         let scratch = tempfile::tempdir().unwrap();
         let dir = write_rep(rep, scratch.path());
-        for backend in ["jit", "rustc", "interp"] {
+        for backend in active_backends(&["jit", "rustc", "interp"]) {
             let (code, v) = check_with_threads(&dir, Model::Viol, backend, "4", &[], &[]);
             assert_execution(&v, backend, 4, "exhaustive");
             let what = format!("{} on four {backend} workers", rep.name);
@@ -1836,7 +1838,7 @@ fn dfid_and_seeded_simulation_reach_the_recorded_violation() {
             assert!(text.lines().any(|l| l == counts), "{text}");
         }
         let args: Vec<_> = args.iter().map(|s| s.to_string()).collect();
-        for backend in ["jit", "rustc", "interp"] {
+        for backend in active_backends(&["jit", "rustc", "interp"]) {
             let (code, v) = check(dir.path(), Model::Pass, backend, &args, &[]);
             assert_execution(&v, backend, 1, mode);
             assert_eq!(code, Some(12), "{v}");
@@ -1935,8 +1937,8 @@ mod tlc_value_order {
 
     use serde_json::Value;
 
-    use crate::BACKENDS;
     use crate::harness::{json, run};
+    use crate::{BACKENDS, active_backends};
 
     /// Two model values whose cfg order, `zb` then `ya`, is not their text order
     const SPEC: &str = "---- MODULE SymOrd ----\nEXTENDS TLC\nCONSTANTS zb, ya, None\nProcs == {zb, ya}\nVARIABLE x\nInit == x = None\nNext == x = None /\\ \\E p \\in Procs : x' = p\nPerms == Permutations(Procs)\nNotYa == x # ya\nNotZb == x # zb\n====\n";
@@ -1981,7 +1983,7 @@ mod tlc_value_order {
     #[test]
     fn symmetry_keeps_the_orbit_member_tlc_generates_first() {
         let dir = tempfile::tempdir().expect("a temp dir");
-        for b in BACKENDS {
+        for b in active_backends(BACKENDS) {
             let (code, v) = check(dir.path(), "SymOrd", SPEC, &cfg("NotYa", true), b);
             assert_eq!(code, Some(0), "{b}: {v}");
             assert_eq!(
@@ -2007,7 +2009,7 @@ mod tlc_value_order {
             .replace("{zb, ya}", "{\"zb\", \"ya\"}")
             .replace("x # ya", "x # \"ya\"")
             .replace("x # zb", "x # \"zb\"");
-        for b in BACKENDS {
+        for b in active_backends(BACKENDS) {
             let (code, v) = check(dir.path(), "SymOrd", SPEC, &cfg("NotYa NotZb", false), b);
             assert_eq!(code, Some(12), "{b}: {v}");
             assert_eq!(v["violation"]["property"], "NotZb", "{b}: {v}");
@@ -2032,7 +2034,7 @@ mod tlc_value_order {
     fn trace_values_print_in_tlc_order() {
         let dir = tempfile::tempdir().expect("a temp dir");
         let tla = "---- MODULE Print ----\nVARIABLES x, r, y, f, m\nInit == x = {\"zz1\", \"aa1\"} /\\ r = [zed |-> 0, abc |-> 1] /\\ y = {[zed |-> \"zz1\"], [zed |-> \"aa1\"]} /\\ f = [s \\in {\"zz1\", \"aa1\"} |-> s] /\\ m = {\"q\", \"zz\", \"m\"}\nNext == UNCHANGED <<x, r, y, f, m>>\nInv == x = {}\n====\n";
-        for b in BACKENDS {
+        for b in active_backends(BACKENDS) {
             let (code, v) = check(
                 dir.path(),
                 "Print",

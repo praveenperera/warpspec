@@ -7,6 +7,7 @@ use warpspec_tlc_value::{SetSource, val::ValueSources};
 
 use crate::{
     CheckError,
+    check::Permutations,
     error::{Fault, R, TlcError},
     eval::{Ctx, Handle, Machine, Printing, Provenance, Register, Shown, St},
     load::SpecLoc,
@@ -434,20 +435,6 @@ pub(crate) fn is_scalar(v: &Value) -> bool {
     )
 }
 
-/// Whether no part of `v` can hold a source: TLC's evaluator gives one to the tuples, records
-/// and sets it builds, but a function it builds never keeps one
-fn holds_no_source(v: &Value) -> bool {
-    match v {
-        Value::Fun(kv, _) => kv
-            .iter()
-            .all(|(k, x)| holds_no_source(k) && holds_no_source(x)),
-        Value::Set(_) | Value::Seq(..) | Value::Rec(..) | Value::Lazy(_) | Value::LazyFun(_) => {
-            false
-        }
-        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => true,
-    }
-}
-
 /// The sources of `permuted`, the state SYMMETRY puts in place of the `built` one a pass holds:
 /// `permute` makes a new value, with no source, of each it changes. One that is equal may still
 /// be new, as a set of permuted members is
@@ -783,15 +770,20 @@ impl Machine<'_> {
         true
     }
 
-    /// `fault`, raised comparing the permuted images of state `built` under SYMMETRY. TLC
-    /// raises it through the innermost value holding a source, which a part a permutation
-    /// leaves as it is keeps, so an error is raised where it is only where no part of the
-    /// state can hold one
-    pub(crate) fn orbit_fault(&self, fault: Fault, built: &[Value]) -> Fault {
-        if self.calls.pass.get() == Some(DiagnosticPass::Init) && built.iter().all(holds_no_source)
-        {
-            self.raised_here(&fault);
+    /// `fault`, raised comparing the images of state `built` under the SYMMETRY's `perms`
+    pub(crate) fn orbit_fault(&self, fault: Fault, built: &[Value], perms: &Permutations) -> Fault {
+        if self.calls.pass.get() != Some(DiagnosticPass::Init) || !matches!(fault, Fault::Eval(_)) {
+            return fault;
         }
+        let refused = self.images_refused(built, perms);
+        let sourced = |source: &ValueSource| matches!(source, ValueSource::Built(_));
+        let (source, fault) = match &refused[..] {
+            [source] => (*source, fault),
+            // each comparison leaves through a value holding a source, though not the same one
+            [_, _, ..] if refused.iter().all(sourced) => (ValueSource::Unknown, fault.sourced()),
+            _ => (ValueSource::Unknown, fault),
+        };
+        self.raised_on(source, &[], &fault);
         fault
     }
 
@@ -849,6 +841,11 @@ impl Machine<'_> {
                 .get()
                 .and_then(|parts| parts.get(&e.id()))
                 .is_some_and(|reads| !reads.may_hold_source(&self.calls.held.borrow()))
+    }
+
+    /// Runs `run` again where TLC evaluates once, so it pushes no frame
+    pub(crate) fn silently<T>(&self, run: impl FnOnce() -> T) -> T {
+        self.with_sources(ValueSources::None, run)
     }
 
     /// Runs `run`, part of a VIEW, on values that hold no source, so its error is raised where
@@ -1318,9 +1315,17 @@ impl Machine<'_> {
         fault
     }
 
-    /// The result of a module's Java method on evaluated arguments, noting an error it raises
+    /// The result of a module's Java method on evaluated arguments, noting an error it raises.
+    /// The source of a value it was given no longer wraps that error
     pub(crate) fn in_method<T>(&self, result: R<T>) -> R<T> {
-        result.inspect_err(|fault| self.raised_in_method(fault))
+        result.map_err(|fault| {
+            let fault = match fault {
+                Fault::Sourced(why) => Fault::Method(why),
+                other => other,
+            };
+            self.raised_in_method(&fault);
+            fault
+        })
     }
 
     /// Holds `fault`, which a module's Java method raises outside any value's source, whatever it

@@ -37,8 +37,8 @@ fn a_box_of_a_box_is_liveness_and_a_box_of_a_name_is_named_by_it() {
         Expected::TemporalError,
     );
     check_temporal_case(r"WF_x(x' = x + 1)", "", Expected::Stutter);
-    // TLC reports the deadlock and then the temporal violation on the same trace (exit 11),
-    // which one report cannot carry; without the deadlock check it reports the second alone
+    // TLC reports the deadlock and then the temporal violation on the same trace (exit 11);
+    // without the deadlock check it reports the second alone
     let boxed = "---- MODULE BoxBox ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x = 0 /\\ x' = 1\nProp == [][](x = 0)\n====\n";
     for (cfg, both) in [("", true), ("CHECK_DEADLOCK FALSE\n", false)] {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -47,13 +47,15 @@ fn a_box_of_a_box_is_liveness_and_a_box_of_a_name_is_named_by_it() {
         for backend in BACKENDS.into_iter().chain(["interp"]) {
             let (code, v) = crate::support::check(&tla, &cfg, backend, &[]);
             if both {
-                super::tableau_constants::refused(code, &v, backend);
-                let message = v["error"]["message"].as_str().unwrap();
-                assert!(message.contains("second error"), "{backend}: {v}");
-                continue;
+                assert_eq!(code, Some(11), "{backend}: {v}");
+                assert_eq!(v["result"], "deadlock", "{backend}: {v}");
+                assert_eq!(v["also_violated"], "Prop", "{backend}: {v}");
+                assert_eq!(counts(&v), (2, 2, 2), "{backend}: {v}");
+            } else {
+                assert_eq!(code, Some(12), "{backend}: {v}");
+                assert_eq!(v["violation"]["property"], "Prop", "{backend}: {v}");
+                assert!(v["also_violated"].is_null(), "{backend}: {v}");
             }
-            assert_eq!(code, Some(12), "{backend}: {v}");
-            assert_eq!(v["violation"]["property"], "Prop", "{backend}: {v}");
             let xs = v["trace"]
                 .as_array()
                 .unwrap()
@@ -185,25 +187,20 @@ fn safety_temporal_properties_match_tlc_phase_and_exit_code_across_backends() {
                 "--json",
             ]);
             let v = json(&out);
-            if want_exit == 76 {
-                // TLC reports the invariant error and a second, finite counterexample.
-                // A single-error report cannot carry the two traces
-                super::tableau_constants::refused(out.status.code(), &v, backend);
-                assert!(
-                    v["error"]["message"]
-                        .as_str()
-                        .unwrap()
-                        .contains("second error"),
-                    "{name} [{backend}]: {v}"
-                );
-                continue;
-            }
             assert_eq!(
                 out.status.code(),
                 Some(want_exit),
                 "{name} [{backend}]: {v}"
             );
             assert_eq!(v["exit_code"], want_exit, "{name} [{backend}]: {v}");
+            if want_exit == 76 {
+                // TLC goes on to report the temporal violation, its exit and counts unchanged
+                assert_eq!(v["result"], "error", "{name} [{backend}]: {v}");
+                assert_eq!(v["error"]["invariant"], "Inv", "{name} [{backend}]: {v}");
+                assert_eq!(v["also_violated"], "Prop", "{name} [{backend}]: {v}");
+                assert_eq!(counts(&v), (3, 3, 3), "{name} [{backend}]: {v}");
+                assert_eq!(xs(&v), [0, 1, 2], "{name} [{backend}]: {v}");
+            }
             if want_exit == 12 {
                 assert_eq!(v["result"], "violation", "{name} [{backend}]: {v}");
                 assert_eq!(
@@ -230,7 +227,7 @@ fn safety_temporal_properties_match_tlc_phase_and_exit_code_across_backends() {
         }
     }
 
-    // without the second failure every backend must report the first trace in full
+    // without the temporal PROPERTY the same failure stands alone
     let (spec, cfg) = write_spec(
         dir.path(),
         "InvOnly",
@@ -262,7 +259,7 @@ fn safety_temporal_properties_match_tlc_phase_and_exit_code_across_backends() {
     );
     let spill_dir = dir.path().join("spill");
     let spill = arg(&spill_dir);
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let out = run(&[
             "check",
             arg(&tla_p),
@@ -291,6 +288,135 @@ fn safety_temporal_properties_match_tlc_phase_and_exit_code_across_backends() {
         let s = crate::harness::closing(&v);
         assert_eq!(s["generated"], 3, "{backend} --spill counts: {v}");
         assert_eq!(s["distinct"], 3, "{backend} --spill counts: {v}");
+    }
+}
+
+/// The `x` of each state of the finite trace
+fn xs(v: &serde_json::Value) -> Vec<i64> {
+    let rows = v["trace"].as_array().unwrap_or_else(|| panic!("{v}"));
+    rows.iter()
+        .map(|s| s["vars"]["x"].as_i64().unwrap())
+        .collect()
+}
+
+/// A search that stops also makes TLC's liveness step on the same state. The violation it meets
+/// there is TLC's second error, which leaves the first one's exit, counts and trace
+#[test]
+fn a_violation_after_a_stop_keeps_the_first_failure() {
+    let source = |name: &str| {
+        format!(
+            r#"---- MODULE {name} ----
+EXTENDS Naturals, Sequences, TLC
+VARIABLE x
+Init == x = 0
+Next == x < 3 /\ x' = x + 1
+Loop == (x < 2 /\ x' = x + 1) \/ (x = 2 /\ x' = 0)
+Small == x < 2
+Raises == x < 2 \/ Assert(FALSE, "no")
+Act == [][x' # 2]_x
+Back == [][x = 2 => x' # 0]_x
+Con == IF x = 2 THEN Head(<<>>) ELSE TRUE
+Seen == [x |-> x]
+Shown == [x |-> PrintT(x)]
+Prop == [][](x = 0)
+Return == [](x = 2 => [](x # 0))
+====
+"#
+        )
+    };
+    // TLC 2026.11.28 with one worker: the cfg, exit, counts, trace and second property
+    type Case = (
+        &'static str,
+        i32,
+        (u64, u64, u64),
+        &'static [i64],
+        &'static str,
+    );
+    let cases: [Case; 5] = [
+        (
+            "NEXT Next\nINVARIANT Small\nPROPERTY Prop\n",
+            12,
+            (3, 3, 3),
+            &[0, 1, 2],
+            "Prop",
+        ),
+        (
+            "NEXT Next\nINVARIANT Raises\nPROPERTY Prop\n",
+            76,
+            (3, 3, 3),
+            &[0, 1, 2],
+            "Prop",
+        ),
+        (
+            "NEXT Next\nPROPERTY Act\nPROPERTY Prop\n",
+            13,
+            (3, 3, 3),
+            &[0, 1, 2],
+            "Prop",
+        ),
+        (
+            "NEXT Next\nCONSTRAINT Con\nPROPERTY Prop\n",
+            255,
+            (2, 3, 2),
+            &[0, 1, 2],
+            "Prop",
+        ),
+        // the step that fails its check is on the second violation's path
+        (
+            "NEXT Loop\nPROPERTY Back\nPROPERTY Return\n",
+            13,
+            (3, 4, 3),
+            &[0, 1, 2, 0],
+            "Return",
+        ),
+    ];
+    let dir = tempfile::tempdir().expect("tempdir");
+    for (i, (cfg, exit, totals, trace, also)) in cases.into_iter().enumerate() {
+        let name = format!("Second{i}");
+        let cfg = format!("INIT Init\nCHECK_DEADLOCK FALSE\n{cfg}");
+        let (tla, cfg) = write_spec(dir.path(), &name, &source(&name), &cfg);
+        let spill = dir.path().join(format!("{name}-spill"));
+        let storage: [&[&str]; 3] = [
+            &[],
+            &["--compact", "65536"],
+            &["--spill", arg(&spill), "--spill-ram", "0"],
+        ];
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let modes = if backend == "interp" {
+                1
+            } else {
+                storage.len()
+            };
+            for args in &storage[..modes] {
+                let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+                let (code, v) = crate::support::check(&tla, &cfg, backend, &args);
+                let at = format!("{name} [{backend} {args:?}]: {v}");
+                assert_eq!(code, Some(exit), "{at}");
+                assert_eq!(v["also_violated"], also, "{at}");
+                assert_eq!(counts(&v), totals, "{at}");
+                assert_eq!(xs(&v), trace, "{at}");
+            }
+        }
+    }
+
+    // TLC evaluates the ALIAS on the second error's trace too, which the check does not, so
+    // only one that prints is refused
+    for alias in ["Seen", "Shown"] {
+        let name = format!("Second{alias}");
+        let cfg = format!(
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT Small\nPROPERTY Prop\nALIAS {alias}\n"
+        );
+        let (tla, cfg) = write_spec(dir.path(), &name, &source(&name), &cfg);
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let (code, v) = crate::support::check(&tla, &cfg, backend, &[]);
+            if alias == "Shown" {
+                super::tableau_constants::refused(code, &v, backend);
+            } else {
+                assert_eq!(code, Some(12), "{name} [{backend}]: {v}");
+                assert_eq!(v["violation"]["property"], "Small", "{backend}: {v}");
+                assert_eq!(v["also_violated"], "Prop", "{backend}: {v}");
+            }
+        }
     }
 }
 
@@ -336,8 +462,7 @@ fn safety_temporal_view_order_effects_and_label_edge_cases_match_tlc() {
     }
 
     // 2. A safety-temporal violation (`P1 == ~<>(x = 0)`) and a later solution's atom error
-    //    (`P2 == []<>(1 \div x = 0)`): TLC reports both (exit 12), which one report cannot
-    //    carry.
+    //    (`P2 == []<>(1 \div x = 0)`): TLC ends the step at the violation (exit 12).
     let (tla_p, cfg_p) = write_spec(
         dir.path(),
         "SolutionOrderSafetyFirst",
@@ -357,12 +482,11 @@ fn safety_temporal_view_order_effects_and_label_edge_cases_match_tlc() {
             "--json",
         ]);
         let v = json(&out);
-        super::tableau_constants::refused(out.status.code(), &v, backend);
-        let message = v["error"]["message"].as_str().unwrap();
-        assert!(
-            message.contains("both of which TLC reports"),
-            "SolutionOrderSafetyFirst [{backend}]: {v}"
-        );
+        let at = format!("SolutionOrderSafetyFirst [{backend}]: {v}");
+        assert_eq!(out.status.code(), Some(12), "{at}");
+        assert_eq!(v["violation"]["property"], "P1", "{at}");
+        assert_eq!(xs(&v), [0], "{at}");
+        assert_eq!(counts(&v), (1, 2, 1), "{at}");
     }
 
     // 3. Effects stop at the failing parent without running later parents or replaying `Next`.
@@ -847,7 +971,7 @@ fn initial_enabled_unassigned_prime_exits_151_and_op_param_action_keeps_tlc_name
         "---- MODULE InitEnabledUndef ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == (x = 0 /\\ x' = 1) \\/ UNCHANGED x\nSpec == Init /\\ [][Next]_x\nInv == x = 0\nProp == <>~ENABLED (x' > x)\n====\n",
         "SPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Prop\n",
     );
-    for backend in [AUTO_COLD, "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&[AUTO_COLD, "jit", "rustc"]) {
         let out = run(&[
             "check",
             arg(&tla_p),
@@ -876,7 +1000,7 @@ fn initial_enabled_unassigned_prime_exits_151_and_op_param_action_keeps_tlc_name
         "---- MODULE OpParamBoxAction ----\nVARIABLE x\nvars == x\nx0 == x\nInit == x = TRUE\nNext == x' = ~x\nSpec == Init /\\ [][Next]_vars\nx2(def_arg) == def_arg\nx1(def_arg(_)) == def_arg([][x']_x0)\nProp2 == x1(x2)\n====\n",
         "SPECIFICATION Spec\nPROPERTY Prop2\n",
     );
-    for backend in [AUTO_COLD, "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&[AUTO_COLD, "jit", "rustc"]) {
         let out = run(&[
             "check",
             arg(&tla_p),
@@ -1105,7 +1229,7 @@ fn tableau_classification_refuses_effectful_constant_prints_without_running_them
         );
         let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nPROPERTY P\n";
         let (tla_p, cfg_p) = write_spec(dir.path(), name, &tla, cfg);
-        for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
+        for backend in crate::harness::active_backends(&[AUTO_COLD, "interp", "jit", "rustc"]) {
             let out = run(&[
                 "check",
                 arg(&tla_p),
@@ -1801,7 +1925,7 @@ fn many_infinitely_often_promises_and_lasso_length_match_tlc() {
          ====\n",
         "SPECIFICATION LSpec\nPROPERTY ClockSettles\n",
     );
-    for backend in [AUTO_COLD, "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&[AUTO_COLD, "jit", "rustc"]) {
         let out = run(&[
             "check",
             arg(&tla_p),
@@ -2278,28 +2402,22 @@ Prop == {prop}
 #[test]
 fn initial_method_errors_and_identity_view_safety_keep_the_initial_trace() {
     // TLC runs every solution of its liveness step before it reports the safety violation,
-    // so a later atom dividing by zero adds an exception error to it, which no answer can
-    // carry
+    // so a later atom dividing by zero adds an exception error to it, which leaves the exit,
+    // counts and trace of the violation
     for (next, prop, view, exit, count) in [
-        (
-            "x' = 1",
-            r#"<>(Cardinality({x, "a"}) = 1)"#,
-            "",
-            Some(255),
-            1,
-        ),
+        ("x' = 1", r#"<>(Cardinality({x, "a"}) = 1)"#, "", 255, 1),
         (
             r"IF x = 0 THEN x' = 1 ELSE x' = 1 \div 0",
             "~<>(x = 0)",
             "VIEW V",
-            Some(12),
+            12,
             2,
         ),
         (
             "x' = 1",
             r"~<>(x = 0) /\ []<>(1 \div x = 0)",
             "VIEW V",
-            None,
+            12,
             2,
         ),
     ] {
@@ -2318,10 +2436,10 @@ fn initial_method_errors_and_identity_view_safety_keep_the_initial_trace() {
                 assert_declined(backend, code, &v, Decline::RuntimeSort);
                 continue;
             }
-            let Some(exit) = exit.filter(|_| !matches!(backend, "jit" | "rustc")) else {
+            if matches!(backend, "jit" | "rustc") {
                 super::tableau_constants::refused(code, &v, backend);
                 continue;
-            };
+            }
             assert_eq!(code, Some(exit), "{backend}: {v}");
             assert_eq!(crate::harness::closing(&v)["generated"], count, "{v}");
             assert_eq!(crate::harness::closing(&v)["distinct"], count, "{v}");

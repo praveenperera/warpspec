@@ -79,7 +79,7 @@ impl<'a, 'v> Forms<'a, 'v> {
         let listed = matches!(self.asked, Asked::Listed | Asked::Records);
         let tuple_values = self.asked == Asked::TupleValues;
         let enum_sets = self.asked == Asked::EnumSets;
-        let non_interval = self.asked == Asked::NonInterval;
+        let non_interval = matches!(self.asked, Asked::NonInterval | Asked::Alike);
         match &e.kind {
             ExprKind::Lit(_)
             | ExprKind::EvalError(_)
@@ -128,7 +128,8 @@ impl<'a, 'v> Forms<'a, 'v> {
                     Asked::Tuples | Asked::TupleValues => false,
                     Asked::Listed | Asked::Records => props.listed,
                     Asked::EnumSets => props.enum_sets,
-                    Asked::NonInterval => props.non_interval,
+                    // startup captures no function TLC keeps unbuilt
+                    Asked::NonInterval | Asked::Alike => props.non_interval,
                 },
                 Origin::MemberOf(set, at) => self.settled_parts(set, &at, next),
                 Origin::PartOf(u, at) => self.settled_after(u.base, u.earlier, &at, next),
@@ -189,7 +190,7 @@ impl<'a, 'v> Forms<'a, 'v> {
             },
             ExprKind::FuncSet(d, r) => match self.asked {
                 Asked::Tuples => self.no_sequence(d) && of(r),
-                Asked::NonInterval => {
+                Asked::NonInterval | Asked::Alike => {
                     self.class(d, frames, next) == SetClass::Enumerated && of(d) && of(r)
                 }
                 Asked::Built => of(d) && of(r),
@@ -262,6 +263,12 @@ impl<'a, 'v> Forms<'a, 'v> {
                                 self.class(&binds[0].set, frames, next),
                                 SetClass::Enumerated | SetClass::Lazy(_)
                             ) && of(&binds[0].set)
+                    }
+                    Asked::Alike => {
+                        self.func_cons_builds(e, binds, frames, next)
+                            && self.settled_as(Asked::NonInterval, e, frames, next)
+                            || matches!(binds.as_slice(), [b]
+                                if !b.tuple && self.of_one_kind(&b.set, frames, next) && of(&b.set))
                     }
                 };
                 let inner = binds.iter().fold(frames.clone(), |f, _| f.values());
@@ -351,7 +358,8 @@ impl<'a, 'v> Forms<'a, 'v> {
                     | Asked::Built
                     | Asked::Listed
                     | Asked::EnumSets
-                    | Asked::NonInterval => self.settled_parts(&args[0], frames, next),
+                    | Asked::NonInterval
+                    | Asked::Alike => self.settled_parts(&args[0], frames, next),
                 },
                 // the definition's own body gives a bag operation's result
                 B::BagMethod(_) if built => all(&args[..args.len() - 1]),
@@ -464,7 +472,7 @@ impl<'a> Forms<'a, '_> {
                     Asked::Tuples => self.no_sequence(d),
                     Asked::Listed => self.class(d, frames, next) == SetClass::Enumerated && of(d),
                     Asked::Records | Asked::TupleValues => false,
-                    Asked::NonInterval => {
+                    Asked::NonInterval | Asked::Alike => {
                         matches!(
                             self.class(d, frames, next),
                             SetClass::Enumerated | SetClass::Lazy(_)

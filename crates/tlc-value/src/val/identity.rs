@@ -3,14 +3,16 @@
 //! These never fail and never publish a listing. TLC's own fallible comparisons are in
 //! `compare`
 
-use crate::list::Part;
-use crate::list::mix;
+use crate::list::{List, Part, mix};
+use crate::order::{Order, Reading};
 use std::cmp::Ordering;
 use std::hash::Hash;
 use std::hash::Hasher;
 use warpspec_sema::Atom;
+use warpspec_value::R;
 
 use super::Value;
+use super::budget::Budget;
 use super::items::{Items, no_values};
 use super::lazy::{Lazy, LazySet};
 
@@ -113,6 +115,7 @@ impl Value {
             Value::Int(i) => mix(H_INT ^ *i as u64),
             Value::Str(a) => mix(H_STR ^ a.rank() as u64),
             Value::Model(a) => mix(H_MODEL ^ a.rank() as u64),
+            Value::Misread(m) => m.look().hash64(),
             Value::Set(xs) => set_hash(xs),
             Value::Seq(xs, _) => mix(H_SEQ ^ xs.content_hash()),
             Value::Rec(fs, _) if fs.is_empty() => mix(H_SEQ ^ no_values().content_hash()),
@@ -156,11 +159,89 @@ impl Value {
             Value::Rec(fs, _) => fs.has_model(),
             Value::Fun(kv, _) => kv.has_model(),
             Value::LazyFun(_) => true,
+            Value::Misread(m) => m.either(Value::has_model),
         }
     }
 }
 
 impl Value {
+    /// Whether nothing tells `self` from `other`: equal scalars and intervals, lists of such
+    /// entries held in one order, or a compound value both hold. Reads no entry as TLC does, so
+    /// a record [`crate::order::SharedNames`] sorted the names of may be either
+    pub fn is_one_with(&self, other: &Value) -> bool {
+        match (self, other) {
+            (Value::Bool(a), Value::Bool(b)) => a == b,
+            (Value::Int(a), Value::Int(b)) => a == b,
+            (Value::Str(a), Value::Str(b)) | (Value::Model(a), Value::Model(b)) => a == b,
+            (Value::Set(a), Value::Set(b)) => entries_are_one(a, b, Value::is_one_with),
+            (Value::Seq(a, d), Value::Seq(b, e)) => {
+                d == e && entries_are_one(a, b, Value::is_one_with)
+            }
+            (Value::Rec(a, f), Value::Rec(b, g)) => {
+                f == g && entries_are_one(a, b, |(k, x), (l, y)| k == l && x.is_one_with(y))
+            }
+            (Value::Fun(a, d), Value::Fun(b, e)) => {
+                d == e
+                    && entries_are_one(a, b, |(k, x), (l, y)| k.is_one_with(l) && x.is_one_with(y))
+            }
+            (Value::LazyFun(a), Value::LazyFun(b)) => a == b,
+            (Value::Lazy(a), Value::Lazy(b)) => {
+                LazySet::ptr_eq(a, b)
+                    || matches!((&**a, &**b), (Lazy::Interval(p, q), Lazy::Interval(r, t)) if p == r && q == t)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether TLC reads another value than its own for this value or a part of it
+    #[inline]
+    pub fn holds_misread(&self) -> bool {
+        match self {
+            Value::Misread(_) => true,
+            Value::Set(xs) | Value::Seq(xs, _) => xs.0.holds_misread_within(),
+            Value::Rec(fs, _) => fs.0.holds_misread_within() || fs.order().is_misread(),
+            Value::Fun(kv, _) => kv.0.holds_misread_within(),
+            Value::Bool(_)
+            | Value::Int(_)
+            | Value::Str(_)
+            | Value::Model(_)
+            | Value::Lazy(_)
+            | Value::LazyFun(_) => false,
+        }
+    }
+
+    /// The value with each [`Value::Misread`] in it read as `reading` has it, every one but
+    /// those in a list a normalization has yet to sort, as it would pass the copy by
+    pub fn under(&self, reading: Reading, b: Budget<'_>) -> R<Value> {
+        if !self.holds_misread() {
+            return Ok(self.clone());
+        }
+        let under = |x: &Value| x.under(reading, b);
+        Ok(match self {
+            Value::Misread(read) => under(read.under(reading))?,
+            Value::Seq(xs, dom) if !xs.order().may_move() => {
+                let entries = b.try_collect(xs.stored().iter().map(under))?;
+                Value::Seq(xs.updated(entries, b)?, *dom)
+            }
+            // a record whose names were sorted under it stands as a normalized one does
+            Value::Rec(fs, form) if fs.order().is_misread() || !fs.order().may_move() => {
+                let fields = (fs.stored().iter().enumerate())
+                    .map(|(slot, (name, _))| Ok((name.clone(), under(&fs.field(slot))?)));
+                let order = match fs.order().is_misread() {
+                    true => Order::Sorted,
+                    false => fs.order().copied(),
+                };
+                let fields = b.entries(b.try_collect(fields)?, order)?;
+                Value::Rec(fields.noting_misread(), *form)
+            }
+            Value::Fun(kv, dom) if !kv.order().may_move() => {
+                let entries = kv.stored().iter().map(|(k, x)| Ok((k.clone(), under(x)?)));
+                Value::Fun(kv.updated(b.try_collect(entries)?, b)?, *dom)
+            }
+            pending => pending.clone(),
+        })
+    }
+
     /// Whether two values are equal and built alike: the same kind, the same domain form,
     /// and a set kept unlisted only as the one same set. A value may stand for another only
     /// where they are identical, as equal values built differently can differ in what
@@ -173,7 +254,7 @@ impl Value {
         {
             return false;
         }
-        fn all<T>(a: &Items<T>, b: &Items<T>, same: impl Fn(&T, &T) -> bool) -> bool {
+        fn all<T: Part>(a: &Items<T>, b: &Items<T>, same: impl Fn(&T, &T) -> bool) -> bool {
             Items::ptr_eq(a, b)
                 || (a.may_equal(b)
                     && a.len() == b.len()
@@ -213,6 +294,43 @@ impl Part for Value {
     fn part_needs_fp(&self) -> bool {
         self.needs_fingerprint_norm()
     }
+
+    #[inline]
+    fn part_misread(&self) -> bool {
+        matches!(self, Value::Misread(_))
+    }
+
+    #[inline]
+    fn holds_part_misread(&self) -> bool {
+        self.holds_misread()
+    }
+
+    #[inline]
+    fn look_into(list: &List<Self>) {
+        if list.holds_misread() {
+            look_at(list.iter());
+        }
+    }
+}
+
+/// Whether two lists are one list, or hold entries `one` tells to be one and no
+/// normalization moves those of either
+fn entries_are_one<T>(a: &Items<T>, b: &Items<T>, one: impl Fn(&T, &T) -> bool) -> bool {
+    Items::ptr_eq(a, b)
+        || (a.len() == b.len()
+            && !a.order().may_move()
+            && !b.order().may_move()
+            && (a.stored().iter().zip(b.stored())).all(|(x, y)| one(x, y)))
+}
+
+/// Notes a look into each misread value directly among `xs`
+#[cold]
+fn look_at<'a>(xs: impl Iterator<Item = &'a Value>) {
+    for x in xs {
+        if let Value::Misread(m) = x {
+            m.look();
+        }
+    }
 }
 
 impl Part for (Atom, Value) {
@@ -226,6 +344,25 @@ impl Part for (Atom, Value) {
 
     fn part_needs_fp(&self) -> bool {
         self.1.needs_fingerprint_norm()
+    }
+
+    #[inline]
+    fn part_misread(&self) -> bool {
+        self.1.part_misread()
+    }
+
+    #[inline]
+    fn holds_part_misread(&self) -> bool {
+        self.1.holds_misread()
+    }
+
+    // a record alone can hold names TLC sorted without its values
+    #[inline]
+    fn look_into(list: &List<Self>) {
+        list.order().read_fields();
+        if list.holds_misread() {
+            look_at(list.iter().map(|(_, x)| x));
+        }
     }
 }
 
@@ -241,6 +378,23 @@ impl Part for (Value, Value) {
     fn part_needs_fp(&self) -> bool {
         self.0.needs_fingerprint_norm() || self.1.needs_fingerprint_norm()
     }
+
+    #[inline]
+    fn part_misread(&self) -> bool {
+        self.1.part_misread()
+    }
+
+    #[inline]
+    fn holds_part_misread(&self) -> bool {
+        self.1.holds_misread()
+    }
+
+    #[inline]
+    fn look_into(list: &List<Self>) {
+        if list.holds_misread() {
+            look_at(list.iter().map(|(_, x)| x));
+        }
+    }
 }
 
 /// The interval length for resource limits, saturated for the full signed range
@@ -250,6 +404,11 @@ pub(crate) fn interval_len(a: i64, b: i64) -> u64 {
     } else {
         b.abs_diff(a).saturating_add(1)
     }
+}
+
+/// Whether `a..b` has more members than TLC's `IntervalValue.size()` can give
+pub(crate) fn oversized_interval(a: i64, b: i64) -> bool {
+    interval_len(a, b) > i32::MAX as u64
 }
 
 /// Whether `v` is the listed set of the members of `a..b`

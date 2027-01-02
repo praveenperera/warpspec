@@ -69,6 +69,13 @@ struct Graph<'a> {
 }
 
 impl<'a> Graph<'a> {
+    /// Whether `state` is one the search kept, rather than another of its view or none it met
+    fn keeps(&self, state: &[u64]) -> bool {
+        let id = self.identity.get(state);
+        id.and_then(|id| self.states.get(id))
+            .is_some_and(|kept| *kept == state)
+    }
+
     fn insert(&mut self, c: &'a Candidate) -> ResultOf<()> {
         match c.admission {
             Admission::New => {
@@ -416,6 +423,11 @@ impl<'a> AdmissionContext<'a> {
                 require(self.mode.succ_order().contains(&constraint.step()))?;
                 VisitEnd::Incomplete
             }
+            Some(ExpansionFault::Fingerprint { occurrence, fault }) => {
+                builds.incomplete(&mut self.index, occurrence)?;
+                fault.admit(FaultContext::SuccessorState)?;
+                VisitEnd::Incomplete
+            }
             Some(ExpansionFault::Deadlock) => {
                 require(deadlocked)?;
                 VisitEnd::Settled
@@ -449,7 +461,11 @@ impl<'a> AdmissionContext<'a> {
             unchecked == 0
                 || matches!(
                     end,
-                    Some(ExpansionFault::Check(_) | ExpansionFault::SuccessorUnassigned { .. })
+                    Some(
+                        ExpansionFault::Check(_)
+                            | ExpansionFault::SuccessorUnassigned { .. }
+                            | ExpansionFault::Fingerprint { .. }
+                    )
                 ),
         )?;
         ExpansionDelta::from_visit(
@@ -683,8 +699,14 @@ impl<'a> AdmissionContext<'a> {
             None => {}
             Some(step) => {
                 require(self.request.liveness && stepped)?;
-                if let StoppedStep::Raised(raised) = step {
-                    self.raised_on(exit.path.end_state(), raised)?;
+                match step {
+                    StoppedStep::Passed => {}
+                    StoppedStep::Raised(raised) => {
+                        self.raised_on(exit.path.end_state(), raised)?;
+                    }
+                    StoppedStep::Violated { property, path } => {
+                        self.stopped_walk(&exit.path, property, path)?;
+                    }
                 }
             }
         }
@@ -704,20 +726,38 @@ impl<'a> AdmissionContext<'a> {
         Ok(totals)
     }
 
+    fn orbits_raised(&mut self, exit: &'a OrbitsRaised) -> ResultOf<ClosingTotals> {
+        require(self.request.liveness)?;
+        self.name(List::Atom, &exit.atom)?;
+        exit.fault.admit(FaultContext::TemporalAction)?;
+        Ok(ClosingTotals::Unavailable)
+    }
+
     fn finite_stop(&mut self, exit: &'a FiniteTemporalStop) -> ResultOf<ClosingTotals> {
         require(self.request.liveness)?;
         let totals = self.stop_path(&exit.stop, None)?;
         if let ClosingTotals::Bfs(b) = totals {
             counts((b.queue == 0) == (exit.status == TemporalStatus::Complete))?;
         }
-        self.name(List::Temporal, &exit.property)?;
-        counts(exit.path.initial.ordinal < exit.stop.before.level.initial)?;
-        self.state(&exit.path.initial.state)?;
-        for step in &exit.path.steps {
+        self.stopped_walk(&exit.stop, &exit.property, &exit.path)?;
+        Ok(totals)
+    }
+
+    /// Admits a finite counterexample of a search that holds only the path to its last row
+    fn stopped_walk(
+        &mut self,
+        stop: &StopPath,
+        property: &'a Check,
+        path: &'a Path,
+    ) -> ResultOf<()> {
+        self.name(List::Temporal, property)?;
+        counts(path.initial.ordinal < stop.before.level.initial)?;
+        self.state(&path.initial.state)?;
+        for step in &path.steps {
             self.state(&step.state)?;
             step.occurrence.admit(&mut self.index)?;
         }
-        Ok(totals)
+        Ok(())
     }
 
     fn cycle_stop(&mut self, exit: &'a LassoStop) -> ResultOf<ClosingTotals> {
@@ -746,8 +786,13 @@ impl<'a> AdmissionContext<'a> {
             None => {}
             Some(step) => {
                 require(self.request.liveness && stepped)?;
-                if let StoppedStep::Raised(raised) = step {
-                    self.raised(&exit.history, raised)?;
+                match step {
+                    StoppedStep::Passed => {}
+                    StoppedStep::Raised(raised) => self.raised(&exit.history, raised)?,
+                    StoppedStep::Violated { property, path } => {
+                        self.name(List::Temporal, property)?;
+                        self.graph.path(path, &exit.history)?;
+                    }
                 }
             }
         }
@@ -764,18 +809,35 @@ impl<'a> AdmissionContext<'a> {
                 return Err(ClaimError::Lasso);
             }
         }
+        if let Some(views) = &l.views {
+            self.state(&views.arrival)?;
+            let turn = usize::try_from(views.nodes).map_err(|_| ClaimError::Lasso)?;
+            let turns = l.nodes[l.close_to as usize..].chunks(turn.max(1));
+            let first = turns.clone().next().ok_or(ClaimError::Lasso)?;
+            let alike = |t: &[Node]| {
+                t.iter()
+                    .map(|n| n.tableau)
+                    .eq(first.iter().map(|n| n.tableau))
+            };
+            if turn == 0 || first.len() != turn || !turns.into_iter().all(alike) {
+                return Err(ClaimError::Lasso);
+            }
+        }
         if let Some(h) = history {
             self.graph.root(l.initial, &l.nodes[0].state, h)?
         }
+        let arrival = l.views.as_ref().map_or(&close.state, |v| &v.arrival);
         let mut edges = HashMap::new();
         for (i, n) in l.nodes.iter().enumerate() {
             self.state(&n.state)?;
-            let target = &l.nodes.get(i + 1).unwrap_or(close).state;
+            let target = l.nodes.get(i + 1).map_or(arrival, |n| &n.state);
+            // the search expanded the states it kept, and a walk of views leaves those
+            let listed = history.is_some() && (l.views.is_none() || self.graph.keeps(&n.state));
             n.edge.admit(&mut self.index)?;
             match &n.edge {
                 Edge::Stutter {} => {
                     require(n.state == *target)?;
-                    if history.is_some() {
+                    if listed {
                         // BFS dequeues a prefix of the discovery order
                         let id = *self
                             .graph
@@ -786,7 +848,7 @@ impl<'a> AdmissionContext<'a> {
                     }
                 }
                 Edge::Real { occurrence: o } => {
-                    if history.is_some() {
+                    if listed {
                         require(
                             self.graph.transitions.get(&(&n.state, o)) == Some(&target.as_slice()),
                         )?
@@ -887,13 +949,14 @@ impl<'a> AdmissionContext<'a> {
                         .saturating_mul(stats.max_depth_reached)
                 && stats.total_depth <= available,
         )?;
-        let init = stats.initial;
+        let (init, kept) = (stats.initial.generated, stats.initial.kept);
+        counts(kept <= init)?;
         match &s.end {
             WalkEnd::EmptyInit => {
                 counts(init == 0 && available == 0 && stats.completed_walks == 0)?
             }
             WalkEnd::AllPrunedInit => {
-                counts(init > 0 && available == 0 && stats.completed_walks == 0)?
+                counts(init > 0 && kept == 0 && available == 0 && stats.completed_walks == 0)?
             }
             WalkEnd::Init(failure) => {
                 counts(stats.completed_walks == 0 && available == 0)?;
@@ -925,12 +988,12 @@ impl<'a> AdmissionContext<'a> {
                     }
                 }
             }
-            WalkEnd::Completed => counts(init > 0 && stats.completed_walks == requested)?,
+            WalkEnd::Completed => counts(kept > 0 && stats.completed_walks == requested)?,
             WalkEnd::Failure { .. }
             | WalkEnd::Lasso(_)
             | WalkEnd::TemporalEvalError { .. }
             | WalkEnd::SafetyTemporal { .. } => {
-                counts(init > 0 && stats.completed_walks < requested)?;
+                counts(kept > 0 && stats.completed_walks < requested)?;
                 let needed = match &s.end {
                     WalkEnd::Lasso(l) => {
                         counts(l.initial < init)?;
@@ -944,12 +1007,12 @@ impl<'a> AdmissionContext<'a> {
                         require(self.request.liveness)?;
                         self.name(List::Temporal, property)?;
                         fault.admit(FaultContext::TemporalAction)?;
-                        self.walk(path, stats.initial)?
+                        self.walk(path, init)?
                     }
                     WalkEnd::SafetyTemporal { path, property } => {
                         require(self.request.liveness)?;
                         self.name(List::Temporal, property)?;
-                        self.walk(path, stats.initial)?
+                        self.walk(path, init)?
                     }
                     WalkEnd::Failure {
                         path,
@@ -993,6 +1056,10 @@ impl<'a> AdmissionContext<'a> {
                                     },
                                 )?;
                             }
+                            // the simulator fingerprints no state
+                            ExpansionFault::Fingerprint { .. } => {
+                                return Err(ClaimError::Simulation);
+                            }
                             ExpansionFault::Deadlock => require(self.request.deadlock)?,
                         }
                         // the successor a constraint raised on was generated, but the
@@ -1002,7 +1069,7 @@ impl<'a> AdmissionContext<'a> {
                         if stats.completed_walks == 0 && path.steps.is_empty() {
                             counts(generated == available)?
                         }
-                        self.walk(path, stats.initial)?
+                        self.walk(path, init)?
                             .checked_add(generated)
                             .ok_or(ClaimError::Counts)?
                     }
@@ -1089,14 +1156,11 @@ impl<'a> AdmissionContext<'a> {
                         self.index.initial = *roots;
                         Ok(ClosingTotals::Bfs(*totals))
                     }
-                    BfsExit::Recorded(h) => {
-                        require(h.complete())?;
-                        let t = self.history(h, &[], None)?;
-                        counts(matches!(t, ClosingTotals::Bfs(b) if b.queue == 0))?;
-                        Ok(t)
-                    }
                     BfsExit::Paused(p) => {
-                        counts(p.frontier.reachable_with_deadlock(self.request.deadlock))?;
+                        counts(
+                            p.frontier.reachable_with_deadlock(self.request.deadlock)
+                                && p.frontier.fits_roots(p.roots),
+                        )?;
                         Ok(ClosingTotals::Unavailable)
                     }
                     BfsExit::InitFailure(i) => self.init(i, &[]),
@@ -1106,6 +1170,7 @@ impl<'a> AdmissionContext<'a> {
                     BfsExit::TemporalNextStop(x) => self.temporal_next_stop(x),
                     BfsExit::Lasso(x) => self.cycle(x, &[]),
                     BfsExit::LassoStop(x) => self.cycle_stop(x),
+                    BfsExit::OrbitsRaised(x) => self.orbits_raised(x),
                     BfsExit::SafetyTemporal(x) => self.finite(x, &[]),
                     BfsExit::SafetyTemporalStop(x) => self.finite_stop(x),
                 }
@@ -1295,6 +1360,7 @@ impl Order {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::search_counts::WalkRoots;
     use std::vec;
 
     #[test]
@@ -1321,7 +1387,7 @@ mod tests {
         };
         let exit = SimulationExit {
             stats: WalkStats {
-                initial: 1,
+                initial: WalkRoots::all(1),
                 generated: 2,
                 completed_walks: 0,
                 max_depth_reached: 0,

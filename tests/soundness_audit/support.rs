@@ -7,11 +7,15 @@ use std::process::Command;
 
 use serde_json::Value;
 
-use crate::harness::{AUTO_COLD, SelectCpu, counts, json, run, tier0};
+use crate::harness::{AUTO_COLD, BackendList, SelectCpu, counts, json, run, tier0};
 
-/// The CPU backends every audit case runs on: the JIT, the rustc runner, and the default
-/// backend on a cold check, which gives tier 0's verdict wherever tier 0 checks the spec
-pub const BACKENDS: [&str; 3] = ["jit", "rustc", AUTO_COLD];
+/// The CPU backends every audit case runs on: the JIT, the default backend on a cold check
+/// (which gives tier 0's verdict wherever tier 0 checks the spec), and the `rustc` runner
+/// when `WARPSPEC_TEST_RUSTC=1` is set
+pub const BACKENDS: BackendList = BackendList {
+    all: &["jit", "rustc", AUTO_COLD],
+    fast: &["jit", AUTO_COLD],
+};
 
 // keep a case and its test together so the CI shards can schedule each row independently
 macro_rules! case_tests {
@@ -95,7 +99,7 @@ pub enum Tlc<'a> {
 }
 
 /// One way the audit checks a fixture: a CPU backend and its storage
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Run {
     /// `--cpu-backend interp`
     Interp,
@@ -125,6 +129,15 @@ impl Run {
         Run::Rustc,
         Run::AutoWarm,
     ];
+
+    /// The runs enabled for this process, omitting [`Run::Rustc`] unless `WARPSPEC_TEST_RUSTC=1`
+    pub fn active() -> Vec<Run> {
+        let include_rustc = crate::harness::test_rustc_enabled();
+        Self::ALL
+            .into_iter()
+            .filter(|r| !matches!(r, Run::Rustc) || include_rustc)
+            .collect()
+    }
 
     /// The backend and flags of this run, spilling under `spill`
     fn args(self, spill: &Path) -> Vec<String> {
@@ -441,7 +454,7 @@ fn visit_fixture_runs(
 ) {
     let spill = tempfile::tempdir().expect("a spill directory");
     let mut cache = RunCache::expecting(warm);
-    for run in Run::ALL {
+    for run in Run::active() {
         let mut args = run.args(&spill.path().join("spill"));
         args.extend(extra.iter().map(|s| s.to_string()));
         let (code, v) = report_of(cache.select(&mut fixture_command(module, &args), run));
@@ -450,10 +463,29 @@ fn visit_fixture_runs(
     }
 }
 
+/// Totals from a completed search or from where a search stopped
+pub fn totals(v: &Value) -> &Value {
+    [&v["stopped_bfs"], &v["compiled_bfs"]]
+        .into_iter()
+        .find(|t| !t.is_null())
+        .unwrap_or(&v["stats"])
+}
+
 /// The exit code and report of checking module `M`, written with `tla` and `cfg` beside the
 /// modules `others`, with the extra flags `extra` on every [`Run`], in [`Run::ALL`]'s order,
 /// with tier 0 on as a user's check runs
 pub fn check_every_run(
+    tla: &str,
+    cfg: &str,
+    others: &[(&str, &str)],
+    extra: &[&str],
+) -> Vec<(Run, Option<i32>, Value)> {
+    check_runs(&Run::ALL, tla, cfg, others, extra)
+}
+
+/// [`check_every_run`] on `runs` alone, [`Run::Jit`] before [`Run::AutoWarm`]
+pub fn check_runs(
+    runs: &[Run],
     tla: &str,
     cfg: &str,
     others: &[(&str, &str)],
@@ -466,8 +498,9 @@ pub fn check_every_run(
     let (spec, conf) = write_spec(dir.path(), "M", tla, cfg);
     let spill = dir.path().join("spill");
     let mut cache = RunCache::new();
-    Run::ALL
+    Run::active()
         .into_iter()
+        .filter(|r| runs.contains(r))
         .map(|r| {
             let mut args: Vec<String> = ["check", arg(&spec), arg(&conf), "--cpu", "--json"]
                 .map(String::from)
@@ -626,6 +659,19 @@ pub fn between(text: &str, from: &str, to: &str) -> String {
         .position(|l| l.contains(to))
         .map_or(lines.len(), |i| start + i);
     lines[start..end].join("\n")
+}
+
+/// Each active backend with its exit, from the exits of interp, a cold check, jit and rustc
+pub fn exits_by_backend([interp, auto, jit, rustc]: [i32; 4]) -> Vec<(&'static str, i32)> {
+    crate::harness::active_rows(
+        [
+            ("interp", interp),
+            (AUTO_COLD, auto),
+            ("jit", jit),
+            ("rustc", rustc),
+        ],
+        |row| row.0,
+    )
 }
 
 /// The storage modes a check runs under: exact, `--compact` and `--spill`, the spill
@@ -800,6 +846,41 @@ pub fn assert_interpreted_verdict(what: &str, tla: &str, cfg: &str, want: Verdic
     });
 }
 
+/// Asserts one run's exit `code` and report `v` give `want`
+pub fn assert_run(at: &str, code: Option<i32>, v: &Value, want: Verdict) {
+    match want {
+        Verdict::Ok(distinct, generated) => {
+            assert_eq!(code, Some(0), "{at}: {v}");
+            assert_eq!(v["result"], "ok", "{at}: {v}");
+            let (d, g, _) = counts(v);
+            assert_eq!((d, g), (distinct, generated), "{at}: {v}");
+        }
+        Verdict::Violated(exit, name) => {
+            assert_eq!(code, Some(exit), "{at}: {v}");
+            assert_eq!(v["violation"]["property"], name, "{at}: {v}");
+        }
+        Verdict::Error(exit) => {
+            assert_eq!(code, Some(exit), "{at}: {v}");
+            assert_eq!(v["violation"], Value::Null, "{at}: {v}");
+        }
+        Verdict::ErrorTrace(exit, var, states) => {
+            assert_eq!(code, Some(exit), "{at}: {v}");
+            assert_eq!(v["violation"], Value::Null, "{at}: {v}");
+            let trace: Vec<&str> = v["trace"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{at}: no trace: {v}"))
+                .iter()
+                .map(|s| s["tla"][var].as_str().unwrap_or_default())
+                .collect();
+            assert_eq!(trace, states, "{at}: {v}");
+        }
+        Verdict::Refused => assert_eq!(code, Some(1), "{at}: {v}"),
+        Verdict::Unsupported => {
+            assert_report(at, code, v.clone(), &Tlc::Unsupported);
+        }
+    }
+}
+
 /// Asserts each backend and storage mode's run gives `want(backend, mode)`
 fn assert_each(
     what: &str,
@@ -812,37 +893,7 @@ fn assert_each(
         for (at, (code, v)) in check_modes(tla, cfg, others, b) {
             let want = want(b, &at);
             let at = format!("{what} on {at}");
-            match want {
-                Verdict::Ok(distinct, generated) => {
-                    assert_eq!(code, Some(0), "{at}: {v}");
-                    assert_eq!(v["result"], "ok", "{at}: {v}");
-                    let (d, g, _) = counts(&v);
-                    assert_eq!((d, g), (distinct, generated), "{at}: {v}");
-                }
-                Verdict::Violated(exit, name) => {
-                    assert_eq!(code, Some(exit), "{at}: {v}");
-                    assert_eq!(v["violation"]["property"], name, "{at}: {v}");
-                }
-                Verdict::Error(exit) => {
-                    assert_eq!(code, Some(exit), "{at}: {v}");
-                    assert_eq!(v["violation"], Value::Null, "{at}: {v}");
-                }
-                Verdict::ErrorTrace(exit, var, states) => {
-                    assert_eq!(code, Some(exit), "{at}: {v}");
-                    assert_eq!(v["violation"], Value::Null, "{at}: {v}");
-                    let trace: Vec<&str> = v["trace"]
-                        .as_array()
-                        .unwrap_or_else(|| panic!("{at}: no trace: {v}"))
-                        .iter()
-                        .map(|s| s["tla"][var].as_str().unwrap_or_default())
-                        .collect();
-                    assert_eq!(trace, states, "{at}: {v}");
-                }
-                Verdict::Refused => assert_eq!(code, Some(1), "{at}: {v}"),
-                Verdict::Unsupported => {
-                    assert_report(&at, code, v, &Tlc::Unsupported);
-                }
-            }
+            assert_run(&at, code, &v, want);
         }
     }
 }

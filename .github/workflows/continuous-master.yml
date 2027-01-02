@@ -53,6 +53,9 @@ jobs:
             . -> target
             xtask -> target
           shared-key: continuous-master
+          save-if: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/master' }}
+          # an alert fails the job, and its dependencies are as good to the next run
+          cache-on-failure: true
       - name: Identify the first parent and pinned examples
         id: inputs
         run: |
@@ -81,12 +84,10 @@ jobs:
           if [[ ! -x .continuous/$PARENT ]]; then
             mkdir "$RUNNER_TEMP/parent"
             git archive "$PARENT" | tar -x -C "$RUNNER_TEMP/parent"
-            (cd "$RUNNER_TEMP/parent" && cargo build --locked --release --bin warpspec)
-            cp "$RUNNER_TEMP/parent/target/release/warpspec" ".continuous/$PARENT"
+            scripts/build_checkout.sh "$RUNNER_TEMP/parent" target ".continuous/$PARENT"
           fi
           if [[ ! -x .continuous/$GITHUB_SHA ]]; then
-            cargo build --locked --release --bin warpspec
-            cp target/release/warpspec ".continuous/$GITHUB_SHA"
+            scripts/build_checkout.sh . target ".continuous/$GITHUB_SHA"
           fi
           find .continuous -maxdepth 1 -type f ! -name "$PARENT" ! -name "$GITHUB_SHA" -delete
           mkdir -p ".continuous/probes/$GITHUB_SHA"
@@ -115,7 +116,7 @@ jobs:
             continuous.md
           if-no-files-found: error
       - uses: actions/cache/save@cdf6c1fa76f9f475f3d7449005a359c84ca0f306
-        if: always() && hashFiles('continuous.json') != ''
+        if: always() && hashFiles('continuous.json') != '' && github.ref == 'refs/heads/master'
         with:
           path: .continuous
           key: ${{ steps.restore.outputs.cache-primary-key }}

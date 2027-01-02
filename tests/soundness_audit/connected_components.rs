@@ -226,6 +226,7 @@ fn scalars_of_two_kinds_are_refused() {
         "ConnectedComponents([node |-> {1, \"x\"}, edge |-> {}]) = {{1}, {\"x\"}}",
         "ConnectedComponents([node |-> {1, 2}, edge |-> {{1, \"x\", TRUE}}]) = {{1}, {2}}",
         "ConnectedComponents([node |-> {1, 2}, edge |-> {{1, 2}, 3}]) = {{1, 2}}",
+        "ConnectedComponents([node |-> {}, edge |-> {{1}, {\"x\"}}]) = {}",
     ] {
         assert_refused(inv, &constant(inv), CONSTANT_CFG);
     }

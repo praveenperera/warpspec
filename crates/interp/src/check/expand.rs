@@ -1,12 +1,12 @@
 //! Expansion of the search's levels, one parent at a time in one worker's order
 
+use std::cell::Cell;
 use std::rc::Rc;
 
-use warpspec_abi::RaisedKind;
 use warpspec_abi::check_order::{CheckMode, InvariantScan};
 use warpspec_abi::wire::claim;
 
-use crate::action::{Sink, Succ, enumerate_named, generation_result};
+use crate::action::{Sink, Succ, enumerate_counting, generation_result};
 use crate::early::Known;
 use crate::error::{Fault, R, TlcError};
 use crate::eval::{Ctx, SearchClosures, St};
@@ -25,7 +25,7 @@ use crate::check::recovery::RecoverFrom;
 use crate::check::recovery::render::Head;
 use crate::check::recovery::step::Diagnostic;
 use crate::check::report::Trace;
-use crate::check::search::Search;
+use crate::check::search::{RowCounts, Search};
 use crate::check::store::{Admitted, kept_state};
 use crate::check::verdict::{CheckError, CheckRaised, NextCause, Replay, Verdict};
 use crate::check::witness::{Evidence, ReplayDepth, RowPlan, Take, mismatch, require};
@@ -162,13 +162,20 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         let s = self.nodes[i as usize].state.clone();
         let converted = self.m.functions_converted();
         if let Some(g) = &mut self.graph {
-            g.expand();
+            g.expand(
+                self.m,
+                depth,
+                self.stats.generated,
+                (level_len - at + next_level.len()) as u64,
+            )?;
         }
         if self.prog.uses_trace {
             let prefix = self.trace_records(i)?;
             *self.m.search.trace_prefix.borrow_mut() = Some(prefix);
         }
         let mut count = 0u64;
+        let composed = Cell::new(0);
+        let waiting = level_len - at - 1;
         let (m, prog) = (self.m, self.prog);
         // TLCGet("level") expanding a state is its level, the depth it was found at
         let _level = m.at_level(depth);
@@ -189,6 +196,11 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                             ^ count.wrapping_mul(0xbf58_476d_1ce4_e5b9),
                     );
                     r
+                });
+                // TLC queues a successor only once its checks pass
+                this.row = Some(RowCounts {
+                    generated: count + composed.get(),
+                    queue: (waiting + next_level.len()) as u64,
                 });
                 let succ_res = this.successor(
                     i,
@@ -213,10 +225,11 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             };
             let mut sink = Sink::new(&mut emit);
             m.enter_stage(crate::eval::Stage::Ordered);
-            let result = enumerate_named(m, &s, buf, &mut sink);
+            let result = enumerate_counting(m, &s, buf, &mut sink, &composed);
             m.enter_stage(crate::eval::Stage::Search);
             result
         };
+        self.row = None;
         let res = generation_result(res)?;
         match &res {
             Ok(extra) => count += *extra,
@@ -225,8 +238,10 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 // TLC's Worker.addElement increments statesGenerated before checking whether
                 // every variable is assigned, so an incomplete successor counts once in
                 // generated without entering the distinct set or the queue
-                if f.partial.is_some() {
+                if let Some(partial) = &f.partial {
                     count += 1;
+                    let name = &partial.label.name;
+                    self.m.output.regenerated.successors(name, 1);
                 }
             }
         }
@@ -242,9 +257,12 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             .and_then(Failure::kept)
             .is_some_and(|id| next_level.contains(&id));
         let queued = next_level.len() - usize::from(failed);
-        self.stats.queue((level_len - at - 1 + queued) as u64);
+        self.stats.queue((waiting + queued) as u64);
         plan.settle(self, ReplayDepth::Bfs { parent: depth })?;
         buf.iter_mut().for_each(|x| *x = None);
+        if let Some(g) = &mut self.graph {
+            g.expanded(m, &s)?;
+        }
         if let Err(f) = res {
             self.evidence.generated(f.split)?;
             let (message, cause) =
@@ -258,6 +276,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 message,
                 cause,
                 successor,
+                unprinted: self.unprinted.take(),
                 then_deadlocked,
             });
             // TLC's -continue stops at that deadlock, after the error
@@ -360,7 +379,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 && let Failure::Invariant(k, site, Breach::Error { raised, message }) = &*f
             {
                 use crate::diag::ContinueRaise;
-                let own = raised.kind().unwrap_or(RaisedKind::Core);
+                let own = raised.kind();
                 let site = match site {
                     At::Kept(_) => ContinueRaise::Kept {
                         own,
@@ -462,9 +481,6 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 return self.failed_after(f, (replay, None), decision).map(Some);
             }
         }
-        if let Some(g) = &mut self.graph {
-            g.expanded(self.m, &s)?;
-        }
         let expansion = match self.claimed_step(i)? {
             Some(raised) => raised,
             None => self.liveness_step(i, true)?,
@@ -512,6 +528,9 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                     .map(Some)
             }
             Expansion::SafetyHit { property, trace } => {
+                if self.left_to_every_state(&property, &trace)? {
+                    return Ok(None);
+                }
                 self.safety_temporal(property, &trace, None).map(Some)
             }
         }
@@ -595,7 +614,11 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
         // class of the exception as it does in Next: 255 for a standard module's
         // `EvalException` (`\div` by 0, `Head(<<>>)`), 75 for another error (an index outside
         // a tuple)
+        // the steps of the search have none to a successor that is not admitted or pruned, but
+        // TLC counted it as Next gave it
+        let uncounted = || self.m.output.regenerated.successors(&act.name, 1);
         let broken = |message: CheckError, cause| {
+            uncounted();
             Ok(Some(Failure::Next(Broken {
                 from: i,
                 in_compose: false,
@@ -603,6 +626,7 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                 message,
                 cause,
                 successor: Some((t.iter().cloned().map(Some).collect(), act.label())),
+                unprinted: None,
                 // a constraint's error comes after TLC generated the successor
                 then_deadlocked: false,
             })))
@@ -633,6 +657,8 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             let derived = match self.derived_key(State::Held(t), depth) {
                 Ok(d) => d,
                 Err(f) => {
+                    uncounted();
+                    self.unprinted = Some(t.to_list());
                     if self.prog.plan.view.is_some() {
                         self.evidence.failed_view(
                             self.m.budget(),
@@ -640,6 +666,15 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                             Some(act.split()),
                             &f,
                         )?;
+                    } else {
+                        self.evidence.failed_fingerprint(&f)?;
+                    }
+                    // TLC's depth-first worker traces the successor too, which its breadth-first
+                    // one leaves out as it does for an error computing it
+                    if self.deepens() && f.is_tlc_error() {
+                        self.evidence.generated(Some(act.split()))?;
+                        let (message, cause) = CheckError::generation(f, false, false)?;
+                        return broken(message, cause);
                     }
                     return Err(f);
                 }
@@ -666,14 +701,16 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
                             next_level.push_within_capacity(id);
                             self.enqueued(id)?;
                             if let Some(g) = &mut self.graph {
-                                let new = crate::diag::Went::New(&self.nodes[id as usize].state);
+                                let new =
+                                    crate::diag::Went::New(id, &self.nodes[id as usize].state);
                                 g.step(self.m, s, act, new)?;
                             }
                             Went::Kept(id)
                         }
                         Admitted::Seen(j) => {
                             if let Some(g) = &mut self.graph {
-                                let seen = crate::diag::Went::Seen(&self.nodes[j as usize].state);
+                                let seen =
+                                    crate::diag::Went::Seen(j, &self.nodes[j as usize].state);
                                 g.step(self.m, s, act, seen)?;
                             }
                             Went::Seen(j)
@@ -737,8 +774,8 @@ impl<'m, 'p, E: Evidence> Search<'m, 'p, E> {
             }
             // equal values can expose different representations through DOMAIN and ToString
             let kept = &self.nodes[to as usize].state;
-            let reached = match (&went, g.view) {
-                // the graph of views reads the state its step reached, this one
+            let reached = match (&went, g.merges()) {
+                // a graph whose nodes merge reads the state its step reached, this one
                 (Went::Kept(_), true) => Some(kept.clone()),
                 (Went::Seen(_), true) => Some(kept_state(&eff_list(), self.m.budget())?),
                 (Went::Seen(_), false) => {

@@ -1,0 +1,413 @@
+{
+  "case": {
+    "id": "AliasShapesNested",
+    "spec": "tests/specs/AliasShapes.tla",
+    "cfg": "AliasShapesNested"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "AliasShapes.tla": "439dc9bebd412c41d34e6b4bfd05030c7267ae1258a82b3509be14ed1ec04d2b",
+    "AliasShapesNested.cfg": "22187b9ef46ccc97df44340235700c2786763e83ba712d228e8c5085829b8bd4"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 12,
+        "counts": {
+          "generated": 3,
+          "distinct": 3,
+          "depth": 3
+        },
+        "failure": {
+          "invariant": "Small"
+        },
+        "trace": [
+          {
+            "outer": "(\"a\" :> 1 @@ \"z\" :> 0)",
+            "seq": "<<(\"b\" :> 2 @@ \"q\" :> 0)>>",
+            "value": "Nat"
+          },
+          {
+            "outer": "(\"a\" :> 1 @@ \"z\" :> 1)",
+            "seq": "<<(\"b\" :> 2 @@ \"q\" :> 1)>>",
+            "value": "Nat"
+          },
+          {
+            "outer": "(\"a\" :> 1 @@ \"z\" :> 2)",
+            "seq": "<<(\"b\" :> 2 @@ \"q\" :> 2)>>",
+            "value": "Nat"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "not_captured": "memory"
+    },
+    "deepening": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "Small"
+        },
+        "trace": [
+          {
+            "mv": "Nat",
+            "x": "0"
+          },
+          {
+            "mv": "Nat",
+            "x": "1"
+          },
+          {
+            "mv": "Nat",
+            "x": "2"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "Small"
+        },
+        "trace": [
+          {
+            "outer": "(\"a\" :> 1 @@ \"z\" :> 0)",
+            "seq": "<<(\"b\" :> 2 @@ \"q\" :> 0)>>",
+            "value": "Nat"
+          },
+          {
+            "outer": "(\"a\" :> 1 @@ \"z\" :> 1)",
+            "seq": "<<(\"b\" :> 2 @@ \"q\" :> 1)>>",
+            "value": "Nat"
+          },
+          {
+            "outer": "(\"a\" :> 1 @@ \"z\" :> 2)",
+            "seq": "<<(\"b\" :> 2 @@ \"q\" :> 2)>>",
+            "value": "Nat"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "Small"
+        },
+        "trace": [
+          {
+            "outer": "(\"a\" :> 1 @@ \"z\" :> 0)",
+            "seq": "<<(\"b\" :> 2 @@ \"q\" :> 0)>>",
+            "value": "Nat"
+          },
+          {
+            "outer": "(\"a\" :> 1 @@ \"z\" :> 1)",
+            "seq": "<<(\"b\" :> 2 @@ \"q\" :> 1)>>",
+            "value": "Nat"
+          },
+          {
+            "outer": "(\"a\" :> 1 @@ \"z\" :> 2)",
+            "seq": "<<(\"b\" :> 2 @@ \"q\" :> 2)>>",
+            "value": "Nat"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_cold": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_warm": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_unprobed": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_table": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_fp128": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "jit_fp128": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_compact": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_compact": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_spill": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_spill": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_checkpoint": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_checkpoint": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_recover": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_recover": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_continue": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 4,
+            "distinct": 3,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "outer": "(\"a\" :> 1 @@ \"z\" :> 0)",
+              "seq": "<<(\"b\" :> 2 @@ \"q\" :> 0)>>",
+              "value": "Nat"
+            },
+            {
+              "outer": "(\"a\" :> 1 @@ \"z\" :> 1)",
+              "seq": "<<(\"b\" :> 2 @@ \"q\" :> 1)>>",
+              "value": "Nat"
+            },
+            {
+              "outer": "(\"a\" :> 1 @@ \"z\" :> 2)",
+              "seq": "<<(\"b\" :> 2 @@ \"q\" :> 2)>>",
+              "value": "Nat"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_continue": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 4,
+            "distinct": 3,
+            "depth": 3
+          },
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "outer": "(\"a\" :> 1 @@ \"z\" :> 0)",
+              "seq": "<<(\"b\" :> 2 @@ \"q\" :> 0)>>",
+              "value": "Nat"
+            },
+            {
+              "outer": "(\"a\" :> 1 @@ \"z\" :> 1)",
+              "seq": "<<(\"b\" :> 2 @@ \"q\" :> 1)>>",
+              "value": "Nat"
+            },
+            {
+              "outer": "(\"a\" :> 1 @@ \"z\" :> 2)",
+              "seq": "<<(\"b\" :> 2 @@ \"q\" :> 2)>>",
+              "value": "Nat"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_dfid": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": null,
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "outer": "(\"a\" :> 1 @@ \"z\" :> 0)",
+              "seq": "<<(\"b\" :> 2 @@ \"q\" :> 0)>>",
+              "value": "Nat"
+            },
+            {
+              "outer": "(\"a\" :> 1 @@ \"z\" :> 1)",
+              "seq": "<<(\"b\" :> 2 @@ \"q\" :> 1)>>",
+              "value": "Nat"
+            },
+            {
+              "outer": "(\"a\" :> 1 @@ \"z\" :> 2)",
+              "seq": "<<(\"b\" :> 2 @@ \"q\" :> 2)>>",
+              "value": "Nat"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_dfid": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": null,
+          "failure": {
+            "invariant": "Small"
+          },
+          "trace": [
+            {
+              "outer": "(\"a\" :> 1 @@ \"z\" :> 0)",
+              "seq": "<<(\"b\" :> 2 @@ \"q\" :> 0)>>",
+              "value": "Nat"
+            },
+            {
+              "outer": "(\"a\" :> 1 @@ \"z\" :> 1)",
+              "seq": "<<(\"b\" :> 2 @@ \"q\" :> 1)>>",
+              "value": "Nat"
+            },
+            {
+              "outer": "(\"a\" :> 1 @@ \"z\" :> 2)",
+              "seq": "<<(\"b\" :> 2 @@ \"q\" :> 2)>>",
+              "value": "Nat"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_simulate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_simulate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_generate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_generate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    }
+  }
+}

@@ -1,5 +1,6 @@
 //! Quantifiers, CHOOSE and set filters as values: unrolled over a few known members, or a loop
 
+use crate::pipeline::DeclineRule;
 use warpspec_abi::FaultCause;
 use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind};
 use warpspec_value::canon::{CanonValue, Node};
@@ -132,6 +133,9 @@ impl<'a> Spec<'a> {
         if let Some(chosen) = self.uniform_choice(b, body, env, st)? {
             return Ok(CoreVal::Static(chosen));
         }
+        if let Some(chosen) = self.first_subset(b, body, env, st)? {
+            return Ok(CoreVal::Static(chosen));
+        }
         // CHOOSE requests normalized enumeration. Unlike direct assignment it
         // forces a lazy product (or its filtered output) before the first test.
         let domain = if let ExprKind::SetFilter(bind, pred) = &b.set.kind
@@ -201,7 +205,10 @@ impl<'a> Spec<'a> {
         self.check(found, FaultCause::EvalError, CHOOSE_NONE.into(), id)?;
         match res {
             Some(r) => Ok(r),
-            None => unsupported("a CHOOSE over no member that a check did not stop"),
+            None => unsupported(
+                DeclineRule::CertainFailure,
+                "a CHOOSE over no member that a check did not stop",
+            ),
         }
     }
 

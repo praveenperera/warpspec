@@ -212,16 +212,20 @@ impl Members {
                         )
                         .into());
                     }
-                    if let Ok(exp) = u32::try_from(dom.len())
-                        && let Some(len) = rng.len().checked_pow(exp)
-                    {
-                        return Ok(Self::FunSet {
-                            dom,
-                            dom_form: Dom::of(d),
-                            rng: Box::new(rng),
-                            len,
-                        });
-                    }
+                    let len = if rng.len() <= 1 {
+                        rng.len()
+                    } else {
+                        u32::try_from(dom.len())
+                            .ok()
+                            .and_then(|exp| rng.len().checked_pow(exp))
+                            .unwrap_or(u128::MAX)
+                    };
+                    return Ok(Self::FunSet {
+                        dom,
+                        dom_form: Dom::of(d),
+                        rng: Box::new(rng),
+                        len,
+                    });
                 }
                 Lazy::RecSet(fs) => {
                     if value_is_empty(set, budget, machine)? {
@@ -247,11 +251,9 @@ impl Members {
                     }
                     let len = pairs
                         .iter()
-                        .try_fold(1u128, |acc, (_, s)| acc.checked_mul(s.len()));
-                    if let Some(len) = len {
-                        let (fields, sets) = pairs.into_iter().unzip();
-                        return Ok(Self::RecSet { fields, sets, len });
-                    }
+                        .fold(1u128, |acc, (_, s)| acc.saturating_mul(s.len()));
+                    let (fields, sets) = pairs.into_iter().unzip();
+                    return Ok(Self::RecSet { fields, sets, len });
                 }
                 Lazy::Cup(a, b, _) => {
                     let ma = Self::walk_in(a, budget, fresh_unions, machine)?;
@@ -368,12 +370,7 @@ impl Members {
             }
             sets.push(m);
         }
-        let len = sets
-            .iter()
-            .try_fold(1u128, |n, m| n.checked_mul(m.len()))
-            .ok_or_else(|| {
-                Fault::unsupported("enumerating a Cartesian product larger than u128")
-            })?;
+        let len = sets.iter().fold(1u128, |n, m| n.saturating_mul(m.len()));
         Ok(Self::Product { sets, len })
     }
 
@@ -456,7 +453,11 @@ impl Members {
     pub(crate) fn normalized(set: &Value, budget: value::Budget<'_>) -> R<Self> {
         if let Value::Lazy(l) = set {
             match &**l {
-                Lazy::Interval(..) | Lazy::Subset(_) => return Self::of(set, budget),
+                Lazy::Interval(a, b) => {
+                    value::check_interval_size(*a, *b, budget)?;
+                    return Self::of(set, budget);
+                }
+                Lazy::Subset(_) => return Self::of(set, budget),
                 Lazy::Product(ss) => {
                     // toSetEnum walks every tuple before sorting. Asking a union for
                     // its size here would wrap a later predicate error too early
@@ -476,9 +477,12 @@ impl Members {
                 Lazy::FunSet(..) | Lazy::RecSet(..) => {
                     // TLC's `toSetEnum` appends raw elements into a `ValueVec` before sorting
                     // and deduplicating, so `-maxSetSize` bounds the raw element count (`m.len()`),
-                    // not only the deduplicated `lazy_len`.
-                    if let Some(n) = value::lazy_len(l, budget)? {
-                        budget.check_set_size(n)?;
+                    // not only the deduplicated `lazy_count`. Oversized sets fall through to
+                    // `set.members` (`toSetEnum`), the single owner of enumerator-init and
+                    // `-maxSetSize` checks.
+                    if let value::SetCount::Exact(n) = value::lazy_count(l, budget)?
+                        && n <= warpspec_value::kind::value_vec_limit(budget.max_set_size)
+                    {
                         let m = Self::of(set, budget)?;
                         budget.check_set_size(m.len().min(u64::MAX as u128) as u64)?;
                         if m.sorted() {
@@ -865,9 +869,63 @@ impl<'p> Machine<'p> {
         }
     }
 
+    /// Calls `f` with the environment and key of each entry of a function over `sets`, the first
+    /// bound fastest, as `FcnParams.elements` walks the domain, until it returns false. `from` gives
+    /// where the sets came from in a diagnostic pass
+    pub(super) fn each_entry_key(
+        &self,
+        binds: &'p [Bind],
+        (sets, from): (&[Value], &[Provenance]),
+        env: &Env<'p>,
+        f: &mut dyn FnMut(&Env<'p>, &[Value]) -> R<bool>,
+    ) -> R<bool> {
+        let budget = self.budget();
+        let domains = self.normalized_domains((sets, from))?;
+        if domains.iter().any(|d| d.len() == 0) {
+            return Ok(true);
+        }
+        let mut at = vec![0; domains.len()];
+        let mut key = domains
+            .iter()
+            .map(|d| d.get(0, budget))
+            .collect::<R<Vec<_>>>()?;
+        loop {
+            budget.tick()?;
+            let mut entry_env = env.clone();
+            for (at, (bind, part)) in binds.iter().zip(&key).enumerate() {
+                let slots = enumeration_slots(bind, part)?;
+                entry_env = push(&entry_env, self.placed(slots, (bind, part), from.get(at)));
+            }
+            if !f(&entry_env, &key)? {
+                return Ok(false);
+            }
+            let Some(next) = (0..at.len()).find(|&i| at[i] + 1 < domains[i].len()) else {
+                return Ok(true);
+            };
+            at[next] += 1;
+            at[..next].fill(0);
+            for i in 0..=next {
+                key[i] = domains[i].get(at[i], budget)?;
+            }
+        }
+    }
+
+    /// Every domain normalized once, in order, before any key is read, as `FcnParams` creates
+    /// each enumerator first. Even a domain past an empty one must sort
+    fn normalized_domains(&self, (sets, from): (&[Value], &[Provenance])) -> R<Vec<Members>> {
+        sets.iter()
+            .enumerate()
+            .map(|(at, s)| {
+                let of_set = || from.get(at).cloned().unwrap_or(Provenance::UNKNOWN);
+                Members::normalized(s, self.budget())
+                    .inspect_err(|f| self.listing_refused(s, of_set, None, f))
+            })
+            .collect()
+    }
+
     /// Calls `f` with the environment and keys of each binding of `binds` to members of
-    /// `sets`, the first bound slowest, as a function's domain is ordered, until it returns
-    /// false. `from` gives where the sets came from in a diagnostic pass
+    /// `sets`, the first bound slowest, until it returns false. `from` gives where the sets
+    /// came from in a diagnostic pass
     pub(crate) fn each_binding_keys(
         &self,
         binds: &'p [Bind],
@@ -876,17 +934,7 @@ impl<'p> Machine<'p> {
         keys: &mut Vec<Value>,
         f: &mut dyn FnMut(&Env<'p>, &[Value]) -> R<bool>,
     ) -> R<bool> {
-        // FcnParams creates every enumerator before inspecting the first key.
-        // Even a domain past an empty one must sort, and must sort only once
-        let domains = sets
-            .iter()
-            .enumerate()
-            .map(|(at, s)| {
-                let of_set = || from.get(at).cloned().unwrap_or(Provenance::UNKNOWN);
-                Members::normalized(s, self.budget())
-                    .inspect_err(|f| self.listing_refused(s, of_set, None, f))
-            })
-            .collect::<R<Vec<_>>>()?;
+        let domains = self.normalized_domains((sets, from))?;
         self.each_domain_key(binds, (&domains, from), env, keys, f)
     }
 

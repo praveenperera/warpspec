@@ -169,7 +169,16 @@ fn spawn(cmd: &mut Command) -> Result<Child> {
 /// Runs `cmd` with stdout and stderr captured apart, killing it (and, with a limit, every
 /// process it started) after `limit`
 pub fn capture(cmd: &mut Command, limit: Option<Duration>) -> Result<Waited<Captured>> {
-    let (waited, stdout, stderr) = capture_parts(cmd, limit)?;
+    capture_started(cmd, limit, |_| {})
+}
+
+/// As `capture`, telling `started` the child's process ID
+pub(crate) fn capture_started(
+    cmd: &mut Command,
+    limit: Option<Duration>,
+    started: impl FnOnce(u32),
+) -> Result<Waited<Captured>> {
+    let (waited, stdout, stderr) = capture_parts_started(cmd, limit, started)?;
     Ok(match waited {
         Waited::Done(status) => Waited::Done(Captured {
             status,
@@ -185,15 +194,23 @@ pub(crate) fn capture_parts(
     cmd: &mut Command,
     limit: Option<Duration>,
 ) -> Result<(Waited<ExitStatus>, String, String)> {
+    capture_parts_started(cmd, limit, |_| {})
+}
+
+fn capture_parts_started(
+    cmd: &mut Command,
+    limit: Option<Duration>,
+    started: impl FnOnce(u32),
+) -> Result<(Waited<ExitStatus>, String, String)> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if limit.is_some() {
-        // its own process group, so a timeout also stops what it started, such as rustc
-        cmd.process_group(0);
+        supervise(cmd);
     }
 
     let mut child = spawn(cmd)?;
+    started(child.id());
     let (done, finished) = mpsc::channel();
     let out = reader(child.stdout.take(), &done);
     let err = reader(child.stderr.take(), &done);
@@ -216,7 +233,7 @@ pub fn capture_merged(
     let (rx, tx) = io::pipe()?;
     cmd.stdin(Stdio::null()).stdout(tx.try_clone()?).stderr(tx);
     if limit.is_some() {
-        cmd.process_group(0);
+        supervise(cmd);
     }
 
     let child = spawn(cmd)?;
@@ -230,6 +247,30 @@ pub fn capture_merged(
         Waited::Done(status) => Waited::Done((status, text)),
         Waited::TimedOut => Waited::TimedOut,
     })
+}
+
+/// Gives `cmd` its own process group, so a timeout also stops what it started, such as rustc, and
+/// on Linux ends it with this process. The signal handler cannot do that after a SIGKILL, or for a
+/// child it meets before its group is registered
+fn supervise(cmd: &mut Command) {
+    cmd.process_group(0);
+    #[cfg(target_os = "linux")]
+    {
+        let parent = std::process::id();
+        // SAFETY: the closure calls only async-signal-safe functions between fork and exec
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // the parent ended first
+                if libc::getppid() as u32 != parent {
+                    libc::raise(libc::SIGKILL);
+                }
+                Ok(())
+            });
+        }
+    }
 }
 
 /// Runs `cmd` with no limit and its output captured apart
@@ -780,4 +821,14 @@ pub fn file_size(path: &Path) -> Result<u64> {
     Ok(fs::metadata(path)
         .wrap_err_with(|| format!("reading {}", path.display()))?
         .len())
+}
+
+/// Whether a check's `error.kind`, with the `error.site` of an integer error, is an evaluation
+/// error on computing the initial states or checking one
+pub(crate) fn raised_in_init(kind: &str, site: Option<&str>) -> bool {
+    match kind {
+        "init_evaluation" | "view_evaluation" | "possible_evaluation" => true,
+        "int_overflow" | "int_error" => site == Some("init"),
+        _ => false,
+    }
 }

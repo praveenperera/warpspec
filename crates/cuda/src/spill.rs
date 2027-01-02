@@ -5,15 +5,15 @@ use std::time::Instant;
 
 use eyre::{Result, bail};
 use serde_json::json;
+use warpspec_gpu::Seeds;
 use warpspec_gpu::abi::{ERR_SET_FULL, ERR_TABLE_FULL, inv_code};
-use warpspec_gpu::spill::{SpanExpand, SpillAdapter, SpillDevice, SpillOutcome, run_spill};
+use warpspec_gpu::spill::{SpanExpand, SpillAdapter, SpillDevice, run_spill};
 use warpspec_store::spill::{Config, Faults, Misses, decode};
 
 use crate::cset;
 use crate::driver::Buffer;
 use crate::search::{
-    Commit, Gpu, Level, Options, Progress, R, SearchError, Searched, SpillConfig, SymTable, Totals,
-    drv_err, finish,
+    Commit, Gpu, Level, Options, Progress, R, SearchError, Searched, SpillConfig, SymTable, drv_err,
 };
 use crate::{Model, ModelMeta, Stop};
 
@@ -353,73 +353,19 @@ pub(crate) fn run(
     };
     let mut adapter = SpillAdapter::new(dev);
     let start = Instant::now();
-    match run_spill(&mut adapter, m, &config, threads, opts.levels) {
-        Ok(SpillOutcome::Done { totals, spill }) => {
-            let extra = json!({
-                "level_slots": slots,
-                "candidates": cands,
-                "compact": compact,
-                "spill": spill,
-            });
-            Ok(finish(
-                totals,
-                None,
-                device,
-                setup_s,
-                start,
-                Vec::new(),
-                extra,
-            ))
-        }
-        Ok(SpillOutcome::Stopped(stop)) => {
-            let extra = json!({"level_slots": slots, "candidates": cands, "compact": compact});
-            Ok(finish(
-                Totals::default(),
-                Some(stop),
-                device,
-                setup_s,
-                start,
-                Vec::new(),
-                extra,
-            ))
-        }
-        Ok(SpillOutcome::SpanLimit(limit)) => {
-            let err = match limit {
-                warpspec_gpu::Limit::Span(warpspec_gpu::Full::LevelTable) => ERR_TABLE_FULL,
-                warpspec_gpu::Limit::Span(warpspec_gpu::Full::Candidates) => {
-                    warpspec_gpu::abi::ERR_FRONTIER_FULL
-                }
-                warpspec_gpu::Limit::SetFull { .. } => warpspec_gpu::abi::ERR_SET_FULL,
-            };
-            let extra = json!({"level_slots": slots, "candidates": cands, "compact": compact});
-            Ok(finish(
-                Totals::default(),
-                Some(Stop::new(err, 0)),
-                device,
-                setup_s,
-                start,
-                Vec::new(),
-                extra,
-            ))
-        }
-        Err(e) => {
-            if let Some(limit) = e.downcast_ref::<warpspec_gpu::Limit>() {
-                let raw = limit.to_string();
-                return Err(SearchError::CapacityLimit {
-                    kind: limit.capacity_kind(),
-                    message: raw
-                        .strip_prefix("checker error: ")
-                        .unwrap_or(&raw)
-                        .to_string(),
-                });
-            }
-            if let Some(limit) = e.downcast_ref::<warpspec_gpu::CapacityLimit>() {
-                return Err(SearchError::CapacityLimit {
-                    kind: limit.kind,
-                    message: limit.message.clone(),
-                });
-            }
-            Err(SearchError::Stopped(format!("{e:#}")))
-        }
+    let (ended, tier) = run_spill(&mut adapter, m, &config, threads, opts.levels)
+        .map_err(SearchError::of_report)?
+        .ended()?;
+    let mut extra = json!({"level_slots": slots, "candidates": cands, "compact": compact});
+    if let Some(tier) = tier {
+        extra["spill"] = tier;
     }
+    Ok(Searched {
+        ended,
+        seeds: Seeds::Distinct,
+        device,
+        setup_s,
+        seconds: start.elapsed().as_secs_f64(),
+        extra,
+    })
 }

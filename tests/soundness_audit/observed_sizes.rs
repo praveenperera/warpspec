@@ -5,7 +5,8 @@
 //! mathematically, returning 1 where TLC stops
 
 use crate::support::{
-    Ends, Expect, Tlc, assert_every_run, assert_report, check_fixture_env, every_run_ends,
+    Ends, Expect, Tlc, assert_every_run, assert_report, check, check_fixture_env, every_run_ends,
+    write_spec,
 };
 
 #[test]
@@ -283,6 +284,129 @@ fn a_product_over_a_lazy_union_counts_each_copy_toward_the_limit() {
                 want,
                 None,
             );
+        }
+    }
+}
+
+/// What TLC gives for an `ASSUME` over a set too large to list
+#[derive(Clone, Copy, Debug)]
+enum Assumed {
+    Holds,
+    /// Exit 10, as the list TLC grows passes `-maxSetSize`
+    TooMany,
+    /// Exit 10, as TLC's 32-bit `size()` fails or a part raises its own error first
+    Fails,
+}
+
+/// `CHOOSE`, a quantifier and a set map walk `elements(NORMALIZED)`: `SUBSET S` gives its
+/// members one by one and an interval is listed by its size, while every other set grows a
+/// list bounded by `-maxSetSize`, after opening its parts. The interpreter once stopped on a
+/// set of more than 2^64 members instead of giving TLC's error (TLC 2026.11.28)
+#[test]
+fn a_bound_too_large_to_list_is_tlcs_error_for_each_kind_of_set() {
+    use Assumed::{Fails, Holds, TooMany};
+    let wide = [r"(1..10000)"; 10].join(r" \X ");
+    let wide = format!(r"(CHOOSE t \in {wide} : TRUE)[1] = 1");
+    let ints: &[&str] = &["--tlc-ints"];
+    let cases: &[(&str, &[&str], Assumed)] = &[
+        (
+            r"(CHOOSE f \in [1..80 -> BOOLEAN] : TRUE)[1] = TRUE",
+            &[],
+            TooMany,
+        ),
+        (r"(CHOOSE f \in [1..80 -> {1}] : TRUE)[1] = 1", &[], Holds),
+        (r"(CHOOSE f \in [{} -> Nat] : TRUE) = <<>>", &[], Holds),
+        (r"\A f \in [1..80 -> BOOLEAN] : TRUE", &[], TooMany),
+        (r"\E f \in [1..80 -> BOOLEAN] : TRUE", &[], TooMany),
+        (r"{f[1] : f \in [1..80 -> BOOLEAN]} = BOOLEAN", &[], TooMany),
+        (
+            r"(CHOOSE r \in [a : 1..10000, b : 1..10000, c : 1..10000, d : 1..10000, e : 1..10000] : TRUE).a = 1",
+            &[],
+            TooMany,
+        ),
+        (&wide, &[], TooMany),
+        (r"(CHOOSE s \in SUBSET (1..80) : TRUE) = {}", &[], Holds),
+        (r"(CHOOSE x \in 1..2000000 : TRUE) = 1", &[], Holds),
+        (
+            r"(CHOOSE s \in (SUBSET (1..30)) \cup {{}} : TRUE) = {}",
+            &[],
+            TooMany,
+        ),
+        (
+            r"(CHOOSE f \in [1..80 -> BOOLEAN] \cup {<<>>} : TRUE) = <<>>",
+            &[],
+            TooMany,
+        ),
+        (
+            r"(CHOOSE f \in UNION {[1..80 -> BOOLEAN]} : TRUE)[1] = TRUE",
+            &[],
+            TooMany,
+        ),
+        (
+            r"(CHOOSE s \in UNION {SUBSET (1..30)} : TRUE) = {}",
+            &[],
+            TooMany,
+        ),
+        (
+            r"(CHOOSE x \in UNION (SUBSET (1..25)) : TRUE) = 1",
+            &[],
+            TooMany,
+        ),
+        // opening the enumerator fails before the list grows
+        (
+            r#"(CHOOSE f \in [1..80 -> {1, "a"}] : TRUE)[1] = 1"#,
+            &[],
+            Fails,
+        ),
+        (
+            r"(CHOOSE f \in [1..80 -> BOOLEAN] \cup Nat : TRUE) = 1",
+            &[],
+            Fails,
+        ),
+        (
+            r"(CHOOSE f \in [SUBSET (1..31) -> BOOLEAN] : TRUE)[{}] = TRUE",
+            &[],
+            Fails,
+        ),
+        (
+            r"(CHOOSE f \in [0..2147483647 -> BOOLEAN] : TRUE)[0] = TRUE",
+            ints,
+            Fails,
+        ),
+        (r"(CHOOSE x \in 0..2147483647 : TRUE) = 0", ints, Fails),
+        // 64-bit checks walk an interval of any size
+        (r"(CHOOSE x \in 0..2147483647 : TRUE) = 0", &[], Holds),
+        // a function's domain and a comparison ask a size too
+        (r"[f \in [1..80 -> BOOLEAN] |-> 0] # <<>>", &[], Fails),
+        (
+            r"DOMAIN [f \in [1..80 -> BOOLEAN] |-> 0] # {}",
+            &[],
+            TooMany,
+        ),
+        (r"SUBSET (1..32) # {{}}", &[], Fails),
+        (r"(0..2147483647) # {1}", &[], Fails),
+    ];
+    let dir = tempfile::tempdir().expect("temp dir");
+    for &(expr, flags, want) in cases {
+        let tla = format!("---- MODULE M ----\nEXTENDS Integers\nASSUME {expr}\n====\n");
+        let (spec, conf) = write_spec(dir.path(), "M", &tla, "");
+        let flags: Vec<String> = flags.iter().map(|f| f.to_string()).collect();
+        // no search starts, so the storage modes add nothing
+        for backend in ["interp", "jit", crate::harness::AUTO_COLD] {
+            let (code, v) = check(&spec, &conf, backend, &flags);
+            let at = format!("{expr} {flags:?} on {backend}: {v}");
+            assert_eq!(v["prints"], serde_json::json!([]), "{at}");
+            if matches!(want, Holds) {
+                assert_eq!((code, &v["result"]), (Some(0), &"ok".into()), "{at}");
+                continue;
+            }
+            assert_eq!((code, &v["result"]), (Some(10), &"error".into()), "{at}");
+            assert_eq!(v["error"]["kind"], "assumption", "{at}");
+            assert!(v["stats"].is_null() && v["trace"].is_null(), "{at}");
+            let grown = v["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("too many elements (>1000000)"));
+            assert_eq!(grown, matches!(want, TooMany), "{at}");
         }
     }
 }

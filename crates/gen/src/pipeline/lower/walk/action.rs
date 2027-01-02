@@ -17,6 +17,7 @@ use super::super::parts::Part;
 use super::super::rep::Rep;
 use super::super::state::Field;
 use super::super::stop::{LR, bug, carry};
+use super::super::symmetry;
 use super::fail::PrunedChecks;
 use super::iterate::Witnesses;
 use super::{Ctx, Ending, Lowering, u64v};
@@ -409,7 +410,7 @@ impl<'m> Ctx<'m> {
             Judge::Constraint { .. } => bug("initial constraint in a successor walk"),
             Judge::Keep => self.emission(b, BuildOutcome::Built),
             Judge::Prune => self.emission(b, BuildOutcome::Constrained),
-            Judge::Raise(site) => self.fail(b, Some(*site)),
+            Judge::Raise(site) | Judge::Unlisted(site) => self.fail(b, Some(*site)),
             Judge::Do(stmts, rest) => {
                 self.stmts(b, stmts)?;
                 self.judge(b, rest)
@@ -480,6 +481,7 @@ impl<'m> Ctx<'m> {
             Delivery::Measure(_) => Ok(()),
             Delivery::Search(sink) => {
                 if keyed {
+                    self.symmetry_checks(b, t)?;
                     self.view_checks(b)?;
                     return Ok(b.sink_emit(t.get())?);
                 }
@@ -499,6 +501,7 @@ impl<'m> Ctx<'m> {
                 carry(|k| {
                     b.if_then(here, |b| {
                         if keyed {
+                            k.hold(self.symmetry_checks(b, t))?;
                             k.hold(self.view_checks(b))?;
                         }
                         b.assign(
@@ -515,6 +518,19 @@ impl<'m> Ctx<'m> {
                 Ok(b.assign_local(&c.at, c.at.get().wrapping_add(u64v(1))?)?)
             }
         }
+    }
+
+    /// Stops on the successor `t` where the SYMMETRY has no key for it
+    fn symmetry_checks(&self, b: &mut BlockBuilder<'_, '_>, t: &StagedLocal) -> LR<()> {
+        let Some(mode) = self.l.symmetry_mode else {
+            return Ok(());
+        };
+        let Some(ok) = symmetry::judged(b, mode, t)? else {
+            return Ok(());
+        };
+        let cause = FaultCause::Trap(warpspec_abi::TrapReason::CoupledSymmetry);
+        let kind = FaultKind::new(cause, FaultStage::Next);
+        carry(|k| b.guard(ok, |b| k.hold(self.fail_kind(b, kind))))
     }
 
     /// The VIEW's checks on the successor, and that its value fits the key

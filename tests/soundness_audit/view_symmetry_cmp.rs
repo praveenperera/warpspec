@@ -11,7 +11,7 @@ use std::path::Path;
 use serde_json::Value;
 
 use crate::harness::{AUTO_COLD, counts, json, run, tier0};
-use crate::support::{Tlc, arg, assert_report, write_spec};
+use crate::support::{Ends, Tlc, arg, assert_report, ends_as, write_spec};
 
 /// Runs `warpspec check` on `spec`/`cfg` with `args` and optional extra `env`
 fn check_with(
@@ -116,13 +116,13 @@ fn check_auto_and_compiled(
     assert_report(&format!("{name} auto-promoted"), code, v, promoted_want);
 
     // 4. Compiled exact: jit and rustc
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let (code, v) = check_with(spec, conf, &["--cpu-backend", backend], &[]);
         assert_compiled(&format!("{name} {backend}"), code, v, compiled_want);
     }
 
     // 5. Compiled compact and spill: jit and rustc
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let (code, v) = check_with(
             spec,
             conf,
@@ -180,6 +180,28 @@ Next == UNCHANGED x
         &Tlc::InitEvaluation,
         &UNSETTLED,
         &UNSETTLED,
+    );
+
+    // the same cycle with its values' type stated in an invariant
+    let typed = |tla: &str, name: &str, typed: &str| {
+        let (_, body) = tla.split_once('\n').expect("a module header");
+        format!(
+            "---- MODULE {name} ----\n{}",
+            body.replace("Init ==\n", &format!("TypeOK == {typed}\nInit ==\n"))
+        )
+    };
+    check_matrix(
+        dir.path(),
+        "SymScalarTyped",
+        &typed(
+            scalar_tla,
+            "SymScalarTyped",
+            r"x \in [{p1, p2, p3} -> {u, FALSE, b_1}]",
+        ),
+        &format!("{scalar_cfg}INVARIANT TypeOK\n"),
+        &Tlc::InitEvaluation,
+        &Tlc::Refused,
+        &Tlc::Refused,
     );
 
     // 2. Equal-sized incomparable function domains (FALSE :> 1) vs (0 :> 1): TLC exits 75
@@ -271,6 +293,99 @@ const MIXED_RANGES: [(&str, &str); 4] = [
 ];
 
 /// TLC compares the same ranges during Init when the function is stored directly
+/// TLC raises the error comparing two images of an initial state through each value around the
+/// parts that do not compare. Its second pass goes past the error, and counts Init's other
+/// states, only where that pass gave one of those values a source: a literal's has one, and a
+/// value startup, a module's Java or an `EXCEPT` made has none. The interpreter stopped on each
+/// of these, though TLC and v0.4.0 exit 75. TLC 2026.11.28 gives the generated counts
+#[test]
+fn symmetry_counts_past_an_incomparable_image_only_through_a_sourced_value() {
+    let constant = "T0 == <<0>>\nTF == <<FALSE>>\nS0 == {0}\nSF == {FALSE}\n\
+         NF == {SF}\nN0 == {S0}\nR0 == [a |-> 0]\nRF == [a |-> FALSE]\n";
+    // p1's and p2's values in the first state, which the second swaps, with the states Init gave
+    let cases = [
+        ("<<FALSE>>", "<<0>>", 2),
+        // the constant is the image compared first, whichever side holds it
+        ("<<FALSE>>", "T0", 1),
+        ("TF", "<<0>>", 2),
+        ("TF", "T0", 1),
+        ("1 :> <<FALSE>>", "1 :> <<0>>", 2),
+        ("1 :> TF", "1 :> T0", 1),
+        (r#""a" :> <<FALSE>>"#, r#""a" :> 1"#, 1),
+        ("<<1, <<FALSE>>>>", "<<1, <<0>>>>", 2),
+        ("<<{p1, p2}, FALSE>>", "<<{p1, p2}, 0>>", 1),
+        ("1", "<<FALSE>>", 2),
+        ("[a |-> FALSE]", "[a |-> 0]", 2),
+        ("RF", "R0", 1),
+        ("Append(<<>>, FALSE)", "Append(<<>>, 0)", 1),
+        ("[<<1>> EXCEPT ![1] = FALSE]", "[<<1>> EXCEPT ![1] = 0]", 1),
+        // TLC returns the other operand itself
+        (r"<<FALSE>> \o <<>>", r"<<>> \o <<0>>", 2),
+        (r"TF \o <<>>", r"<<>> \o T0", 1),
+        (r"<<FALSE>> \o <<1>>", r"<<0>> \o <<1>>", 1),
+        ("TLCEval(<<FALSE>>)", "TLCEval(<<0>>)", 1),
+        ("{FALSE}", "{0}", 2),
+        ("{<<FALSE>>}", "{<<0>>}", 2),
+        ("SF", "S0", 1),
+        (r"SF \cup {}", r"S0 \cup {}", 2),
+        // the union's source is then the constant's own
+        (r"IF ({} \cup S0) = S0 THEN SF ELSE SF", "S0", 2),
+        ("UNION NF", "UNION N0", 2),
+        ("TLCEval({FALSE})", "TLCEval({0})", 1),
+    ];
+    let cfg = "CONSTANTS p1 = p1 p2 = p2\nSYMMETRY Sym\nINIT Init\nNEXT Next\n";
+    let dir = tempfile::tempdir().expect("temp dir");
+    for (a, b, generated) in cases {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Integers, Sequences, TLC\nCONSTANTS p1, p2\nVARIABLE x\n\
+             {constant}Sym == Permutations({{p1, p2}})\n\
+             Init == \\/ x = (p1 :> ({a})) @@ (p2 :> ({b}))\n        \
+             \\/ x = (p1 :> ({b})) @@ (p2 :> ({a}))\nNext == UNCHANGED x\n====\n"
+        );
+        let (spec, conf) = write_spec(dir.path(), "M", &tla, cfg);
+        for backend in ["interp", AUTO_COLD] {
+            let (code, v) = check_with(&spec, &conf, &["--cpu-backend", backend], &[]);
+            let want = Ends::Fails {
+                code: 75,
+                kind: "init_evaluation",
+                counts: (0, generated, 1),
+            };
+            ends_as(&format!("{a} / {b} on {backend}"), code, &v, want);
+            assert_eq!(v["prints"], serde_json::json!([]), "{a} / {b}: {v}");
+        }
+        // the compiled search orders no such images
+        let (code, v) = check_with(&spec, &conf, &["--cpu-backend", "jit"], &[]);
+        ends_as(&format!("{a} / {b} on jit"), code, &v, Ends::Stops);
+    }
+}
+
+/// Which of three images TLC compares first follows the order of a Java hash set, so the check
+/// stops where the sources of the values compared differ, and answers where they agree
+#[test]
+fn symmetry_stops_where_the_first_incomparable_image_is_unknown() {
+    let cfg = "CONSTANTS p1 = p1 p2 = p2 p3 = p3\nSYMMETRY Sym\nINIT Init\nNEXT Next\n";
+    let error = |generated| Ends::Fails {
+        code: 75,
+        kind: "init_evaluation",
+        counts: (0, generated, 1),
+    };
+    let dir = tempfile::tempdir().expect("temp dir");
+    for (zero, want) in [("T0", Ends::Stops), ("<<0>>", error(2))] {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Integers, TLC\nCONSTANTS p1, p2, p3\nVARIABLE x\n\
+             T0 == <<0>>\nSym == Permutations({{p1, p2, p3}})\n\
+             Init == \\/ x = (p1 :> <<FALSE>>) @@ (p2 :> {zero}) @@ (p3 :> {zero})\n        \
+             \\/ x = (p1 :> {zero}) @@ (p2 :> {zero}) @@ (p3 :> <<FALSE>>)\n\
+             Next == UNCHANGED x\n====\n"
+        );
+        let (spec, conf) = write_spec(dir.path(), "M", &tla, cfg);
+        for backend in ["interp", AUTO_COLD] {
+            let (code, v) = check_with(&spec, &conf, &["--cpu-backend", backend], &[]);
+            ends_as(&format!("{zero} on {backend}"), code, &v, want);
+        }
+    }
+}
+
 #[test]
 fn symmetry_checks_direct_function_ranges() {
     let dir = tempfile::tempdir().unwrap();
@@ -432,17 +547,20 @@ fn check_projection(name: &str, tla: &str, cfg: &str, tier0: &Tlc, compiled: Opt
         "--spill-ram",
         "0",
     ];
-    for (backend, ran, storage) in [
-        ("interp", "interp", &[][..]),
-        (AUTO_COLD, "auto-cold", &[]),
-        ("auto", "jit", &[]),
-        ("jit", "jit", &[]),
-        ("jit", "jit", &compact),
-        ("jit", "jit", &spilled),
-        ("rustc", "rustc", &[]),
-        ("rustc", "rustc", &compact),
-        ("rustc", "rustc", &spilled),
-    ] {
+    for (backend, ran, storage) in crate::harness::active_rows(
+        [
+            ("interp", "interp", &[][..]),
+            (AUTO_COLD, "auto-cold", &[]),
+            ("auto", "jit", &[]),
+            ("jit", "jit", &[]),
+            ("jit", "jit", &compact),
+            ("jit", "jit", &spilled),
+            ("rustc", "rustc", &[]),
+            ("rustc", "rustc", &compact),
+            ("rustc", "rustc", &spilled),
+        ],
+        |row| row.0,
+    ) {
         let _ = std::fs::remove_dir_all(&spill);
         let mut args = vec!["--cpu-backend", backend];
         args.extend_from_slice(storage);
@@ -769,7 +887,7 @@ Next == x' = 1 /\ s' = {1, TRUE}
             "{tag} must refuse or fail with TLC exit 75, never pass: {v}"
         );
     }
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let (code, v) = check_with(&spec, &conf, &["--cpu-backend", backend], &[]);
         assert!(
             matches!(code, Some(1) | Some(75)) && v["result"] != "ok",
@@ -978,7 +1096,7 @@ PropFail == <>(step = 3)
 "#;
     let live_fail_cfg = "CONSTANTS s1 = s1\n          s2 = s2\nSYMMETRY Sym\nVIEW V\nSPECIFICATION Spec\nPROPERTIES PropFail\n";
     let (spec, conf) = write_spec(dir.path(), "ViewSymLiveFail", live_fail_tla, live_fail_cfg);
-    for backend in ["interp", "jit", "rustc", AUTO_COLD] {
+    for backend in crate::harness::active_backends(&["interp", "jit", "rustc", AUTO_COLD]) {
         let (code, v) = check_with(&spec, &conf, &["--cpu-backend", backend], &[]);
         assert_report(backend, code, v.clone(), &Tlc::Refused);
         assert_eq!(v["error"]["reason"], "unsupported", "{v}");
@@ -1133,7 +1251,7 @@ fn symmetry_lir_uses_values_not_handle_order() {
 fn symmetry_simulation_walks_concrete_queues() {
     let spec = Path::new("specs/regress/SymWalk.tla");
     let cfg = spec.with_extension("cfg");
-    for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", AUTO_COLD, "jit", "rustc"]) {
         let (code, v) = check_with(
             spec,
             &cfg,
@@ -1174,7 +1292,7 @@ fn symmetry_simulation_refuses_temporal_traces() {
         &tla,
         "CONSTANTS p1 = p1 p2 = p2\nSYMMETRY Sym\nSPECIFICATION Spec\nPROPERTY Live\nCHECK_DEADLOCK FALSE\n",
     );
-    for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", AUTO_COLD, "jit", "rustc"]) {
         let (code, v) = check_with(
             &spec,
             &cfg,
@@ -1216,7 +1334,7 @@ Next == Len(q) < 1 /\ q' = Append(q, {F, G})
 "#,
         "CONSTANTS p1 = p1 p2 = p2\nSYMMETRY Sym\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
     );
-    for backend in [AUTO_COLD, "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&[AUTO_COLD, "jit", "rustc"]) {
         let spill = dir.path().join(backend);
         for storage in [
             &[][..],

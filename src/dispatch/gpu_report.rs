@@ -1,83 +1,37 @@
-//! `warpspec check --gpu-report`: whether the GPU backend can check a spec, every reason it
-//! cannot with its place, and this machine's GPU, without checking anything
+//! `warpspec check --gpu-report`: whether a GPU backend can check a spec, every reason it
+//! cannot with its place, and this machine's GPU, without checking anything. Every build holds
+//! the compilers of both backends, so it answers for either
 //!
 //! The blockers come from the same compiler, admission and flag rules a check runs through
 //! ([`Survey`], [`eligibility`]), so a spec the report calls eligible is one a check starts on
-//! the GPU. Startup runs as a check's does, except that no process runs and no file is
-//! written: a spec whose startup needs either stops the report ([`Withheld`]). What startup
-//! prints is never shown, even where it stops or settles the check
+//! the GPU. A spec with no behavior has nothing to start there, so only the flags block it
+//! ([`no_behavior`]). Startup runs as a check's does, except that no process runs and no file is
+//! written: a spec whose startup needs the process or reads a file after a write stops the
+//! report ([`Withheld`]). What startup prints is never shown, even where it stops or settles the
+//! check
 
-use super::{CheckEffects, CpuOnly, Plan, eligibility, simulate};
-use crate::device::ConstraintNames;
+use super::places::{Places, placed, shown};
+use super::withheld::Withheld;
+use super::{CheckEffects, CpuOnly, Plan, eligibility, eligibility::Platform, simulate};
+use crate::device::{self, ConstraintNames};
 use crate::report;
-use crate::request::{Backend, CudaBackend, Mode, Output as Format, Request};
+use crate::request::{Backend, Cuda, Mode, Output as Format, Request};
 use serde::Serialize;
-use std::path::{Path, PathBuf, absolute};
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use warpspec_abi::effect_gate::{EffectEvent, ProcessPermit, WorldWritePermit};
-use warpspec_gen::pipeline::survey::{JavaOverride, OpId, OverrideEffect};
-use warpspec_gen::pipeline::types::{Budget, EncodingLimit};
+
 use warpspec_gen::pipeline::{
     CompileOptions, CompileRequest, CompileTarget, DeclineReason, GpuRefusal, Survey,
 };
 use warpspec_interp::{
-    self as interp, CompilerInput, EffectObserver, LiveEffects, ProcessGrant, ReadyRun, Registers,
-    RunConfig, SeenStates, SourceDeps, StartupOutcome, StartupWrite, Stop,
+    self as interp, CompilerInput, EffectObserver, LiveEffects, ReadyRun, Registers, RunConfig,
+    SeenStates, SourceDeps, StartupOutcome, Stop, Verdict,
 };
 use warpspec_lir::Blocker;
-use warpspec_lir::gpu::{Kind, Location, SubjectKind};
-use warpspec_syntax::ast::{Def, ExprKind, Ident, Module, PathKind, Unit};
-use warpspec_syntax::{Checked, cfg};
-
-/// Startup's effects without a process or a write, which a report never makes
-#[derive(Debug)]
-struct Withheld {
-    startup: Arc<CheckEffects>,
-    /// Whether startup asked for one, so what it found stands for no check
-    asked: AtomicBool,
-}
-
-impl Withheld {
-    fn withhold(&self, what: &str) -> Result<(), String> {
-        self.asked.store(true, Ordering::Relaxed);
-        Err(format!("--gpu-report {what}"))
-    }
-}
-
-impl EffectObserver for Withheld {
-    fn write(&self, _: &Path, _: &mut dyn FnMut(WorldWritePermit<'_>)) -> Result<(), String> {
-        self.withhold("writes no file")
-    }
-
-    fn process(&self, _: ProcessGrant, _: &mut dyn FnMut(ProcessPermit<'_>)) -> Result<(), String> {
-        self.withhold("runs no process")
-    }
-
-    fn print(
-        &self,
-        startup: bool,
-        output: &mut Vec<Vec<String>>,
-        line: Vec<String>,
-    ) -> Result<(), String> {
-        // the survey reads whether startup printed, so the line stays on the machine and only
-        // what the report shows leaves it out
-        self.startup.print(startup, output, line)
-    }
-
-    fn startup_write(&self, path: &Path) -> StartupWrite {
-        self.startup.startup_write(path)
-    }
-
-    fn record(&self, event: EffectEvent, startup: bool) -> Result<(), String> {
-        self.startup.record(event, startup)
-    }
-
-    fn permit_output(&self, _: &Path) -> Result<(), String> {
-        self.withhold("writes no file")
-    }
-}
+use warpspec_lir::gpu::{Kind, SubjectKind};
+use warpspec_lir::meta::ViewMode;
+use warpspec_syntax::cfg;
 
 /// What startup left to report on
 enum Surveyed {
@@ -87,20 +41,28 @@ enum Surveyed {
     Blocked(Vec<Blocker>),
 }
 
-/// Reports on the check `r` asks for, in place of making it
-pub(super) fn run(mut r: Request, plan: &Plan, output: report::Output) -> ExitCode {
+/// Reports on the check `r` asks for, in place of making it, on `asked` or else the GPU the
+/// check would use
+pub(super) fn run(
+    mut r: Request,
+    asked: Option<Platform>,
+    plan: &Plan,
+    output: report::Output,
+) -> ExitCode {
     let cuda = match r.backend {
         Backend::Automatic { cuda, .. } | Backend::Gpu { cuda } => cuda,
-        Backend::Cpu(_) => None,
+        Backend::Cpu(_) => Cuda::default(),
     };
+    let target = match asked {
+        Some(platform) => eligibility::target_on(platform, cuda),
+        None => eligibility::target(cuda),
+    };
+    let platform = Platform::from(target);
     let effects = match CheckEffects::new() {
         Ok(owner) => owner,
         Err(e) => return output.stop(Stop::Fault(format!("the report's effects: {e}"))),
     };
-    let withheld = Arc::new(Withheld {
-        startup: Arc::clone(&effects),
-        asked: AtomicBool::new(false),
-    });
+    let withheld = Withheld::new("--gpu-report", &effects);
     let config = |options| RunConfig {
         grant: LiveEffects::new(Arc::clone(&withheld) as Arc<dyn EffectObserver>),
         limits: Default::default(),
@@ -120,11 +82,14 @@ pub(super) fn run(mut r: Request, plan: &Plan, output: report::Output) -> ExitCo
         cfg: &r.cfg,
         libraries: options.clone(),
         plan,
-        cuda,
+        target,
         compile: r.compile,
         walks: walk.is_some(),
     };
     let surveyed = |outcome: StartupOutcome<'_, LiveEffects>| match outcome {
+        StartupOutcome::Settled(done) if no_behavior(&done.verdict) => {
+            Ok(Surveyed::Blocked(survey.flags()))
+        }
         StartupOutcome::Settled(done) => Ok(Surveyed::Settled(report::Completion::settled(
             done.without_prints(),
         ))),
@@ -134,20 +99,21 @@ pub(super) fn run(mut r: Request, plan: &Plan, output: report::Output) -> ExitCo
         Some(walk) => interp::startup_walk(&r.spec, &r.cfg, config(options), walk, surveyed),
         None => interp::startup(&r.spec, &r.cfg, config(options), surveyed),
     };
-    if withheld.asked.load(Ordering::Relaxed) {
+    if withheld.needed() {
         return output.misused(
             "--gpu-report cannot tell whether the GPU can check this spec without running the \
-             processes or writes its ASSUMEs and constants need, such as IOExec's, and a report \
-             performs none",
+             processes or writes its ASSUMEs and constants need, such as IOExec's or a write a \
+             later read depends on, and a report performs none",
             Some("run `warpspec check` on the spec, which performs them"),
         );
     }
     let blockers = match result {
         Ok(Surveyed::Blocked(blockers)) => blockers,
         Ok(Surveyed::Settled(answer)) => return output.show(Ok(answer), Vec::new(), &effects),
+        Err(stop) if stop.cause() == &Stop::NoBehavior => survey.flags(),
         Err(stop) => return output.show(Err(stop.without_prints()), Vec::new(), &effects),
     };
-    let device = device(cuda);
+    let device = usable(platform, cuda.device);
     match format {
         Format::Json => {
             let json = Json {
@@ -155,7 +121,7 @@ pub(super) fn run(mut r: Request, plan: &Plan, output: report::Output) -> ExitCo
                 kind: "gpu_report",
                 schema_version: 1,
                 version: env!("CARGO_PKG_VERSION"),
-                backend: eligibility::platform(cuda),
+                backend: platform,
                 spec: shown(&r.spec),
                 cfg: shown(&r.cfg),
                 eligible: blockers.is_empty(),
@@ -171,9 +137,33 @@ pub(super) fn run(mut r: Request, plan: &Plan, output: report::Output) -> ExitCo
                 Err(e) => return output.stop(Stop::Fault(format!("write the report: {e}"))),
             }
         }
-        Format::Text { .. } => print(eligibility::platform(cuda), &blockers, &device),
+        Format::Text { .. } => print(platform, &blockers, &device),
     }
     ExitCode::SUCCESS
+}
+
+/// Whether a startup that settled the check with `verdict` found no fault, which it does only
+/// for a spec with neither Init nor Next: its ASSUMEs hold and there is nothing to search
+fn no_behavior(verdict: &Verdict) -> bool {
+    match verdict {
+        Verdict::Passed => true,
+        Verdict::NoNextAction
+        | Verdict::Violated { .. }
+        | Verdict::InvariantError { .. }
+        | Verdict::Deadlock
+        | Verdict::PropertyViolated { .. }
+        | Verdict::NextError { .. }
+        | Verdict::LivenessError { .. }
+        | Verdict::InitError { .. }
+        | Verdict::Assumption { .. }
+        | Verdict::LivenessViolated { .. }
+        | Verdict::InitPropertyError { .. }
+        | Verdict::InitTemporalError { .. }
+        | Verdict::ActionPropertyError { .. }
+        | Verdict::TemporalError { .. }
+        | Verdict::SpecError { .. }
+        | Verdict::Continued(_) => false,
+    }
 }
 
 /// The report's JSON, docs/schema/gpu-report-v1.json
@@ -183,7 +173,7 @@ struct Json<'a> {
     kind: &'static str,
     schema_version: u32,
     version: &'static str,
-    backend: eligibility::Platform,
+    backend: Platform,
     spec: String,
     cfg: String,
     eligible: bool,
@@ -198,7 +188,7 @@ struct Device<'a> {
     blocker: Option<&'a Blocker>,
 }
 
-fn print(platform: eligibility::Platform, blockers: &[Blocker], device: &Result<String, Blocker>) {
+fn print(platform: Platform, blockers: &[Blocker], device: &Result<String, Blocker>) {
     let name = platform.title();
     match blockers.len() {
         0 => println!("GPU eligible: yes ({name})"),
@@ -206,15 +196,7 @@ fn print(platform: eligibility::Platform, blockers: &[Blocker], device: &Result<
         n => println!("GPU eligible: no ({name}): {n} blockers"),
     }
     for b in blockers {
-        match &b.location {
-            Some(at) => {
-                let file = Path::new(&at.file);
-                let file = file.file_name().unwrap_or(file.as_os_str());
-                let (reason, line, column) = (&b.reason, at.line, at.column);
-                println!("  - {reason} ({}:{line}:{column})", file.display());
-            }
-            None => println!("  - {}", b.reason),
-        }
+        println!("  - {}", placed(b));
         if !b.hint.is_empty() {
             println!("    to run on the GPU: {}", b.hint);
         }
@@ -230,24 +212,14 @@ fn print(platform: eligibility::Platform, blockers: &[Blocker], device: &Result<
     }
 }
 
-/// The path from the filesystem's root, or as given where the current directory has none
-fn shown(path: &Path) -> String {
-    absolute(path)
-        .unwrap_or_else(|_| path.to_owned())
-        .display()
-        .to_string()
-}
-
-/// The GPU a check on this machine would run on
-fn device(cuda: Option<CudaBackend>) -> Result<String, Blocker> {
+/// The GPU of `platform` numbered `device` that a check on this machine would run on
+fn usable(platform: Platform, device: Option<u16>) -> Result<String, Blocker> {
     if let Some(off) = eligibility::no_gpu_env() {
         return Err(off);
     }
-    let platform = eligibility::platform(cuda);
-    if platform == eligibility::Platform::Cuda
-        && let Some(arch) = std::env::var_os("WARPSPEC_ARCH").filter(|a| !a.is_empty())
+    if platform == Platform::Cuda
+        && let Some(arch) = eligibility::arch_env()
     {
-        let arch = arch.to_string_lossy();
         return Err(Blocker::new(
             Kind::Device,
             format!("WARPSPEC_ARCH={arch} builds for that arch without looking for a GPU"),
@@ -255,7 +227,7 @@ fn device(cuda: Option<CudaBackend>) -> Result<String, Blocker> {
         )
         .about(SubjectKind::Env, "WARPSPEC_ARCH"));
     }
-    eligibility::probe_device(platform)
+    eligibility::probe_device(platform, device)
 }
 
 /// One check to find the blockers of
@@ -264,17 +236,34 @@ struct Report<'a> {
     cfg: &'a Path,
     libraries: interp::Options,
     plan: &'a Plan,
-    cuda: Option<CudaBackend>,
+    target: device::Backend,
     compile: CompileOptions,
     walks: bool,
 }
 
 impl Report<'_> {
+    /// The blockers of the flags alone, which are all that a spec with no behavior has
+    fn flags(&self) -> Vec<Blocker> {
+        let spills = "add --compact to spill the GPU search's visited set";
+        let options = self.plan.cpu_only.iter();
+        options.map(|option| flag(*option, spills)).collect()
+    }
+
     /// Every blocker, those of the flags and settings before those of the cfg and the spec
     fn blockers(&self, ready: &ReadyRun<'_, LiveEffects>) -> Result<Vec<Blocker>, Stop> {
         let deps = ready.source_deps();
         let places = Places::of(self.spec, deps, &self.libraries);
-        let mut found: Vec<Blocker> = self.plan.cpu_only.iter().map(|o| flag(*o)).collect();
+        let mut found = self.flags();
+        if self.plan.refuses_view(ready.has_view()) {
+            found.push(
+                Blocker::new(
+                    Kind::Mode,
+                    ViewMode::Compact.why(),
+                    "drop --compact and --spill",
+                )
+                .about(SubjectKind::Flag, "--compact"),
+            );
+        }
         if self.plan.spills_graph(ready.has_liveness()) {
             found.push(eligibility::live_spill());
         }
@@ -357,8 +346,7 @@ impl Report<'_> {
         } else {
             ready.packed_request(&bound, &package)
         }?;
-        let target = eligibility::target(self.cuda);
-        match crate::device::admit_package(target, &package, request, constraints) {
+        match device::admit_package(self.target, &package, request, constraints, &self.plan.gpu) {
             Ok(()) => Ok(found),
             Err(stop) => match stop.decline_blocker() {
                 Some(why) => Ok(vec![why]),
@@ -394,13 +382,16 @@ impl Report<'_> {
 
     fn refused(&self, why: GpuRefusal, input: &CompilerInput<'_>, places: &Places) -> Blocker {
         let reason = match why {
-            GpuRefusal::Runtime { operator, within } => {
-                let within: Vec<&str> = within.iter().map(|id| op_name(input, *id)).collect();
-                return self.runtime(operator, &within, places);
+            GpuRefusal::Runtime(used) => {
+                return eligibility::runtime_operator(
+                    Platform::from(self.target),
+                    &used,
+                    input,
+                    places,
+                );
             }
             GpuRefusal::Declined(reason) => reason,
         };
-        let hint = hint(&reason);
         let at = match &reason {
             DeclineReason::UncompiledTemporal { name } => {
                 return eligibility::compile_error(reason.clone()).at(places.definition(name));
@@ -409,16 +400,13 @@ impl Report<'_> {
             DeclineReason::DeviceLiveness(_) => return eligibility::compile_error(reason),
             DeclineReason::InternedHandle {
                 variable: Some((_, name)),
-            }
-            | DeclineReason::Encoding { name, .. } => places.variable(name),
+            } => places.variable(name),
             DeclineReason::IdentitySensitive { op: Some(op), .. }
             | DeclineReason::UnsupportedEffect { op: Some(op), .. } => {
-                let name = op_name(input, *op);
-                let mut blocker = eligibility::compile_error(reason.clone())
+                let name = &*input.program.ops[*op].name;
+                return eligibility::compile_error(reason.clone())
                     .about(SubjectKind::Operator, name)
                     .at(places.definition(name));
-                blocker.hint = hint;
-                return blocker;
             }
             DeclineReason::InternedHandle { variable: None }
             | DeclineReason::IdentitySensitive { op: None, .. }
@@ -427,54 +415,22 @@ impl Report<'_> {
             | DeclineReason::Budget { .. }
             | DeclineReason::InitialEvaluation
             | DeclineReason::IntegerWidth
-            | DeclineReason::StateArithmetic
             | DeclineReason::StartupAdmission { .. }
             | DeclineReason::UnboundedRecursion { .. }
             | DeclineReason::LayoutLimit { .. }
+            | DeclineReason::StateWidth { .. }
             | DeclineReason::ResourceLimit { .. }
             | DeclineReason::UnboundedSet { .. }
             | DeclineReason::UnsupportedFeature { .. } => None,
         };
-        let mut blocker = eligibility::compile_error(reason).at(at);
-        blocker.hint = hint;
-        blocker
-    }
-
-    /// The TLC runtime operator `operator`, applied in the definitions `within`
-    fn runtime(&self, operator: JavaOverride, within: &[&str], places: &Places) -> Blocker {
-        let catalog = operator.operator();
-        let name = catalog.name;
-        let does = match (operator, catalog.effect) {
-            (JavaOverride::Print | JavaOverride::PrintT, _) => "prints as states are explored",
-            (_, OverrideEffect::Write) => "writes a file as states are explored",
-            (_, OverrideEffect::Process) => "runs a process as states are explored",
-            (_, OverrideEffect::Read) => "reads the world outside the spec",
-            (_, OverrideEffect::Registers) => "uses TLC's registers",
-            (_, OverrideEffect::Random) => "draws from TLC's random source",
-            (_, OverrideEffect::Names) => "makes model values",
-            (_, OverrideEffect::State) => "reads the running search",
-            (_, OverrideEffect::Pure) => "runs in Java",
-        };
-        let kernels = eligibility::platform(self.cuda).title();
-        Blocker::new(
-            Kind::CpuOnlyBuiltin,
-            format!(
-                "`{name}` is a CPU-only runtime builtin: it {does}, which the {kernels} kernels \
-                 do not"
-            ),
-            format!("remove the {name} calls"),
-        )
-        .about(SubjectKind::Operator, name)
-        .at(places.call(name, within))
+        eligibility::compile_error(reason).at(at)
     }
 }
 
-fn op_name<'a>(input: &'a CompilerInput<'_>, id: OpId) -> &'a str {
-    &input.program.ops[id].name
-}
-
-/// The blocker of an option only a CPU search has
-fn flag(option: CpuOnly) -> Blocker {
+/// The blocker of an option only a CPU search has, whose hint for a spill tier with no compact
+/// set is `spills`
+pub(super) fn flag(option: CpuOnly, spills: &str) -> Blocker {
+    let name = option.flag();
     let (does, instead) = match option {
         CpuOnly::Continue => (
             "searches on the CPU; the GPU searches stop at the first violation",
@@ -492,247 +448,24 @@ fn flag(option: CpuOnly) -> Blocker {
             "spills the CPU search's tables to disk; the GPU searches keep theirs in device memory",
             "to search in the GPU's memory",
         ),
-        CpuOnly::Spill => (
-            "spills the CPU search's tables to disk; the GPU searches keep theirs in device memory",
-            "to search in the GPU's memory",
-        ),
-        CpuOnly::Compact => (
-            "keeps compact fingerprints, which the GPU searches do not",
-            "to search on the GPU with full fingerprints",
-        ),
+        CpuOnly::Spill => {
+            return Blocker::new(
+                Kind::Mode,
+                "--spill without --compact spills the CPU search's tables and the liveness \
+                 pass's state graph, which the GPU keeps in its own memory",
+                spills,
+            )
+            .about(SubjectKind::Flag, name);
+        }
         CpuOnly::Fp128 => (
             "keys the visited set on 128-bit fingerprints, which the GPU searches do not",
             "to search on the GPU with 64-bit fingerprints",
         ),
-        CpuOnly::NoDenseBitmap => (
-            "picks between the CPU search's tables, which the GPU searches do not use",
-            "to search on the GPU",
-        ),
-        CpuOnly::Frontier => (
-            "fixes the CPU search's frontier; the GPU searches size their own",
-            "to let the GPU search size its frontier",
-        ),
-        CpuOnly::Slots => (
-            "fixes the CPU search's table; the GPU searches size their own",
-            "to let the GPU search size its table",
-        ),
-        CpuOnly::Threads => (
-            "searches on CPU threads, which the GPU searches do not use",
-            "to search on the GPU",
-        ),
     };
-    let flag = option.flag();
     Blocker::new(
         Kind::Mode,
-        format!("{flag} {does}"),
-        format!("drop {flag} {instead}"),
+        format!("{name} {does}"),
+        format!("drop {name} {instead}"),
     )
-    .about(SubjectKind::Flag, flag)
-}
-
-/// What to change so the model packs or compiles for the GPU, empty where only the CPU checks it
-fn hint(reason: &DeclineReason) -> String {
-    match reason {
-        DeclineReason::InternedHandle {
-            variable: Some((_, name)),
-        } => format!(
-            "bound `{name}`'s shape: give it values of one kind in every state, with the same \
-             fields in each record and the same domain in each function, so it packs into the state"
-        ),
-        DeclineReason::Budget { what, size, .. } => match what {
-            Budget::CodeBytes => format!("raise --max-code-mb to {}", size.div_ceil(1 << 20)),
-            Budget::Temporaries => format!("raise --max-temps to {size}"),
-        },
-        DeclineReason::Encoding { limit, .. } => match limit {
-            EncodingLimit::Integer { bits, .. } if *bits <= 32 => {
-                format!("raise --int-bits to {bits}")
-            }
-            EncodingLimit::Sequence { .. } => "raise --seq-words".into(),
-            EncodingLimit::Set { len, .. } if *len <= 64 => format!("raise --set-cap to {len}"),
-            // past the widest room the flags give
-            EncodingLimit::Integer { .. } | EncodingLimit::Set { .. } => String::new(),
-        },
-        DeclineReason::InternedHandle { variable: None }
-        | DeclineReason::Expansion(_)
-        | DeclineReason::InitialEvaluation
-        | DeclineReason::IntegerWidth
-        | DeclineReason::StateArithmetic
-        | DeclineReason::IdentitySensitive { .. }
-        | DeclineReason::StartupAdmission { .. }
-        | DeclineReason::UnsupportedEffect { .. }
-        | DeclineReason::UnboundedRecursion { .. }
-        | DeclineReason::LayoutLimit { .. }
-        | DeclineReason::ResourceLimit { .. }
-        | DeclineReason::UnboundedSet { .. }
-        | DeclineReason::UnsupportedFeature { .. }
-        | DeclineReason::DeviceLiveness(_)
-        | DeclineReason::UncompiledTemporal { .. } => String::new(),
-    }
-}
-
-/// Where the spec's own modules declare, define and use names, read from their syntax
-struct Places {
-    checked: Checked,
-}
-
-impl Places {
-    /// The places in the sources startup loaded, which `deps` holds, without reading them again
-    fn of(spec: &Path, deps: &SourceDeps, options: &interp::Options) -> Self {
-        Self {
-            checked: deps.snapshot(spec).check(&options.library()),
-        }
-    }
-
-    /// Each module of the spec's own files, the root's first and the others as SANY parsed them
-    fn modules(&self) -> Vec<(PathBuf, &Module)> {
-        fn nested<'m>(path: &Path, module: &'m Module, found: &mut Vec<(PathBuf, &'m Module)>) {
-            found.push((path.to_owned(), module));
-            for unit in &module.units {
-                if let Unit::Module(inner) = unit {
-                    nested(path, inner, found);
-                }
-            }
-        }
-        let mut files: Vec<_> = self
-            .checked
-            .sources()
-            .iter()
-            .filter(|file| !file.standard)
-            .filter_map(|file| Some((file.parsed, file.path.as_ref()?, &file.module)))
-            .collect();
-        files.sort_by_key(|(parsed, ..)| *parsed);
-        let mut found = Vec::new();
-        for (_, path, module) in files {
-            nested(path, module, &mut found);
-        }
-        found
-    }
-
-    fn variable(&self, name: &str) -> Option<Location> {
-        self.modules().iter().find_map(|(path, module)| {
-            module
-                .units
-                .iter()
-                .filter_map(|unit| match unit {
-                    Unit::Variables { names, .. } => Some(names),
-                    _ => None,
-                })
-                .flatten()
-                .find(|declared| *declared.name == *name)
-                .map(|declared| at(path, declared))
-        })
-    }
-
-    fn definition(&self, name: &str) -> Option<Location> {
-        let name = unqualified(name);
-        self.modules().iter().find_map(|(path, module)| {
-            definitions(module)
-                .find(|def| *def.name.name == *name)
-                .map(|def| at(path, &def.name))
-        })
-    }
-
-    /// The first use of `operator` in the definitions `within`, else its first use in the spec's
-    /// modules, else the first use of the library definition that applies it
-    fn call(&self, operator: &str, within: &[&str]) -> Option<Location> {
-        let modules = self.modules();
-        let first = |sought: &dyn Fn(&str) -> bool, inside: &dyn Fn(&str) -> bool| {
-            modules.iter().find_map(|(path, module)| {
-                definitions(module)
-                    .filter(|def| inside(&def.name.name))
-                    .find_map(|def| first_use(def, sought))
-                    .map(|used| at(path, &used))
-            })
-        };
-        let within: Vec<&str> = within.iter().map(|name| unqualified(name)).collect();
-        let is_operator = |name: &str| name == operator;
-        let applies_it = |name: &str| within.contains(&name);
-        first(&is_operator, &applies_it)
-            .or_else(|| first(&is_operator, &|_| true))
-            .or_else(|| first(&applies_it, &|_| true))
-    }
-}
-
-/// The name an instance's definition `I!J!Op` has in its own module
-fn unqualified(name: &str) -> &str {
-    name.rsplit('!').next().unwrap_or(name)
-}
-
-fn definitions(module: &Module) -> impl Iterator<Item = &Def> {
-    module.units.iter().filter_map(|unit| match unit {
-        Unit::Def(def) => Some(def),
-        _ => None,
-    })
-}
-
-/// The first name in `def` that `sought` accepts, in reading order
-fn first_use(def: &Def, sought: &dyn Fn(&str) -> bool) -> Option<Ident> {
-    let mut first: Option<Ident> = None;
-    def.each_expr(&mut |e| {
-        if let ExprKind::Name(id) = &e.kind
-            && let PathKind::Name(ident) = &id.last().kind
-            && sought(&ident.name)
-        {
-            let place = |i: &Ident| (i.range.begin_line, i.range.begin_col);
-            if first.as_ref().is_none_or(|f| place(ident) < place(f)) {
-                first = Some(ident.clone());
-            }
-        }
-    });
-    first
-}
-
-fn at(path: &Path, ident: &Ident) -> Location {
-    Location {
-        file: shown(path),
-        line: ident.range.begin_line,
-        column: ident.range.begin_col,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::num::NonZeroU64;
-    use warpspec_gen::pipeline::types::GenerationLimit;
-
-    /// `--max-code-mb` takes whole MiB, so the hint rounds the size the model needs up to one
-    /// that admits it
-    #[test]
-    fn a_code_limit_hint_admits_the_measured_size() {
-        let needs = |size| {
-            hint(&DeclineReason::Budget {
-                what: Budget::CodeBytes,
-                size,
-                limit: GenerationLimit::Requested(NonZeroU64::MIN),
-            })
-        };
-        assert_eq!(needs(3 << 20), "raise --max-code-mb to 3");
-        assert_eq!(needs((3 << 20) + 1), "raise --max-code-mb to 4");
-    }
-
-    /// A flag's room ends at its widest value, past which no hint can name one that works
-    #[test]
-    fn an_encoding_hint_stays_within_its_flag() {
-        let needs = |limit| {
-            hint(&DeclineReason::Encoding {
-                name: "x".into(),
-                limit,
-            })
-        };
-        let int = |bits| EncodingLimit::Integer {
-            source: warpspec_gen::pipeline::types::LimitSource::Requested,
-            bits,
-            available: 8,
-        };
-        assert_eq!(needs(int(32)), "raise --int-bits to 32");
-        assert_eq!(needs(int(33)), "");
-        let set = |len| EncodingLimit::Set {
-            source: warpspec_gen::pipeline::types::LimitSource::Requested,
-            len,
-            available: 4,
-        };
-        assert_eq!(needs(set(64)), "raise --set-cap to 64");
-        assert_eq!(needs(set(65)), "");
-    }
+    .about(SubjectKind::Flag, name)
 }

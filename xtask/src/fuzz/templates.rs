@@ -3033,10 +3033,113 @@ View == {view}
     }
 }
 
+/// `SYMMETRY` over two sets of model values: independent ones, ones that share a member and
+/// ones a permutation moves together. The state holds sets, functions, sequences and pairs that
+/// relate no two sets, and relations and functions that do, under asymmetric invariants
+fn factored_symmetry_spec(rng: &mut Rng) -> TextSpec {
+    let mut features = BTreeSet::from(["symmetry", "factored_symmetry"]);
+    let na = rng.range(2, 3) as usize;
+    let nb = rng.range(2, 3) as usize;
+    let a_names: Vec<String> = (1..=na).map(|i| format!("a{i}")).collect();
+    let b_names: Vec<String> = (1..=nb).map(|i| format!("b{i}")).collect();
+    let all_names: Vec<String> = if rng.chance(1, 2) {
+        // TLC orders model values as they are declared, so this interleaves the two sets
+        features.insert("interleaved_factors");
+        let mut out = Vec::with_capacity(na + nb);
+        for i in 0..na.max(nb) {
+            if let Some(a) = a_names.get(i) {
+                out.push(a.clone());
+            }
+            if let Some(b) = b_names.get(i) {
+                out.push(b.clone());
+            }
+        }
+        out
+    } else {
+        a_names.iter().chain(&b_names).cloned().collect()
+    };
+    let a_set = format!("{{{}}}", a_names.join(", "));
+    let b_set = format!("{{{}}}", b_names.join(", "));
+    let mut body = String::new();
+    let _ = writeln!(body, "CONSTANTS {}", all_names.join(", "));
+    let _ = writeln!(body, "A == {a_set}");
+    let _ = writeln!(body, "B == {b_set}");
+    let _ = writeln!(body, "S == A \\cup B");
+    let perms = match rng.below(5) {
+        0 => {
+            features.insert("overlapping_factors");
+            "Permutations(A) \\cup Permutations(B \\cup {a1})"
+        }
+        1 => {
+            features.insert("linked_factors");
+            "Permutations(A) \\cup {(a1 :> a2) @@ (a2 :> a1) @@ (b1 :> b2) @@ (b2 :> b1)}"
+        }
+        _ => "Permutations(A) \\cup Permutations(B)",
+    };
+    let _ = writeln!(body, "Perms == {perms}");
+    let mut cfg_invs = Vec::new();
+    match rng.below(5) {
+        0 => {
+            features.insert("separable_set");
+            body.push_str(
+                "VARIABLE s\nInit == s = {}\nNext == \\E v \\in S \\ s : s' = s \\cup {v}\n",
+            );
+            let _ = writeln!(body, "Asym == ~(a1 \\in s /\\ b1 \\in s)");
+            cfg_invs.push("Asym".into());
+        }
+        1 => {
+            features.insert("separable_fun_and_tuple");
+            body.push_str(
+                "VARIABLES f, p\n\
+                 Init == f = [v \\in S |-> FALSE] /\\ p = <<a1, b1>>\n\
+                 Next == \\E a \\in A, b \\in B : f' = [f EXCEPT ![a] = TRUE, ![b] = TRUE] /\\ p' = <<a, b>>\n",
+            );
+            let _ = writeln!(body, "Asym == ~(f[a1] /\\ p = <<a1, b1>>)");
+            cfg_invs.push("Asym".into());
+        }
+        2 => {
+            features.insert("separable_sequence");
+            body.push_str(
+                "VARIABLES q, p\n\
+                 Init == q = <<>> /\\ p \\in A \\X B\n\
+                 Next == Len(q) < 2 /\\ \\E v \\in S, a \\in A : q' = Append(q, v) /\\ p' = <<a, p[2]>>\n",
+            );
+            let _ = writeln!(body, "Asym == ~(Len(q) = 2 /\\ p = <<a2, b2>>)");
+            cfg_invs.push("Asym".into());
+        }
+        3 => {
+            features.insert("coupled_relation");
+            body.push_str(
+                "VARIABLE r\n\
+                 Init == r = {}\n\
+                 Next == Cardinality(r) < 3 /\\ \\E x \\in A \\X B : x \\notin r /\\ r' = r \\cup {x}\n",
+            );
+        }
+        _ => {
+            features.insert("coupled_function");
+            body.push_str(
+                "VARIABLE f\n\
+                 Init == f = [a \\in A |-> b1]\n\
+                 Next == \\E a \\in A, b \\in B : f' = [f EXCEPT ![a] = b]\n",
+            );
+        }
+    }
+    let constants: Vec<String> = all_names.iter().map(|m| format!("{m} = {m}")).collect();
+    TextSpec {
+        module: wrap("", &body),
+        cfg: cfg(&constants, &cfg_invs, "SYMMETRY Perms\n", false),
+        features,
+    }
+}
+
 fn symmetry_spec(rng: &mut Rng) -> TextSpec {
     if rng.clone().below(20) == 7 {
         rng.next_u64();
         return symmetric_unbuilt_function(rng);
+    }
+    if rng.clone().below(20) == 11 {
+        rng.next_u64();
+        return factored_symmetry_spec(rng);
     }
     let mut features = BTreeSet::from(["symmetry"]);
     // preserve the original random stream for seeds that still select the hand-off model
@@ -6658,65 +6761,112 @@ Prop == {prop}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
     use warpspec_syntax::cfg::{self, Constant};
-    use warpspec_syntax::{Library, check_file};
+    use warpspec_syntax::{Library, Snapshot};
 
-    /// The names the case's cfg reads that SANY's resolved scope of the root module does not
-    /// hold: each field's operator, each replacement's definition other than a built-in
-    /// constant and, with `values`, each unscoped value's declaration. A case SANY rejects
-    /// fails here
-    fn unresolved_cfg_names(c: &TextSpec, library: &Library, values: bool) -> Vec<String> {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(format!("{MODULE}.tla"));
-        std::fs::write(&path, &c.module).unwrap();
-        let checked = check_file(&path, library);
-        assert!(
-            checked.accepted(),
-            "SANY rejects\n{}\n{:?}",
-            c.module,
-            checked.errors()
-        );
+    /// Preload the bundled module directories into an in-memory library in the same search order
+    /// as `Library::new(dirs)`, so repeated SANY checks never re-stat or re-read those files.
+    fn in_memory_library(dirs: &[PathBuf]) -> Library {
+        let mut library = Library::with_path(Vec::new());
+        for dir in dirs {
+            let mut entries: Vec<_> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("tla"))
+                .collect();
+            entries.sort();
+            for path in entries {
+                let stem = path.file_stem().unwrap().to_str().unwrap().to_owned();
+                let text = std::fs::read_to_string(&path).unwrap();
+                library = library.with_module(stem, text);
+            }
+        }
+        library
+    }
+
+    enum CheckOutcome {
+        SanyRejected(String),
+        CfgError(String),
+        Missing(Vec<String>),
+    }
+
+    struct CfgCheck<'a> {
+        idx: usize,
+        cfg: &'a str,
+        values: bool,
+    }
+
+    struct ModuleGroup<'a> {
+        module: &'a str,
+        checks: Vec<CfgCheck<'a>>,
+    }
+
+    /// Check one unique module text and every `(cfg, values)` paired with it against SANY's
+    /// resolved root scope in memory.
+    fn check_module_group(group: &ModuleGroup<'_>, library: &Library) -> Vec<CheckOutcome> {
+        let path = PathBuf::from(format!("{MODULE}.tla"));
+        let checked =
+            Snapshot::recorded(&path, [(path.as_path(), group.module.as_bytes())]).check(library);
+        if !checked.accepted() {
+            let msg = format!("SANY rejects\n{}\n{:?}", group.module, checked.errors());
+            return (0..group.checks.len())
+                .map(|_| CheckOutcome::SanyRejected(msg.clone()))
+                .collect();
+        }
         let spec = checked.spec().expect("an accepted spec resolves");
         let root = spec.root();
-        let cfg = cfg::parse(&format!("{MODULE}.cfg"), &c.cfg).expect("the cfg parses");
-        let fields = [
-            &cfg.specification,
-            &cfg.init,
-            &cfg.next,
-            &cfg.symmetry,
-            &cfg.view,
-            &cfg.alias,
-        ]
-        .into_iter()
-        .flatten()
-        .chain(&cfg.invariants)
-        .chain(&cfg.properties)
-        .chain(&cfg.constraints)
-        .chain(&cfg.action_constraints)
-        .chain(&cfg.postconditions)
-        .chain(&cfg.possible);
-        let constants = cfg.constants.iter().filter_map(|k| match k {
-            // a built-in constant names no symbol of the root's scope
-            Constant::Replace { by, .. }
-                if matches!(by.as_str(), "STRING" | "BOOLEAN" | "TRUE" | "FALSE") =>
-            {
-                None
-            }
-            Constant::Replace { by, .. } => Some(by),
-            Constant::Value {
-                name, module: None, ..
-            }
-            | Constant::Point {
-                name, module: None, ..
-            } if values => Some(name),
-            Constant::Value { .. } | Constant::Point { .. } => None,
-        });
-        fields
-            // TLC's root table holds its built-in constants, which a cfg field may name
-            .filter(|n| !matches!(n.as_str(), "STRING" | "BOOLEAN" | "TRUE" | "FALSE"))
-            .chain(constants)
-            .filter(|n| root.symbol(n.as_str()).is_none())
-            .map(|n| n.as_str().to_owned())
+        let cfg_name = format!("{MODULE}.cfg");
+        group
+            .checks
+            .iter()
+            .map(|check| {
+                let cfg = match cfg::parse(&cfg_name, check.cfg) {
+                    Ok(cfg) => cfg,
+                    Err(err) => return CheckOutcome::CfgError(format!("the cfg parses: {err:?}")),
+                };
+                let fields = [
+                    &cfg.specification,
+                    &cfg.init,
+                    &cfg.next,
+                    &cfg.symmetry,
+                    &cfg.view,
+                    &cfg.alias,
+                ]
+                .into_iter()
+                .flatten()
+                .chain(&cfg.invariants)
+                .chain(&cfg.properties)
+                .chain(&cfg.constraints)
+                .chain(&cfg.action_constraints)
+                .chain(&cfg.postconditions)
+                .chain(&cfg.possible);
+                let constants = cfg.constants.iter().filter_map(|k| match k {
+                    // a built-in constant names no symbol of the root's scope
+                    Constant::Replace { by, .. }
+                        if matches!(by.as_str(), "STRING" | "BOOLEAN" | "TRUE" | "FALSE") =>
+                    {
+                        None
+                    }
+                    Constant::Replace { by, .. } => Some(by),
+                    Constant::Value {
+                        name, module: None, ..
+                    }
+                    | Constant::Point {
+                        name, module: None, ..
+                    } if check.values => Some(name),
+                    Constant::Value { .. } | Constant::Point { .. } => None,
+                });
+                let missing = fields
+                    // TLC's root table holds its built-in constants, which a cfg field may name
+                    .filter(|n| !matches!(n.as_str(), "STRING" | "BOOLEAN" | "TRUE" | "FALSE"))
+                    .chain(constants)
+                    .filter(|n| root.symbol(n.as_str()).is_none())
+                    .map(|n| n.as_str().to_owned())
+                    .collect();
+                CheckOutcome::Missing(missing)
+            })
             .collect()
     }
 
@@ -6866,33 +7016,67 @@ mod tests {
     #[test]
     fn every_cfg_name_is_defined_in_its_module() {
         let modules = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/modules");
-        let library = Library::new(vec![
+        let library = in_memory_library(&[
             modules.join("CommunityModules"),
             modules.join("tlapm"),
             modules.join("tla2tools"),
         ]);
+        let mut cases = Vec::new();
         for t in Template::ADVERSARIAL
             .into_iter()
             .chain([Template::Community])
         {
             for seed in 0..300 {
                 let c = t.generate(seed).unwrap();
-                assert!(
-                    c.module.starts_with("---- MODULE Fuzz ----\n"),
-                    "{}",
-                    c.module
-                );
-                assert!(c.module.ends_with("====\n"), "{}", c.module);
                 // the module override cases give values to names the root may lack on purpose
                 let values = t != Template::ModuleOverrides;
-                let missing = unresolved_cfg_names(&c, &library, values);
-                assert!(
+                cases.push((t, seed, c, values));
+            }
+        }
+        let mut groups: Vec<ModuleGroup<'_>> = Vec::new();
+        let mut by_module: HashMap<&str, usize> = HashMap::new();
+        for (idx, (_, _, c, values)) in cases.iter().enumerate() {
+            let group_id = *by_module.entry(c.module.as_str()).or_insert_with(|| {
+                let id = groups.len();
+                groups.push(ModuleGroup {
+                    module: c.module.as_str(),
+                    checks: Vec::new(),
+                });
+                id
+            });
+            groups[group_id].checks.push(CfgCheck {
+                idx,
+                cfg: c.cfg.as_str(),
+                values: *values,
+            });
+        }
+        use rayon::prelude::*;
+        let group_outcomes: Vec<Vec<CheckOutcome>> = groups
+            .par_iter()
+            .map(|group| check_module_group(group, &library))
+            .collect();
+        let mut outcomes: Vec<Option<CheckOutcome>> = (0..cases.len()).map(|_| None).collect();
+        for (group, results) in groups.iter().zip(group_outcomes) {
+            for (check, outcome) in group.checks.iter().zip(results) {
+                outcomes[check.idx] = Some(outcome);
+            }
+        }
+        for ((t, seed, c, _), outcome) in cases.iter().zip(outcomes) {
+            assert!(
+                c.module.starts_with("---- MODULE Fuzz ----\n"),
+                "{}",
+                c.module
+            );
+            assert!(c.module.ends_with("====\n"), "{}", c.module);
+            match outcome.expect("every generated case is checked") {
+                CheckOutcome::SanyRejected(msg) | CheckOutcome::CfgError(msg) => panic!("{msg}"),
+                CheckOutcome::Missing(missing) => assert!(
                     missing.is_empty(),
                     "{} seed {seed}: {missing:?} undefined\n{}\n{}",
                     t.label(),
                     c.module,
                     c.cfg
-                );
+                ),
             }
         }
     }

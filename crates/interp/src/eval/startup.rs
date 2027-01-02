@@ -360,9 +360,17 @@ impl<'p> Machine<'p> {
         reads
     }
 
-    /// [`Self::fold_global`] for a recursive function, of which TLC computes the domain alone
+    /// [`Self::fold_global`] for a recursive function, of which TLC computes and normalizes the
+    /// domain alone
     pub(super) fn fold_domain(&self, id: OpId, binds: &'p [Bind]) -> R<Vec<Value>> {
-        let sets = match self.fold(id, || self.function_domains(binds, &None, &Ctx::CONSTANT)) {
+        let domains = self.fold(id, || {
+            let sets = self.function_domains(binds, &None, &Ctx::CONSTANT)?;
+            for set in &sets {
+                set.normalize_constant(self.budget())?;
+            }
+            Ok(sets)
+        });
+        let sets = match domains {
             Ok(sets) => sets,
             Err(f) => {
                 if !f.is_refusal() {

@@ -52,6 +52,29 @@ impl Probe {
         &self.sources
     }
 
+    /// Read-only view of the probe's verdict, search totals, and postconditions for cross-engine
+    /// comparison. Never releases the probe's answer or writes for publication.
+    pub fn answer_summary(
+        &self,
+    ) -> (
+        &warpspec_interp::Verdict,
+        Option<&warpspec_interp::Stats>,
+        &warpspec_interp::Postconditions,
+    ) {
+        match &self.answer {
+            ProbeAnswer::Settled(done) => (
+                &done.verdict,
+                None,
+                &warpspec_interp::Postconditions::NotRun,
+            ),
+            ProbeAnswer::Finished(done) => (
+                &done.report.verdict,
+                Some(&done.report.stats),
+                &done.finalized.postconditions,
+            ),
+        }
+    }
+
     /// Release the answer once, only to the issuing gate and only while it has no winner
     pub fn adopt(self, gate: &mut EffectGate) -> Result<(LiveGrant, ProbeAnswer), EffectGateError> {
         let grant = gate.adopt_speculative(self.proof).map_err(|r| r.error)?;

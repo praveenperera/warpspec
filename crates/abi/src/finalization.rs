@@ -36,6 +36,7 @@
 use core::marker::PhantomData;
 use core::num::NonZeroU32;
 
+use crate::RaisedKind;
 use crate::check_order::CheckMode;
 use crate::trace_recovery::{CounterexampleRecovery, RecoveryFailureKind, TlcRecoveryEffect};
 
@@ -886,6 +887,9 @@ pub struct Display<'r, B> {
     trace: FiniteTrace,
     builds: Builds,
     at: At,
+    /// The state the printer threw on, if it did. The schedule goes on over the states after
+    /// it, which TLC neither recovers nor prints, so that a report can still show them
+    threw: Option<usize>,
     rows: B,
     brand: Brand<'r>,
 }
@@ -936,6 +940,7 @@ impl<'r, B: RowSink> Display<'r, B> {
             trace,
             builds,
             at,
+            threw: None,
             rows,
             brand: PhantomData,
         }
@@ -965,8 +970,14 @@ impl<'r, B: RowSink> Display<'r, B> {
         }
     }
 
-    /// The next operation in TLC's order
-    pub fn next(self) -> DisplayNext<'r, B> {
+    /// The next operation in TLC's order, then the states past one the printer threw on, each
+    /// as the search found it
+    pub fn next(mut self) -> DisplayNext<'r, B> {
+        while self.threw.is_some()
+            && let At::Recover(op) = self.at
+        {
+            self.at = self.after_recover(op);
+        }
         match self.at {
             At::Recover(op) => DisplayNext::Recover(PendingRecovery { display: self, op }),
             At::Show(k) => {
@@ -984,12 +995,23 @@ impl<'r, B: RowSink> Display<'r, B> {
                 })
             }
             At::Raw => DisplayNext::Raw(PendingRaw { display: self }),
-            At::Done => DisplayNext::Done(DisplayEnd::Complete(Printed {
-                rows: self.rows,
-                builds: self.builds,
-                trace: self.trace,
-                brand: PhantomData,
-            })),
+            At::Done => DisplayNext::Done(match self.threw {
+                None => DisplayEnd::Complete(Printed {
+                    rows: self.rows,
+                    builds: self.builds,
+                    trace: self.trace,
+                    brand: PhantomData,
+                }),
+                Some(state) => DisplayEnd::Interrupted(
+                    PrintedPrefix {
+                        rows: self.rows,
+                        builds: self.builds,
+                        trace: self.trace,
+                        brand: PhantomData,
+                    },
+                    PrinterFailure::Row { state },
+                ),
+            }),
         }
     }
 
@@ -1039,7 +1061,7 @@ impl<'r, B: RowSink> PendingRecovery<'r, B> {
                     trace: d.trace,
                     brand: PhantomData,
                 },
-                PrinterFailure { op: self.op, kind },
+                PrinterFailure::Recovery { op: self.op, kind },
             )),
             TlcRecoveryEffect::PrintsOther => Err(UnmodeledRecovery(kind)),
         }
@@ -1052,6 +1074,17 @@ impl<'r, B: RowSink> PendingShow<'r, B> {
         self.request
     }
 
+    /// Whether TLC shows this state, rather than having thrown on one before it
+    pub fn printed(&self) -> bool {
+        self.display.threw.is_none()
+    }
+
+    /// The printer threw as it showed the state, whose row for a report is `row`
+    pub fn threw(mut self, row: B::Row) -> Display<'r, B> {
+        self.display.threw.get_or_insert(self.request.state);
+        self.shown(row)
+    }
+
     /// The engine showed the state as `row`, which joins the printed trace
     pub fn shown(mut self, row: B::Row) -> Display<'r, B> {
         self.display.rows.push(row);
@@ -1059,9 +1092,34 @@ impl<'r, B: RowSink> PendingShow<'r, B> {
         self.display.at = self.display.after_show(k);
         self.display
     }
+
+    /// TLC raises `raised` fingerprinting the state it shows, which it does before it prints
+    /// it (`StatePrinter.printInvariantViolationStateTraceState`), so it prints neither this
+    /// row nor a later one
+    pub fn unshown(self, raised: RaisedKind) -> DisplayEnd<'r, B> {
+        let d = self.display;
+        DisplayEnd::Unshown(
+            PrintedPrefix {
+                rows: d.rows,
+                builds: d.builds,
+                trace: d.trace,
+                brand: PhantomData,
+            },
+            UnshownRow {
+                state: self.request.state,
+                raised,
+            },
+        )
+    }
 }
 
 impl<'r, B: RowSink> PendingRaw<'r, B> {
+    /// The printer threw as it showed the state, whose row for a report is `row`
+    pub fn threw(mut self, row: B::Row) -> Display<'r, B> {
+        self.display.threw = Some(0);
+        self.shown(row)
+    }
+
     /// The engine printed the initial state raw as `row`
     pub fn shown(mut self, row: B::Row) -> Display<'r, B> {
         self.display.rows.push(row);
@@ -1078,7 +1136,8 @@ pub struct Printed<'r, B> {
     brand: Brand<'r>,
 }
 
-/// The rows the printer showed before a failure ended the printing
+/// The rows the printer showed before a failure ended the printing. Where it threw on a row,
+/// that row and those of the states after it follow, which TLC does not print
 pub struct PrintedPrefix<'r, B> {
     rows: B,
     builds: Builds,
@@ -1086,23 +1145,36 @@ pub struct PrintedPrefix<'r, B> {
     brand: Brand<'r>,
 }
 
-/// A recovery failure that ended TLC's printing of the trace, which TLC reports as an
-/// exception and goes on from to the worker's walk
+/// A failure that ended TLC's printing of the trace, which TLC reports as an exception and
+/// goes on from to the worker's walk
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct PrinterFailure {
-    op: RecoveryOp,
-    kind: RecoveryFailureKind,
+pub enum PrinterFailure {
+    /// The recovery `op` failed as `kind`
+    Recovery {
+        op: RecoveryOp,
+        kind: RecoveryFailureKind,
+    },
+    /// Java threw as it wrote the state at `state`, which the trace still holds
+    Row { state: usize },
 }
 
-impl PrinterFailure {
-    /// The recovery that failed
-    pub const fn op(&self) -> RecoveryOp {
-        self.op
+/// The state whose row ended TLC's printing of the trace, and the error that did, which TLC
+/// reports as an exception and goes on from to the worker's walk
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct UnshownRow {
+    state: usize,
+    raised: RaisedKind,
+}
+
+impl UnshownRow {
+    /// The index of the first state TLC prints no row for
+    pub const fn state(&self) -> usize {
+        self.state
     }
 
-    /// How it failed
-    pub const fn kind(&self) -> RecoveryFailureKind {
-        self.kind
+    /// What fingerprinting it raised
+    pub const fn raised(&self) -> RaisedKind {
+        self.raised
     }
 }
 
@@ -1123,8 +1195,10 @@ impl ExitFailure {
 pub enum DisplayEnd<'r, B> {
     /// Every state shown
     Complete(Printed<'r, B>),
-    /// A recovery failure ended the printing after these rows
+    /// A failure ended the printing after these rows
     Interrupted(PrintedPrefix<'r, B>, PrinterFailure),
+    /// A state TLC could not fingerprint ended the printing after these rows
+    Unshown(PrintedPrefix<'r, B>, UnshownRow),
     /// TLC exited in the recovery
     Exited(ExitFailure),
 }
@@ -1134,13 +1208,23 @@ impl<'r, B> DisplayEnd<'r, B> {
     /// which the worker decides from how the printer's recovery ended, where the failure's
     /// worker builds a counterexample at all
     pub fn into_witness(self, plan: WitnessPlan) -> (Option<B>, Witness<'r>) {
-        let start = |trace, builds| match builds {
-            Builds::Counterexample => Witness::start(trace, plan),
+        let start = |trace, builds, last| match builds {
+            Builds::Counterexample => Witness::start(trace, plan, last),
             Builds::Nothing => Witness::NotScheduled(WitnessEnd::NotScheduled),
         };
         match self {
-            DisplayEnd::Complete(p) => (Some(p.rows), start(p.trace, p.builds)),
-            DisplayEnd::Interrupted(p, _) => (Some(p.rows), start(p.trace, p.builds)),
+            DisplayEnd::Complete(p) => (Some(p.rows), start(p.trace, p.builds, true)),
+            DisplayEnd::Interrupted(p, failure) => {
+                let last = match failure {
+                    PrinterFailure::Recovery { .. } => false,
+                    PrinterFailure::Row { state } => state + 1 == p.trace.states,
+                };
+                (Some(p.rows), start(p.trace, p.builds, last))
+            }
+            DisplayEnd::Unshown(p, row) => {
+                let last = row.state + 1 == p.trace.states;
+                (Some(p.rows), start(p.trace, p.builds, last))
+            }
             DisplayEnd::Exited(_) => (None, Witness::NotScheduled(WitnessEnd::NotScheduled)),
         }
     }
@@ -1309,6 +1393,17 @@ impl<'r, B: RowSink> PendingLassoShow<'r, B> {
 }
 
 impl<'r, B: RowSink> PendingLassoName<'r, B> {
+    /// The rows the printer writes once it named the property
+    pub const fn rows(&self) -> &B {
+        &self.display.rows
+    }
+
+    /// Java threw as the printer wrote one of the rows. The liveness checker has no handler
+    /// that goes on from it, so TLC neither recovers the closing step nor checks anything after
+    pub fn threw(self) -> (B, WitnessEnd<'r, NoValues>) {
+        (self.display.rows, WitnessEnd::NotScheduled)
+    }
+
     /// Whether the trace is a safety-temporal violation's, whose naming TLC's liveness
     /// checker runs over a finite trace rather than a lasso
     pub const fn safety_prefix(&self) -> bool {
@@ -1347,7 +1442,8 @@ pub enum Witness<'r> {
 }
 
 impl<'r> Witness<'r> {
-    fn start(trace: FiniteTrace, plan: WitnessPlan) -> Self {
+    /// `last` is whether the printer came to show the trace's last state
+    fn start(trace: FiniteTrace, plan: WitnessPlan, last: bool) -> Self {
         match plan {
             WitnessPlan::Walk {
                 walk,
@@ -1358,6 +1454,7 @@ impl<'r> Witness<'r> {
                 walk,
                 alias,
                 postconditions,
+                last,
                 brand: PhantomData,
             }),
             WitnessPlan::None => Witness::NotScheduled(WitnessEnd::NotScheduled),
@@ -1371,6 +1468,7 @@ pub struct PendingWalk<'r> {
     walk: CounterexampleRecovery,
     alias: bool,
     postconditions: bool,
+    last: bool,
     brand: Brand<'r>,
 }
 
@@ -1391,6 +1489,20 @@ impl<'r> PendingWalk<'r> {
     /// The trace the walk recovers
     pub const fn trace(&self) -> FiniteTrace {
         self.trace
+    }
+
+    /// The state whose fingerprint TLC reads before its worker recovers anything, where that is
+    /// one the search did not keep. `ConcurrentTLCTrace.getTrace` seeds its random draws anew
+    /// from the thread's current state, which the printer's last ALIAS left at the pruned
+    /// successor. The worker calls it only for an expanded state that is not initial. Where
+    /// the fingerprint fails, so does the walk ([`Self::failed`])
+    pub const fn seed(&self) -> Option<usize> {
+        match self.trace.end {
+            FiniteEnd::Pruned if self.alias && self.last && self.trace.expanded() > 0 => {
+                self.trace.successor()
+            }
+            FiniteEnd::Pruned | FiniteEnd::Stored | FiniteEnd::Expanded => None,
+        }
     }
 
     /// The walk recovered every state, as the search found them; the witness ALIAS follows
@@ -1524,6 +1636,24 @@ impl WorkerWalkFailure {
 /// A sink for a counterexample of raw states, which holds no values of its own
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NoValues;
+
+impl<'r> WitnessEnd<'r, NoValues> {
+    /// The same end whose counterexample holds `values`, where the printer's own ALIAS rows
+    /// are what it records
+    pub fn holding<C>(self, values: C) -> WitnessEnd<'r, C> {
+        match self {
+            Self::Ready(ce) => WitnessEnd::Ready(Counterexample {
+                kind: ce.kind,
+                values,
+                postconditions: ce.postconditions,
+                executor: ce.executor,
+                brand: PhantomData,
+            }),
+            Self::Failed(f) => WitnessEnd::Failed(f),
+            Self::NotScheduled => WitnessEnd::NotScheduled,
+        }
+    }
+}
 
 impl RowSink for NoValues {
     type Row = core::convert::Infallible;
@@ -1787,6 +1917,9 @@ pub enum OutputEvent<P> {
     Row,
     /// The printer stopped on the error it prints there, before the worker's walk
     Interrupted,
+    /// The printer threw on the next state. TLC prints neither it nor any after it, whose rows
+    /// follow for a report that shows them
+    Threw,
     /// TLC began its post-search checks: what prints after this the checks print
     Checking,
     /// One check ended
@@ -1887,6 +2020,16 @@ pub enum CheckKind {
     Possible,
     /// The cfg's or a `-postCondition`
     Postcondition,
+}
+
+impl CheckKind {
+    /// What the cfg calls it
+    pub fn section(self) -> &'static str {
+        match self {
+            Self::Possible => "_POSSIBLE",
+            Self::TraceDump | Self::Postcondition => "POSTCONDITION",
+        }
+    }
 }
 
 /// How one POSTCONDITION evaluated
@@ -2078,7 +2221,9 @@ mod tests {
                             .expect("a modeled failure")
                         {
                             DisplayEnd::Interrupted(p, _) => return (ops, p.rows),
-                            DisplayEnd::Complete(_) | DisplayEnd::Exited(_) => {
+                            DisplayEnd::Complete(_)
+                            | DisplayEnd::Unshown(..)
+                            | DisplayEnd::Exited(_) => {
                                 panic!("an interrupted printer")
                             }
                         }
@@ -2148,6 +2293,118 @@ mod tests {
         assert_eq!(rows.0.len(), 1);
     }
 
+    /// A state the printer throws on ends the recoveries, while the states after it still get
+    /// rows, marked as ones TLC does not print, and the trace ends at that state
+    #[test]
+    fn a_thrown_row_ends_the_recoveries_and_keeps_the_rows() {
+        for (throws_at, ops) in [
+            (0, &["R1", "S0!", "S1", "S2"][..]),
+            (1, &["R1", "S0", "S1!", "S2"]),
+            (2, &["R1", "S0", "S1", "R2", "S2!"]),
+        ] {
+            let three = FiniteTrace::new(3, FiniteEnd::Expanded).unwrap();
+            let mut d = WorkerFailure::new(three).display(Rows::default());
+            let mut seen = Vec::new();
+            let end = loop {
+                match d.next() {
+                    DisplayNext::Recover(r) => {
+                        seen.push(std::format!("R{}", r.op().last()));
+                        d = r.recovered();
+                    }
+                    DisplayNext::Show(s) => {
+                        let (k, paired) = (s.request().state(), s.request().paired());
+                        assert_eq!(s.printed(), k <= throws_at);
+                        seen.push(std::format!(
+                            "S{k}{}",
+                            if k == throws_at { "!" } else { "" }
+                        ));
+                        d = match k == throws_at {
+                            true => s.threw((k, paired, None)),
+                            false => s.shown((k, paired, None)),
+                        };
+                    }
+                    DisplayNext::Raw(_) => panic!("three states"),
+                    DisplayNext::Done(end) => break end,
+                }
+            };
+            assert_eq!(seen, ops);
+            let DisplayEnd::Interrupted(rows, failure) = end else {
+                panic!("a printer that threw")
+            };
+            assert_eq!(rows.rows.0.len(), 3);
+            assert_eq!(failure, PrinterFailure::Row { state: throws_at });
+        }
+    }
+
+    /// Prints `trace` up to state `at`, which TLC cannot fingerprint, and starts the worker
+    fn unshown(trace: FiniteTrace, at: usize, plan: WitnessPlan) -> (usize, Witness<'static>) {
+        let mut d = WorkerFailure::new(trace).display(Rows::default());
+        loop {
+            d = match d.next() {
+                DisplayNext::Recover(r) => r.recovered(),
+                DisplayNext::Show(s) if s.request().state() == at => {
+                    let end = s.unshown(crate::RaisedKind::Core);
+                    let DisplayEnd::Unshown(_, row) = &end else {
+                        panic!("an unshown row")
+                    };
+                    assert_eq!((row.state(), row.raised()), (at, crate::RaisedKind::Core));
+                    let (rows, witness) = end.into_witness(plan);
+                    return (rows.expect("the rows before it").0.len(), witness);
+                }
+                DisplayNext::Show(s) => {
+                    let q = s.request();
+                    s.shown((q.state(), q.paired(), None))
+                }
+                DisplayNext::Raw(_) | DisplayNext::Done(_) => panic!("state {at} first"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_state_with_no_fingerprint_ends_the_rows_but_not_the_worker() {
+        let plan = |alias| WitnessPlan::Walk {
+            walk: CounterexampleRecovery::KeptSuccessor,
+            alias,
+            postconditions: true,
+        };
+        let pruned = FiniteTrace::new(5, FiniteEnd::Pruned).unwrap();
+        for at in 0..5 {
+            for alias in [false, true] {
+                let (rows, witness) = unshown(pruned, at, plan(alias));
+                assert_eq!(rows, at);
+                let Witness::Walk(walk) = witness else {
+                    panic!("the worker walks the trace")
+                };
+                // only an ALIAS of the last state leaves the thread at the pruned successor
+                let seed = (alias && at == 4).then_some(4);
+                assert_eq!(walk.seed(), seed, "state {at}, ALIAS {alias}");
+            }
+        }
+        let (rows, witness) = unshown(pruned, 4, WitnessPlan::None);
+        assert_eq!(rows, 4);
+        assert!(matches!(witness, Witness::NotScheduled(_)));
+    }
+
+    #[test]
+    fn the_worker_seeds_from_a_pruned_successor_of_a_later_state_only() {
+        let plan = WitnessPlan::Walk {
+            walk: CounterexampleRecovery::KeptSuccessor,
+            alias: true,
+            postconditions: true,
+        };
+        for (states, end, seed) in [
+            (3, FiniteEnd::Pruned, Some(2)),
+            (2, FiniteEnd::Pruned, None),
+            (3, FiniteEnd::Stored, None),
+        ] {
+            let trace = FiniteTrace::new(states, end).unwrap();
+            let Witness::Walk(walk) = unshown(trace, states - 1, plan).1 else {
+                panic!("the worker walks the trace")
+            };
+            assert_eq!(walk.seed(), seed, "{states} states ending {end:?}");
+        }
+    }
+
     #[test]
     fn a_missing_transition_exits_with_no_witness() {
         let two = FiniteTrace::new(3, FiniteEnd::Stored).unwrap();
@@ -2179,6 +2436,7 @@ mod tests {
             walk: CounterexampleRecovery::KeptSuccessor,
             alias: true,
             postconditions: true,
+            last: true,
             brand: PhantomData,
         };
         let WalkEnd::Aliases(mut a) = walk.recovered(Rows::default()) else {
@@ -2403,6 +2661,7 @@ mod tests {
             walk: CounterexampleRecovery::KeptSuccessor,
             alias: false,
             postconditions: true,
+            last: true,
             brand: PhantomData,
         };
         let WalkEnd::Done(WitnessEnd::Ready(cx)) = walk.recovered(NoValues) else {
@@ -2453,6 +2712,7 @@ mod tests {
             walk: CounterexampleRecovery::KeptSuccessor,
             alias: true,
             postconditions: true,
+            last: true,
             brand: PhantomData,
         };
         let WalkEnd::Aliases(aliases) = witness_walk.recovered(Rows::default()) else {

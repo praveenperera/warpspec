@@ -15,67 +15,19 @@
 
 use std::fmt;
 
+use warpspec_abi::MAX_WORDS;
 use warpspec_lir::budget::{BudgetExceeded, NODE_LIMIT};
 use warpspec_lir::meta::ChecksRefusal;
 use warpspec_sema::hir::{ExprId, OpId, VarId};
+use warpspec_sema::startup::Definition;
 use warpspec_value::canon::AdmissionError;
 use warpspec_value::error::ResourceStop;
 
 pub use warpspec_abi::TrapReason;
 
 use super::core_ir::{CoreVal, FaultSiteId};
-use super::options::{GenerationLimit, LimitSource};
-
-/// A proved storage need beyond the room the caller permitted
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum EncodingLimit {
-    /// Bits needed for a state integer
-    Integer {
-        bits: u32,
-        available: u32,
-        source: LimitSource,
-    },
-    /// Entries needed for a state sequence
-    Sequence {
-        len: u32,
-        available: u32,
-        source: LimitSource,
-    },
-    /// Members needed by a kept set
-    Set {
-        len: u32,
-        available: u32,
-        source: LimitSource,
-    },
-}
-
-impl EncodingLimit {
-    pub fn source(&self) -> LimitSource {
-        match self {
-            Self::Integer { source, .. }
-            | Self::Sequence { source, .. }
-            | Self::Set { source, .. } => *source,
-        }
-    }
-}
-
-impl fmt::Display for EncodingLimit {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Integer {
-                bits, available, ..
-            } => {
-                write!(f, "needs {bits} integer bits, has {available}")
-            }
-            Self::Set { len, available, .. } => {
-                write!(f, "needs {len} set members, has {available}")
-            }
-            Self::Sequence { len, available, .. } => {
-                write!(f, "needs {len} sequence entries, has {available}")
-            }
-        }
-    }
-}
+use super::decline::DeclineRule;
+use super::options::GenerationLimit;
 
 /// The resource measured against a generation limit
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,10 +56,6 @@ pub enum DeclineReason {
     InitialEvaluation,
     /// A mathematical integer exceeds the canonical representation
     IntegerWidth,
-    /// A state check needs an arithmetic diagnostic absent from the invariant code
-    StateArithmetic,
-    /// A named slot exceeds its fixed width before the search starts
-    Encoding { name: String, limit: EncodingLimit },
     /// Behavior depends on TLC Java class, insertion order, normalization history, or lazy
     /// caching (Class C)
     IdentitySensitive {
@@ -122,11 +70,16 @@ pub enum DeclineReason {
     /// compiled runtime
     UnsupportedEffect { op: Option<OpId>, why: String },
     /// A recursive operator cycle cannot be compiled cleanly within static or loop bounds
-    UnboundedRecursion { scc: Vec<OpId>, why: String },
+    UnboundedRecursion {
+        operator: Option<Definition>,
+        why: String,
+    },
     /// The device cannot resolve a handle held by this state variable or temporary
     InternedHandle { variable: Option<(VarId, String)> },
     /// State or field encoding exceeds checked bit-width or word limits
     LayoutLimit { var: Option<VarId>, why: String },
+    /// The packed state takes more words than a search holds
+    StateWidth { words: u64 },
     /// A limit of the engine, not of TLC, stopped evaluation at compile time, such as a value
     /// larger than the canonical store builds: the stop's own cause, never a TLC error
     ResourceLimit {
@@ -141,7 +94,7 @@ pub enum DeclineReason {
         limit: u64,
     },
     /// A valid TLA+ construct not yet lowered by the compiled pipeline
-    UnsupportedFeature { why: String },
+    UnsupportedFeature { rule: DeclineRule, why: String },
     /// A GPU's liveness pass cannot make the temporal checks of a module the CPU searches run
     DeviceLiveness(ChecksRefusal),
     /// A temporal PROPERTY under both a VIEW and a SYMMETRY, which no compiled search checks,
@@ -151,6 +104,29 @@ pub enum DeclineReason {
 }
 
 impl DeclineReason {
+    /// The [`DeclineRule`] of an unsupported feature, which every other reason's own variant
+    /// stands in for
+    pub fn decline_rule(&self) -> Option<DeclineRule> {
+        match self {
+            Self::UnsupportedFeature { rule, .. } => Some(*rule),
+            Self::Expansion(_)
+            | Self::Budget { .. }
+            | Self::InitialEvaluation
+            | Self::IntegerWidth
+            | Self::IdentitySensitive { .. }
+            | Self::StartupAdmission { .. }
+            | Self::UnsupportedEffect { .. }
+            | Self::UnboundedRecursion { .. }
+            | Self::InternedHandle { .. }
+            | Self::LayoutLimit { .. }
+            | Self::StateWidth { .. }
+            | Self::ResourceLimit { .. }
+            | Self::UnboundedSet { .. }
+            | Self::DeviceLiveness(_)
+            | Self::UncompiledTemporal { .. } => None,
+        }
+    }
+
     /// The source expression the decline is about, where it names one
     pub fn expr(&self) -> Option<ExprId> {
         match self {
@@ -161,13 +137,12 @@ impl DeclineReason {
             | Self::Budget { .. }
             | Self::InitialEvaluation
             | Self::IntegerWidth
-            | Self::StateArithmetic
-            | Self::Encoding { .. }
             | Self::StartupAdmission { .. }
             | Self::UnsupportedEffect { .. }
             | Self::UnboundedRecursion { .. }
             | Self::InternedHandle { .. }
             | Self::LayoutLimit { .. }
+            | Self::StateWidth { .. }
             | Self::UnsupportedFeature { .. }
             | Self::DeviceLiveness(_)
             | Self::UncompiledTemporal { .. } => None,
@@ -197,19 +172,22 @@ impl fmt::Display for DeclineReason {
                 write!(f, "{what}: {size} exceeds the limit of {}", limit.ceiling())
             }
             Self::InitialEvaluation => f.write_str("Init fails before the first state"),
-            Self::StateArithmetic => {
-                f.write_str("an arithmetic fault in a state check needs interpreter evidence")
-            }
             Self::IntegerWidth => {
                 f.write_str("integer outside the compiled signed 32-bit representation")
             }
-            Self::Encoding { name, limit } => write!(f, "encoding overflow: {name} {limit}"),
             Self::IdentitySensitive { why, .. } => write!(f, "identity-sensitive: {why}"),
             Self::StartupAdmission { slot, err } => {
                 write!(f, "startup {slot} is not canonical: {err}")
             }
             Self::UnsupportedEffect { why, .. } => write!(f, "unsupported effect: {why}"),
-            Self::UnboundedRecursion { why, .. } => write!(f, "unbounded recursion: {why}"),
+            Self::UnboundedRecursion {
+                operator: Some(operator),
+                why,
+            } => write!(f, "unbounded recursion in {operator}: {why}"),
+            Self::UnboundedRecursion {
+                operator: None,
+                why,
+            } => write!(f, "unbounded recursion: {why}"),
             Self::InternedHandle { variable } => match variable {
                 Some((_, name)) => write!(
                     f,
@@ -218,6 +196,10 @@ impl fmt::Display for DeclineReason {
                 None => f.write_str("a temporary needs the CPU's interned-value arena"),
             },
             Self::LayoutLimit { why, .. } => write!(f, "layout limit: {why}"),
+            Self::StateWidth { words } => write!(
+                f,
+                "layout limit: a state of {words} words, past the {MAX_WORDS} a search holds"
+            ),
             Self::ResourceLimit { stop, .. } => write!(f, "resource limit: {stop}"),
             Self::UnboundedSet {
                 entries: Some(n),
@@ -233,7 +215,7 @@ impl fmt::Display for DeclineReason {
                     "set size: no bound proves a set build stays within TLC's limit of {limit}"
                 )
             }
-            Self::UnsupportedFeature { why } => write!(f, "unsupported feature: {why}"),
+            Self::UnsupportedFeature { why, .. } => write!(f, "unsupported feature: {why}"),
             Self::DeviceLiveness(refusal) => write!(f, "{refusal}"),
             Self::UncompiledTemporal { name } => write!(
                 f,
@@ -282,13 +264,12 @@ impl DeclineReason {
             DeclineReason::UnsupportedFeature { .. } => TrapReason::Unsupported,
             DeclineReason::ResourceLimit { .. }
             | DeclineReason::LayoutLimit { .. }
+            | DeclineReason::StateWidth { .. }
             | DeclineReason::IntegerWidth => TrapReason::Capacity,
             DeclineReason::UnboundedRecursion { .. } => TrapReason::RecursionDepth,
             DeclineReason::Expansion(_)
             | DeclineReason::Budget { .. }
             | DeclineReason::InitialEvaluation
-            | DeclineReason::StateArithmetic
-            | DeclineReason::Encoding { .. }
             | DeclineReason::StartupAdmission { .. }
             | DeclineReason::UnsupportedEffect { .. }
             | DeclineReason::InternedHandle { .. }
@@ -359,9 +340,10 @@ impl Decline {
                 expr,
                 why,
             },
-            TrapReason::Unsupported | TrapReason::UnsupportedBuiltin | TrapReason::SetCharge => {
-                DeclineReason::UnsupportedFeature { why }
-            }
+            TrapReason::Unsupported
+            | TrapReason::UnsupportedBuiltin
+            | TrapReason::CoupledSymmetry
+            | TrapReason::SetCharge => DeclineRule::CertainFailure.with_detail(why),
         };
         Self::path_at(trap, expr, reason)
     }
@@ -391,19 +373,18 @@ impl Decline {
             return Err(self);
         };
         let label = match self.reason {
-            DeclineReason::UnsupportedFeature { why }
+            DeclineReason::UnsupportedFeature { why, .. }
             | DeclineReason::LayoutLimit { why, .. }
             | DeclineReason::IdentitySensitive { why, .. } => why,
             reason @ (DeclineReason::Expansion(_)
             | DeclineReason::Budget { .. }
             | DeclineReason::InitialEvaluation
             | DeclineReason::IntegerWidth
-            | DeclineReason::StateArithmetic
-            | DeclineReason::Encoding { .. }
             | DeclineReason::StartupAdmission { .. }
             | DeclineReason::UnsupportedEffect { .. }
             | DeclineReason::UnboundedRecursion { .. }
             | DeclineReason::InternedHandle { .. }
+            | DeclineReason::StateWidth { .. }
             | DeclineReason::ResourceLimit { .. }
             | DeclineReason::UnboundedSet { .. }
             | DeclineReason::DeviceLiveness(_)
@@ -441,6 +422,7 @@ pub(super) fn order_sensitive(reason: TrapReason) -> bool {
     match reason {
         TrapReason::Unsupported
         | TrapReason::UnsupportedBuiltin
+        | TrapReason::CoupledSymmetry
         | TrapReason::SetOrder
         | TrapReason::MixedKinds => true,
         TrapReason::Capacity
@@ -578,9 +560,7 @@ mod tests {
 
     #[test]
     fn widening_to_the_check_keeps_the_first_cause() {
-        let cause = DeclineReason::UnsupportedFeature {
-            why: "first".into(),
-        };
+        let cause = DeclineRule::UnprovenOperation.with_detail("first");
         let decline = Decline::path(TrapReason::UnsupportedBuiltin, cause.clone());
         let whole = decline.for_whole_check();
         assert!(!whole.needs_order());

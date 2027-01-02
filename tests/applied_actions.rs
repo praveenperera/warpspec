@@ -37,7 +37,7 @@ fn applied_let_domain_defers_entries_but_an_ordinary_value_does_not() {
         ("Len(V)", 75),
     ] {
         std::fs::write(&spec, SPEC.replace("EXPR", expr)).unwrap();
-        for backend in [AUTO_COLD, "jit", "rustc", "interp"] {
+        for backend in crate::harness::active_backends(&[AUTO_COLD, "jit", "rustc", "interp"]) {
             let out = run(&[
                 "check",
                 spec.to_str().unwrap(),
@@ -72,7 +72,7 @@ fn check_compiled(source: &str, cfg: &str, expected: (u64, u64, u64)) {
     let spec = dir.path().join("Applied.tla");
     std::fs::write(&spec, source).unwrap();
     std::fs::write(spec.with_extension("cfg"), cfg).unwrap();
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let out = run(&[
             "check",
             spec.to_str().unwrap(),
@@ -156,7 +156,7 @@ TypeOK == y \in {0, 1}
         "INIT Init\nNEXT Next\nINVARIANT TypeOK\n",
     )
     .unwrap();
-    for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&[AUTO_COLD, "interp", "jit", "rustc"]) {
         let out = run(&[
             "check",
             spec.to_str().unwrap(),

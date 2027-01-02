@@ -1,0 +1,241 @@
+{
+  "case": {
+    "id": "CfgInvUndefined",
+    "spec": "specs/regress/CfgInvUndefined.tla",
+    "cfg": "CfgInvUndefined"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "CfgInvUndefined.cfg": "da21372b7221b39780acad428f054f03d44b0248929b15d569a1583c1995f232",
+    "CfgInvUndefined.tla": "b418f815c400b20ed28ed26f0965b3c8956c7fd0bc62320f694229c2d1329c14"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "stopped": {
+        "kind": "config",
+        "message": "the INVARIANT Inv named in the cfg is not defined in the spec"
+      }
+    },
+    "auto_cold": {
+      "stopped": {
+        "kind": "config",
+        "message": "The invariant Inv specified in the configuration file\nis not defined in the specification."
+      }
+    },
+    "auto_warm": {
+      "stopped": {
+        "kind": "config",
+        "message": "The invariant Inv specified in the configuration file\nis not defined in the specification."
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "config",
+        "message": "The invariant Inv specified in the configuration file\nis not defined in the specification."
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "config",
+        "message": "The invariant Inv specified in the configuration file\nis not defined in the specification."
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "config",
+        "message": "The invariant Inv specified in the configuration file\nis not defined in the specification."
+      }
+    },
+    "auto_fp128": {
+      "stopped": {
+        "kind": "config",
+        "message": "The invariant Inv specified in the configuration file\nis not defined in the specification."
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "config",
+        "message": "The invariant Inv specified in the configuration file\nis not defined in the specification."
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "config",
+        "message": "The invariant Inv specified in the configuration file\nis not defined in the specification."
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "config",
+        "message": "The invariant Inv specified in the configuration file\nis not defined in the specification."
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "config",
+        "message": "The invariant Inv specified in the configuration file\nis not defined in the specification."
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "config",
+        "message": "The invariant Inv specified in the configuration file\nis not defined in the specification."
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "config",
+        "message": "The invariant Inv specified in the configuration file\nis not defined in the specification."
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "config",
+        "message": "The invariant Inv specified in the configuration file\nis not defined in the specification."
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "config",
+        "message": "The invariant Inv specified in the configuration file\nis not defined in the specification."
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "config",
+        "message": "The invariant Inv specified in the configuration file\nis not defined in the specification."
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "config",
+        "message": "The invariant Inv specified in the configuration file\nis not defined in the specification."
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "config",
+        "message": "The invariant Inv specified in the configuration file\nis not defined in the specification."
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "config",
+        "message": "The invariant Inv specified in the configuration file\nis not defined in the specification."
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "config",
+        "message": "The invariant Inv specified in the configuration file\nis not defined in the specification."
+      }
+    },
+    "auto_simulate": {
+      "stopped": {
+        "kind": "config",
+        "message": "The invariant Inv specified in the configuration file\nis not defined in the specification."
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "config",
+        "message": "The invariant Inv specified in the configuration file\nis not defined in the specification."
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "config",
+        "message": "The invariant Inv specified in the configuration file\nis not defined in the specification."
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "config",
+        "message": "The invariant Inv specified in the configuration file\nis not defined in the specification."
+      }
+    }
+  }
+}

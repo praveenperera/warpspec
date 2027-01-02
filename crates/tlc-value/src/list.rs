@@ -25,6 +25,25 @@ pub trait Part {
     fn part_needs_fp(&self) -> bool {
         false
     }
+    /// Whether the part is itself a [`crate::Value::Misread`]
+    #[inline(always)]
+    fn part_misread(&self) -> bool {
+        false
+    }
+
+    /// Whether the part holds a [`crate::Value::Misread`] at some depth
+    #[inline(always)]
+    fn holds_part_misread(&self) -> bool {
+        false
+    }
+
+    /// Notes that the parts of `list` are looked into, where an answer may not rest on them
+    #[inline(always)]
+    fn look_into(_list: &List<Self>)
+    where
+        Self: Sized,
+    {
+    }
 }
 
 /// A shared, immutable list of parts: one allocation holding a header and the parts after
@@ -61,6 +80,8 @@ struct Header {
     needs_fp: Cell<Flag>,
     // a record literal made by the call-stack tool can be a key deep inside a function
     record_source: Cell<bool>,
+    /// Whether a part is or holds a [`crate::Value::Misread`]
+    misread: Cell<Misreads>,
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -68,6 +89,16 @@ const _: () = assert!(size_of::<Header>() == 32);
 
 /// A hash no list keeps, standing for one not yet computed.
 const UNKNOWN: u64 = 0;
+
+/// Where a list holds a [`crate::Value::Misread`]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Misreads {
+    None,
+    /// Inside a part, which notes a look itself
+    Within,
+    /// Among the parts
+    Direct,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Flag {
@@ -125,6 +156,7 @@ impl<T> List<T> {
                 model: Cell::new(Flag::Unknown),
                 needs_fp: Cell::new(Flag::Unknown),
                 record_source: Cell::new(false),
+                misread: Cell::new(Misreads::None),
             });
         }
         Some(ptr)
@@ -476,8 +508,31 @@ impl<T> List<T> {
     }
 
     /// The order TLC holds the parts in
+    #[inline]
     pub(crate) fn order(&self) -> &crate::order::Order {
         self.header().order.get()
+    }
+
+    /// Whether a part is a [`crate::Value::Misread`] itself, as [`Self::mark_misread`] said
+    #[inline]
+    pub(crate) fn holds_misread(&self) -> bool {
+        self.header().misread.get() == Misreads::Direct
+    }
+
+    /// Notes that a part is a [`crate::Value::Misread`]
+    pub(crate) fn mark_misread(&self) {
+        self.header().misread.set(Misreads::Direct);
+    }
+
+    /// Whether a part is or holds a [`crate::Value::Misread`]
+    #[inline]
+    pub(crate) fn holds_misread_within(&self) -> bool {
+        self.header().misread.get() != Misreads::None
+    }
+
+    /// Notes that a part holds a [`crate::Value::Misread`] and none is one
+    pub(crate) fn mark_misread_within(&self) {
+        self.header().misread.set(Misreads::Within);
     }
 
     /// This freshly built list, held in `order`

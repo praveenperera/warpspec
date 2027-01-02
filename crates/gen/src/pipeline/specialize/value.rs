@@ -21,6 +21,7 @@ mod names;
 mod quantify;
 mod update;
 
+use crate::pipeline::DeclineRule;
 use names::Entered;
 use warpspec_abi::FaultCause;
 use warpspec_sema::builtin::Replay;
@@ -57,9 +58,6 @@ pub(super) enum Demand {
     Assignment,
     /// A Boolean, TLC's error for any other value, named as the use the text says
     Truth(&'static str),
-    /// A Boolean invariant, where a non-boolean result declines or traps because the packed
-    /// invariant error bit cannot claim `NotBoolean` during replay
-    Invariant,
     /// IsInjective distinguishes a record set from its enumerated value.
     Injectivity(ExprId),
 }
@@ -73,15 +71,13 @@ impl Demand {
             (Self::Assignment | Self::Injectivity(_), _)
             | (_, Self::Assignment | Self::Injectivity(_)) => false,
             // a dominating evaluation already produced the value and raised any errors
-            (
-                Self::Value | Self::Fingerprint | Self::Truth(_) | Self::Invariant,
-                Self::Value | Self::Fingerprint,
-            ) => true,
+            (Self::Value | Self::Fingerprint | Self::Truth(_), Self::Value | Self::Fingerprint) => {
+                true
+            }
             // once proven boolean on every reachable path, caller diagnostic text cannot fire
-            (
-                Self::Value | Self::Fingerprint | Self::Truth(_) | Self::Invariant,
-                Self::Truth(_) | Self::Invariant,
-            ) => self == needed || sorts::of(val) == Sort::Bool,
+            (Self::Value | Self::Fingerprint | Self::Truth(_), Self::Truth(_)) => {
+                self == needed || sorts::of(val) == Sort::Bool
+            }
         }
     }
 
@@ -89,11 +85,7 @@ impl Demand {
     fn part(self) -> Self {
         match self {
             Self::Fingerprint => Self::Fingerprint,
-            Self::Value
-            | Self::Assignment
-            | Self::Truth(_)
-            | Self::Invariant
-            | Self::Injectivity(_) => Self::Value,
+            Self::Value | Self::Assignment | Self::Truth(_) | Self::Injectivity(_) => Self::Value,
         }
     }
 }
@@ -115,15 +107,6 @@ impl<'a> Spec<'a> {
         // no set a test builds outlives it
         let entries = self.entries;
         let v = self.value_by(e, env, st, Demand::Truth(what));
-        self.entries = entries;
-        v
-    }
-
-    /// Specializes an invariant body as a Boolean, declining or trapping non-boolean values
-    /// because the compiled invariant error bit cannot claim `NotBoolean` during replay
-    pub(super) fn invariant_truth(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<CoreVal> {
-        let entries = self.entries;
-        let v = self.value_by(e, env, st, Demand::Invariant);
         self.entries = entries;
         v
     }
@@ -161,7 +144,10 @@ impl<'a> Spec<'a> {
             )
             && !self.enumerates_distinct(st, e, env)
         {
-            return unsupported("a lazy set that may repeat members inside an assignment value");
+            return unsupported(
+                DeclineRule::LazyValue,
+                "a lazy set that may repeat members inside an assignment value",
+            );
         }
         match Entered::of(e, st) {
             Some(entered) => self.entered_value(entered, e, env, st, d),
@@ -213,7 +199,9 @@ impl<'a> Spec<'a> {
             ExprKind::Lit(literal) => self.literal(literal),
             ExprKind::Const(c) => self.constant(*c),
             ExprKind::EvalError(msg) => self.fail(FaultCause::EvalError, msg.to_string(), id),
-            ExprKind::Unsupported(why) => unsupported(why.to_string()),
+            ExprKind::Unsupported(why) => {
+                unsupported(DeclineRule::UnsupportedSyntax, why.to_string())
+            }
             ExprKind::Var(v) => self.read_var(*v, st, e),
             ExprKind::Primed(v) => self.read_primed(*v, st, e),
             ExprKind::And(xs) => self.junction(true, xs, env, st),
@@ -244,7 +232,10 @@ impl<'a> Spec<'a> {
             ExprKind::Lambda(_)
             | ExprKind::OpRef(_)
             | ExprKind::Compose(..)
-            | ExprKind::Temporal(..) => unsupported("an action-level or temporal form as a value"),
+            | ExprKind::Temporal(..) => unsupported(
+                DeclineRule::UnsupportedActionEntry,
+                "an action-level or temporal form as a value",
+            ),
         };
         self.demanded(made?.into(), d, id)
     }
@@ -350,7 +341,10 @@ impl<'a> Spec<'a> {
         match self.input.startup.cfg.get(c.index()) {
             Some(Ok(v)) => Ok(CoreVal::Static(v.clone())),
             Some(Err(err)) => Err(admission(self.input.program.const_name(c).into(), err)),
-            None => unsupported("a constant startup did not compute"),
+            None => unsupported(
+                DeclineRule::RuntimeOperand,
+                "a constant startup did not compute",
+            ),
         }
     }
 
@@ -367,7 +361,6 @@ impl<'a> Spec<'a> {
         match d {
             Demand::Value | Demand::Fingerprint | Demand::Assignment => Ok(v),
             Demand::Truth(what) => self.boolean(v, what, id),
-            Demand::Invariant => self.invariant_boolean(v, id),
             Demand::Injectivity(call) => self.is_injective(v, Some(call)),
         }
     }

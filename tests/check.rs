@@ -87,11 +87,14 @@ fn spill_to_files_keeps_tlc_counts() {
 fn fan_fill_spill_to_files_keeps_tlc_counts() {
     // TLC generates 1,024 initial states, then 300 successors per root and one self-loop per leaf
     let dir = tempfile::tempdir().unwrap();
-    for (cpu, table) in [
-        ("jit", &["--compact", "1024"][..]),
-        ("rustc", &["--fp128"]),
-        ("jit", &["--no-dense-bitmap"]),
-    ] {
+    for (cpu, table) in harness::active_rows(
+        [
+            ("jit", &["--compact", "1024"][..]),
+            ("rustc", &["--fp128"]),
+            ("jit", &["--no-dense-bitmap"]),
+        ],
+        |row| row.0,
+    ) {
         let args = [
             "check",
             "tests/specs/FanFill.tla",
@@ -352,7 +355,7 @@ fn declined_then_answered_with(
         let v = json(&out);
         (out, v)
     };
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let (out, v) = check(backend);
         assert_stopped(&format!("{args:?} {backend}"), &out, &v, why);
         assert_eq!(v["prints"], serde_json::json!([]), "{backend}: {v}");
@@ -422,7 +425,7 @@ fn symmetry_copies_of_visited_states_pass_unchecked_after_a_spill() {
         short.to_str().expect("utf-8"),
         long.to_str().expect("utf-8"),
     );
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         for threads in ["1", "4"] {
             // --auto-ram spills into the temporary directory
             let dir = spill_dir(&format!("symwrap-spill-{backend}-{threads}"));
@@ -572,7 +575,7 @@ fn a_printing_model_is_never_spilled_out_of_order() {
 #[test]
 fn check_auto_ram_reaches_the_cpu_search_and_skips_tier0() {
     // `--auto-ram` configures the compiled CPU search's budget (never silently bypassed by tier 0)
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let out = run(&[
             "check",
             "specs/regress/ViewHistory.tla",
@@ -645,7 +648,7 @@ Inv == x < 500
     )
     .unwrap();
     let spill = dir.path().join("spill");
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let out = run(&[
             "check",
             spec.to_str().unwrap(),
@@ -715,7 +718,7 @@ fn a_register_writers_successor_is_checked_as_next_generates_it() {
 fn inits_later_error_stops_the_check() {
     // Init's x = 0 passes Inv, then its second branch divides by zero, where TLC stops (exit
     // 75): a compiled search keeps the states Init made and must not expand Next from them
-    for backend in ["interp", "auto", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", "auto", "jit", "rustc"]) {
         let spec = "tests/specs/tlc/InitFaultPasses.tla";
         let out = run(&["check", spec, "--cpu", "--cpu-backend", backend, "--json"]);
         let v = json(&out);
@@ -728,7 +731,7 @@ fn inits_later_error_stops_the_check() {
 #[test]
 fn symmetry_keeps_inits_first_state_of_an_orbit_on_any_thread_count() {
     // Init lists x = a first in each orbit, and only x = b has a second successor
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         for threads in ["1", "8"] {
             for table in [&[][..], &["--slots", "4096"][..]] {
                 let mut args = vec![
@@ -758,7 +761,7 @@ fn a_full_level_table_checks_only_new_successors() {
     // copy of Init's state that breaks Inv, and a visited state stands for it, so the copy takes
     // no room and is never checked
     let dir = spill_dir("symfan-spill");
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         for slots in ["64", "1"] {
             let out = run(&[
                 "check",
@@ -792,7 +795,7 @@ fn a_failing_spill_level_never_checks_a_copy_of_a_state_it_reached() {
     // depth 1 breaks Second first and then reaches more states than its table holds, the last a
     // SYMMETRY copy of one far back that breaks First; TLC drops the copy and reports Second
     let dir = spill_dir("withheldcopy-spill");
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         for threads in ["1", "4"] {
             let out = run(&[
                 "check",
@@ -836,8 +839,10 @@ fn a_full_table_hands_a_step_property_to_the_liveness_pass() {
     // two slots hold fewer states than the three the spec has. A search that checks a step
     // PROPERTY is not bounded by --slots on any CPU backend, nor on tier 0, and one that
     // checks only an invariant is
-    let backends = ["auto", "jit", "rustc", "interp"].map(Some);
-    for backend in backends.into_iter().chain([None]) {
+    let backends = harness::active_backends(&["auto", "jit", "rustc", "interp"])
+        .into_iter()
+        .map(Some);
+    for backend in backends.chain([None]) {
         let label = backend.unwrap_or("tier0");
         let check = |cfg: &str| {
             let mut args = vec![
@@ -949,7 +954,8 @@ struct OrbitCase {
 
 /// The flags that keep one state's five successors from fitting the CPU's compact search
 const CPU_TIGHT: &[&str] = &["--slots", "4"];
-/// The same for the GPU's: the states Metal's candidate buffer holds, or CUDA's level table
+/// The same for the GPU's: the states Metal's candidate buffer holds, or CUDA's level table and,
+/// under SYMMETRY, its candidate buffer
 #[cfg(all(target_os = "macos", feature = "metal"))]
 const GPU_TIGHT: Option<u64> = Some(2);
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
@@ -977,14 +983,43 @@ fn compact_and_spill_check_invariants_only_on_new_orbits() {
 
 /// `compact_and_spill_check_invariants_only_on_new_orbits` on the rustc runner
 #[test]
-fn compact_and_spill_check_invariants_only_on_new_orbits_with_rustc() {
-    cpu_orbit_checks("rustc");
+fn compact_and_spill_check_invariants_only_on_new_orbits_on_rustc() {
+    for backend in harness::active_backends(&["rustc"]) {
+        cpu_orbit_checks(backend);
+    }
 }
 
-/// `compact_and_spill_check_invariants_only_on_new_orbits` on CUDA's direct PTX and NVRTC,
-/// where a device runs them. Metal's is in `metal::`
+/// Nothing in the orbit cases keeps their compact and spill searches off a GPU, and saying so
+/// needs no device and writes nothing
+#[test]
+fn compact_and_spill_of_orbits_are_eligible_on_a_gpu() {
+    let dir = spill_dir("compact-sym-defer-eligible");
+    for c in &orbit_cases() {
+        for size in [ORBIT_COMPACT, &orbit_spill(&dir)] {
+            let out = run(&[
+                &["check", c.spec, c.cfg, "--gpu-report", "--json"][..],
+                size,
+            ]
+            .concat());
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(0), "{} {size:?}: {v}", c.cfg);
+            assert_eq!(v["eligible"], true, "{} {size:?}: {v}", c.cfg);
+            assert_eq!(
+                v["blockers"],
+                serde_json::json!([]),
+                "{} {size:?}: {v}",
+                c.cfg
+            );
+        }
+    }
+    assert_eq!(std::fs::read_dir(&dir).expect("spill dir").count(), 0);
+}
+
+/// `compact_and_spill_check_invariants_only_on_new_orbits` on CUDA's direct PTX and NVRTC.
+/// Metal's is in `metal::`
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
 #[test]
+#[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
 fn compact_and_spill_on_cuda_check_invariants_only_on_new_orbits() {
     gpu_orbit_checks();
 }
@@ -1113,48 +1148,10 @@ fn cpu_orbit_checks(backend: &str) {
     }
 }
 
-/// Asserts that `--gpu` refuses the check `args` because `flag` needs a CPU search, naming the
-/// flag, before any device runs, and that without `--gpu` the check would go to the CPU
-fn gpu_refuses_flag(args: &[&str], flag: &str) {
-    let args = [args, &["--gpu", "--json"]].concat();
-    let out = warpspec(&args)
-        .env_remove("WARPSPEC_NO_GPU")
-        .output()
-        .expect("run warpspec");
-    let v = json(&out);
-    let why = format!("{flag} requires a CPU search");
-    assert_stopped(&format!("{args:?}"), &out, &v, ("runner", &why));
-    assert_eq!(v["error"]["reason"], "unsupported", "{args:?}: {v}");
-    assert!(
-        v["backend"].is_null() && v["device"].is_null(),
-        "{args:?}: {v}"
-    );
-    let off = &v["gpu_ineligible"];
-    assert_eq!(off["outcome"], "refused", "{args:?}: {v}");
-    let b = &off["blockers"][0];
-    assert_eq!(b["kind"], "mode", "{args:?}: {v}");
-    assert_eq!(
-        b["subject"],
-        serde_json::json!({"kind": "flag", "name": flag}),
-        "{args:?}: {v}"
-    );
-}
-
 /// The compact and spill searches of `orbit_cases` on each GPU backend this machine runs:
-/// Metal, or CUDA's direct PTX and NVRTC. `--gpu` runs the exact search only, so it refuses the
-/// flags by name, and the device searches run on the model the check compiles
+/// Metal, or CUDA's direct PTX and NVRTC, on the model the check compiles
 fn gpu_orbit_checks() {
     let dir = spill_dir("compact-sym-defer-gpu");
-    for c in &orbit_cases() {
-        gpu_refuses_flag(
-            &[&["check", c.spec, c.cfg][..], ORBIT_COMPACT].concat(),
-            "--compact",
-        );
-        gpu_refuses_flag(
-            &[&["check", c.spec, c.cfg][..], &orbit_spill(&dir)].concat(),
-            "--spill",
-        );
-    }
     device_orbit_checks(&dir);
     assert_eq!(std::fs::read_dir(&dir).expect("spill dir").count(), 0);
 }
@@ -1180,8 +1177,9 @@ fn device_orbit_checks(dir: &Path) {
             if let Some(states) = c.gpu {
                 let roomy = (opts.chunk, opts.cands);
                 (opts.chunk, opts.cands) = (states, states);
-                // a full buffer ends a device search without a verdict, even where one of the
-                // successors it kept breaks Inv, and a search with room for them all fails
+                // a full buffer hides which failure comes first from the search itself, even
+                // where one of the successors it kept breaks Inv, and one with room for them
+                // all fails
                 if matches!(c.compact, Verdict::Fails(_)) {
                     let (end, _) = metal::compact_end(&art, &opts);
                     assert!(matches!(end, metal::End::Full(_)), "{at}: {end:?}");
@@ -1212,27 +1210,15 @@ fn device_orbit_checks(dir: &Path) {
     }
 }
 
-/// Skipped where no CUDA device runs a search
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
 fn device_orbit_checks(dir: &Path) {
     use cuda_fixture::device::CudaCompiler;
     use warpspec_abi::ERR_INVARIANT;
-    use warpspec_cuda::{Program, driver::Driver, search};
+    use warpspec_cuda::{Program, search};
     use warpspec_gpu::LevelStop;
 
-    let dev = match Driver::load().and_then(|d| d.device(0)) {
-        Ok(dev) => dev,
-        Err(e) => {
-            eprintln!("skipped: no GPU runs the search here: {e}");
-            return;
-        }
-    };
-    let mut compilers = vec![CudaCompiler::DirectPtx];
-    match warpspec_cuda::nvrtc::Nvrtc::for_device(&dev) {
-        Ok(_) => compilers.push(CudaCompiler::Nvrtc),
-        Err(e) => eprintln!("no NVRTC on this machine ({e}): only direct PTX runs"),
-    }
-    for compiler in compilers {
+    let dev = cuda_fixture::device();
+    for compiler in [CudaCompiler::DirectPtx, CudaCompiler::Nvrtc] {
         for c in &orbit_cases() {
             let model = cuda_model(&[c.spec, c.cfg], Some(16));
             let kernels =
@@ -1244,21 +1230,25 @@ fn device_orbit_checks(dir: &Path) {
                     dir: dir.into(),
                     ram: 0,
                 });
-                if let Some(slots) = c.gpu {
-                    (opts.slots, opts.max_slots) = (slots, slots);
+                if let Some(states) = c.gpu {
+                    (opts.slots, opts.max_slots) = (states, states);
+                    // a level under SYMMETRY skips the level table, and the candidate buffer,
+                    // as long as the frontier, is what bounds it
+                    if model.meta().symmetry {
+                        (opts.frontier, opts.max_frontier) = (states, states);
+                    }
                 }
                 let at = format!("{compiler:?} {} spill {}", c.cfg, spill.is_some());
                 let out = search::run(&kernels, &opts);
                 match c.compact {
                     Verdict::Passes(want) => {
                         let out = out.unwrap_or_else(|e| panic!("{at}: {e}"));
-                        assert_eq!(out.stop, None, "{at}");
-                        let t = &out.totals;
+                        let t = out.drained().unwrap_or_else(|| panic!("{at}: {out:?}"));
                         assert_eq!((t.distinct, t.gen_all, t.depth), want, "{at}");
                     }
                     Verdict::Fails(inv) => {
                         let out = out.unwrap_or_else(|e| panic!("{at}: {e}"));
-                        let stop = out.stop.unwrap_or_else(|| panic!("{at}: no failure"));
+                        let stop = out.stop().unwrap_or_else(|| panic!("{at}: no failure"));
                         assert_ne!(stop.err & ERR_INVARIANT, 0, "{at}: {stop:?}");
                         assert_eq!(
                             model.meta().inv_failure(stop.inv),
@@ -1268,7 +1258,7 @@ fn device_orbit_checks(dir: &Path) {
                     }
                     Verdict::Overflows => {
                         let full = match &out {
-                            Ok(out) => out.stop.is_some_and(|stop| {
+                            Ok(out) => out.stop().is_some_and(|stop| {
                                 matches!(LevelStop::try_from(stop), Ok(LevelStop::Capacity(_)))
                             }),
                             Err(e) => {
@@ -1474,8 +1464,7 @@ fn a_dump_past_the_file_size_limit_still_reports_alike_in_process_and_in_a_runne
     .expect("write the cfg");
     let dump = dir.path().join("states.dump");
     let (spec, dump_arg) = (spec.to_str().expect("utf-8"), dump.to_str().expect("utf-8"));
-    let mut got = Vec::new();
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let check = ["check", spec, "--cpu", "--cpu-backend", backend, "--json"];
         // the model and its code are cached first, so the limited run writes only the dump
         let warm = run(&[&check[..], &["--build-only"]].concat());
@@ -1497,9 +1486,8 @@ fn a_dump_past_the_file_size_limit_still_reports_alike_in_process_and_in_a_runne
         let v = json(&out);
         assert_eq!(v["result"], "stopped", "{backend}: {v}");
         assert_eq!(v["error"]["kind"], "runner", "{backend}: {v}");
-        got.push((out.status.code(), v["result"].clone()));
+        assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
     }
-    assert_eq!(got[0], got[1]);
 }
 
 /// The drivers running in `warpspec` see the `RUST_LIB_BACKTRACE=0` a runner child gets, so
@@ -1612,10 +1600,10 @@ fn a_full_table_or_another_worker_keeps_the_levels_invariant() {
             .map(|s| s["tla"]["x"].as_str().expect("x").to_string())
             .collect()
     };
-    // a table the states before the failure fill stops the check with no answer, and one that
-    // holds them gives TLC's failure, at Init (a kept or a pruned state) and after it, in every
-    // search. A level's deadlock wins over an invariant another worker found failed: on
-    // WorkerFailures TLC stops on the deadlock at x = 0, the first state it expands
+    // a level's failed invariant wins over the slots the level passes, at Init (a kept or a
+    // pruned state) and after it, and its deadlock over an invariant another worker found failed,
+    // in every search, as TLC weighs them: on WorkerFailures it stops on the deadlock at x = 0,
+    // the first state it expands
     let dir = target().join("spill-full-table");
     std::fs::create_dir_all(&dir).expect("spill dir");
     let spill = dir.to_str().expect("utf-8");
@@ -1624,50 +1612,42 @@ fn a_full_table_or_another_worker_keeps_the_levels_invariant() {
         &["--compact", "4096"][..],
         &["--compact", "4096", "--spill", spill][..],
     ];
-    // which of the three modes a table of so many slots stops
-    let (none, all) = ([false; 3], [true; 3]);
-    let plain = [true, false, false];
-    let exact = [true, true, false];
-    for (spec, cfg, name, trace, slots, full) in [
-        ("FullInit", "FullInitKept", "Kept", &["0"][..], "2", none),
-        (
-            "FullInit",
-            "FullInitPruned",
-            "Pruned",
-            &["3"][..],
-            "2",
-            exact,
-        ),
-        (
-            "FullInit",
-            "FullInitPruned",
-            "Pruned",
-            &["3"][..],
-            "4",
-            none,
-        ),
-        ("FullSpan", "FullSpan", "Inv", &["0", "1"][..], "2", none),
-        ("LaterSpan", "LaterSpan", "Inv", &["1", "5"][..], "2", all),
-        ("LaterSpan", "LaterSpan", "Inv", &["1", "5"][..], "4", plain),
-        ("LaterSpan", "LaterSpan", "Inv", &["1", "5"][..], "8", none),
+    for (spec, cfg, name, trace, slots) in [
+        ("FullInit", "FullInitKept", "Kept", &["0"][..], "2"),
+        ("FullInit", "FullInitPruned", "Pruned", &["3"][..], "2"),
+        ("FullInit", "FullInitPruned", "Pruned", &["3"][..], "4"),
+        ("FullSpan", "FullSpan", "Inv", &["0", "1"][..], "2"),
+        ("LaterSpan", "LaterSpan", "Inv", &["1", "5"][..], "2"),
+        ("LaterSpan", "LaterSpan", "Inv", &["1", "5"][..], "4"),
+        ("LaterSpan", "LaterSpan", "Inv", &["1", "5"][..], "8"),
     ] {
         let (spec, cfg) = (
             format!("tests/specs/{spec}.tla"),
             format!("tests/specs/{cfg}.cfg"),
         );
-        let sized = ["--slots", slots, "--threads", "1"];
-        for (mode, full) in modes.into_iter().zip(full) {
-            let args = [&["check", &spec, &cfg, "--cpu", "--json"][..], &sized, mode].concat();
-            let out = run(&args);
-            let v = json(&out);
-            if full {
-                let why = ("capacity", "table_full");
-                assert_stopped(&format!("{args:?}"), &out, &v, why);
-                continue;
+        for backend in ["auto", "jit"] {
+            for (mode, threads) in modes.iter().flat_map(|m| [(m, "1"), (m, "4")]) {
+                let sized = ["--slots", slots, "--threads", threads];
+                let args = [
+                    &[
+                        "check",
+                        &spec,
+                        &cfg,
+                        "--cpu",
+                        "--cpu-backend",
+                        backend,
+                        "--json",
+                    ][..],
+                    &sized,
+                    mode,
+                ]
+                .concat();
+                let out = run(&args);
+                let v = json(&out);
+                assert_eq!(out.status.code(), Some(12), "{args:?}: {v}");
+                assert_eq!(v["violation"]["property"], name, "{args:?}: {v}");
+                assert_eq!(xs(&v), trace, "{args:?}: {v}");
             }
-            assert_eq!(out.status.code(), Some(12), "{args:?}: {v}");
-            assert_eq!(v["violation"]["property"], name, "{args:?}: {v}");
-            assert_eq!(xs(&v), trace, "{args:?}: {v}");
         }
     }
     // the compiled searches hold no interval of WorkerFailures' 20,001 members, so they check
@@ -1887,7 +1867,7 @@ fn sparse_set_past_its_capacity_stops_and_its_bound_matches_tlc() {
     };
     // TLC 2026.11.28, one worker: 131072 generated, 131072 distinct, depth 18
     let tlc = (131_072, 131_072, 18);
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         // TLC accepts this spec; with no Cardinality bound the set holds 16 members, so the
         // 17th must stop the run rather than vanish from the state
         for extra in [&[][..], &["--no-auto-widen"]] {
@@ -1895,17 +1875,14 @@ fn sparse_set_past_its_capacity_stops_and_its_bound_matches_tlc() {
             let at = format!("{backend} {extra:?}");
             assert_stopped(&at, &out, &v, ("encoding_overflow", "a value left the"));
         }
-        // a limit under the bound's room stops before the search and names the field
-        let extra = ["--no-auto-widen", "--set-cap", "16"];
-        let (out, v) = check("SparseOverflowBounded", backend, &extra);
-        let why = ("encoding_overflow", "s needs 18 set members, has 16");
-        assert_stopped(backend, &out, &v, why);
-
-        let (out, v) = check("SparseOverflowBounded", backend, &[]);
-        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
-        assert_eq!(v["result"], "ok", "{backend}: {v}");
-        assert_eq!(v["cpu_backend"], backend, "{v}");
-        assert_eq!(counts(&v), tlc, "{backend}: {v}");
+        // the proven Cardinality bound keeps its room past a smaller selected capacity
+        for extra in [&[][..], &["--no-auto-widen", "--set-cap", "16"]] {
+            let (out, v) = check("SparseOverflowBounded", backend, extra);
+            assert_eq!(out.status.code(), Some(0), "{backend} {extra:?}: {v}");
+            assert_eq!(v["result"], "ok", "{backend} {extra:?}: {v}");
+            assert_eq!(v["cpu_backend"], backend, "{extra:?}: {v}");
+            assert_eq!(counts(&v), tlc, "{backend} {extra:?}: {v}");
+        }
     }
     // the default check goes on to the interpreter, which has no such layout
     let (out, v) = check("SparseOverflow", "auto", &[]);
@@ -1921,7 +1898,7 @@ fn sparse_set_past_its_capacity_stops_and_its_bound_matches_tlc() {
 fn a_set_members_unbounded_field_never_wraps() {
     let (spec, cfg, result, want) = regress_verdict("SparseNatFieldOverflow");
     assert_eq!(result, "success");
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         for extra in [
             &[][..],
             &["--no-auto-widen"],
@@ -1950,7 +1927,7 @@ fn a_set_members_unbounded_field_never_wraps() {
 /// (specs/regress/SparseStoreWide.tla)
 #[test]
 fn sparse_store_of_a_wider_union_matches_tlc() {
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let (spec, cfg, result, want) = regress_verdict("SparseStoreWide");
         let check = |spec: &str, cfg: &str| {
             let out = run(&[
@@ -1995,7 +1972,7 @@ fn sparse_fixtures_stay_sparse_and_match_tlc() {
     const MODULES: &[&str] = &["SparseGuardedCup", "SparseNatField", "SparseStoreWide"];
     for name in MODULES {
         let (spec, cfg, result, want) = regress_verdict(name);
-        for backend in ["auto", "jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["auto", "jit", "rustc"]) {
             let out = run(&[
                 "check",
                 &spec,
@@ -2065,7 +2042,7 @@ fn sparse_set_past_its_constraint_room_is_checked_then_pruned() {
         let v = json(&out);
         (out.status.code(), v)
     };
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         // TLC: no error, 2 states generated, 1 distinct
         let (code, v) = check("tests/specs/SparseConstraintJump.cfg", backend);
         assert_eq!(code, Some(0), "{backend}: {v}");
@@ -2082,7 +2059,7 @@ fn sparse_set_past_its_constraint_room_is_checked_then_pruned() {
 /// whichever backend decodes them
 #[test]
 fn sparse_trace_decodes_alike_on_every_cpu_backend() {
-    let traces: Vec<Value> = ["interp", "jit", "rustc", "auto"]
+    let traces: Vec<Value> = harness::active_backends(&["interp", "jit", "rustc", "auto"])
         .into_iter()
         .map(|backend| {
             let out = run(&[
@@ -2255,7 +2232,10 @@ fn nested_modules_instances_and_assumption_only_specs_match_tlc() {
 mod StatelessSpec {
     use super::*;
 
-    const BACKENDS: &[&str] = &["auto", AUTO_COLD, "jit", "rustc", "interp"];
+    const BACKENDS: crate::harness::BackendList = crate::harness::BackendList {
+        all: &["auto", AUTO_COLD, "jit", "rustc", "interp"],
+        fast: &["auto", AUTO_COLD, "jit", "interp"],
+    };
     type Totals = (u64, u64, u64);
     type Expected = (i32, &'static str, Option<&'static str>, Option<Totals>);
     const ZERO: Option<Totals> = Some((0, 0, 0));
@@ -2320,7 +2300,7 @@ mod StatelessSpec {
         ] {
             let spec = format!("specs/regress/{module}.tla");
             let cfg_path = format!("specs/regress/{cfg}.cfg");
-            for &backend in BACKENDS {
+            for backend in BACKENDS {
                 let v = check(&spec, &cfg_path, backend, expected);
                 assert!(v["violation"].is_null(), "{cfg} {backend}: {v}");
                 assert_eq!(v["prints"], serde_json::json!([]), "{cfg} {backend}: {v}");
@@ -2377,7 +2357,7 @@ RuntimeStep == (TLCGet("level") >= 0)'
         ] {
             std::fs::write(&spec, format!("{body}ASSUME {assume}\n====\n")).unwrap();
             std::fs::write(&conf, format!("{cfg}\n")).unwrap();
-            for &backend in BACKENDS {
+            for backend in BACKENDS {
                 let v = check(
                     spec.to_str().unwrap(),
                     conf.to_str().unwrap(),
@@ -2480,7 +2460,7 @@ ASSUME PrintT("assume")
         let conf = spec.with_extension("cfg");
         std::fs::write(&spec, POST).unwrap();
         std::fs::write(&conf, cfg).unwrap();
-        for &backend in BACKENDS {
+        for backend in BACKENDS {
             let v = check_mode(
                 spec.to_str().unwrap(),
                 conf.to_str().unwrap(),
@@ -3824,12 +3804,15 @@ Inv == x # 1
     let checks: Vec<_> = cases
         .iter()
         .flat_map(|c| {
-            let backends = [
-                ("interp", true),
-                (AUTO_COLD, true),
-                ("jit", c.compiled),
-                ("rustc", built.contains(&c.name)),
-            ];
+            let backends = harness::active_rows(
+                [
+                    ("interp", true),
+                    (AUTO_COLD, true),
+                    ("jit", c.compiled),
+                    ("rustc", built.contains(&c.name)),
+                ],
+                |row| row.0,
+            );
             backends
                 .into_iter()
                 .filter_map(move |(b, on)| on.then_some((c, b)))
@@ -4175,7 +4158,11 @@ fn spec_parts_action_properties_cdot_and_primes_match_tlc() {
     let interpreted = &interpreted;
     let checks: Vec<_> = cases
         .iter()
-        .flat_map(|c| [AUTO_COLD, "jit", "rustc"].map(move |b| (c, b)))
+        .flat_map(|c| {
+            harness::active_backends(&[AUTO_COLD, "jit", "rustc"])
+                .into_iter()
+                .map(move |b| (c, b))
+        })
         .flat_map(|(c, b)| {
             let modes: &[&str] = if stored.contains(&c.cfg) && b != AUTO_COLD {
                 &["exact", "compact", "spill"]
@@ -4371,6 +4358,126 @@ fn printt_with_fairness_is_refused() {
     }
 }
 
+/// A recursion over a runtime value too deep for the compiler is refused with the line that
+/// defines the operator, by a check and by `gen`, and the interpreter answers it with TLC's counts
+#[test]
+fn runtime_recursion_refusal_names_the_definition() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let file = |name: &str| dir.path().join(name).display().to_string();
+    let (spec, cfg) = (file("Main.tla"), file("Main.cfg"));
+    let body = "EXTENDS Integers\nVARIABLE x\nRECURSIVE Sum(_)\nSum(n) == IF n = 0 THEN 0 ELSE n + Sum(n - 1)\nInit == x = 0\nNext == x' = IF x >= 993 THEN x - 993 ELSE x + 7\nTypeOK == x \\in 0..999\nInv == Sum(x) >= 0";
+    std::fs::write(&spec, format!("---- MODULE Main ----\n{body}\n====\n")).expect("spec");
+    std::fs::write(
+        &cfg,
+        "INIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT Inv\n",
+    )
+    .expect("cfg");
+    let named = "unbounded recursion in Sum (Main.tla:5:1): ";
+
+    let jit = run(&["check", &spec, "--cpu-backend", "jit", "--json"]);
+    assert_stopped("jit", &jit, &json(&jit), ("generation", named));
+    let generated = run(&["gen", &spec, &cfg, &file("out.rs")]);
+    assert_eq!(generated.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&generated.stderr);
+    assert!(err.contains(named), "{err}");
+
+    for backend in ["interp", "auto"] {
+        let out = run(&["check", &spec, "--cpu", "--cpu-backend", backend, "--json"]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+        assert_eq!(counts(&v), (1001, 1000, 1000), "{backend}: {v}");
+    }
+}
+
+/// A recursion that never ends stops the check with the operator that does not end, not the
+/// helper its last call entered, wherever it is defined
+#[test]
+fn an_endless_recursion_is_named() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spec = dir.path().join("Endless.tla").display().to_string();
+    std::fs::write(
+        dir.path().join("Endless.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    )
+    .expect("cfg");
+    for (definitions, inv, named) in [
+        (
+            "RECURSIVE Down(_)\nStep(n) == n + 1\nDown(n) == IF n < 0 THEN 0 ELSE Down(Step(n))",
+            "Down(x) = 0",
+            "in Down (Endless.tla:6:1)",
+        ),
+        (
+            "Walk(n) ==\n  LET RECURSIVE Go(_)\n      Go(m) == IF m < 0 THEN 0 ELSE Go(m + 1)\n  IN Go(n)",
+            "Walk(x) = 0",
+            "in Go (Endless.tla:6:7)",
+        ),
+    ] {
+        let text = format!(
+            "---- MODULE Endless ----\nEXTENDS Integers\nVARIABLE x\n{definitions}\nInit == x = 0\nNext == x' = 1 - x\nInv == {inv}\n====\n"
+        );
+        std::fs::write(&spec, text).expect("spec");
+        for backend in ["interp", "jit", "auto"] {
+            let out = run(&["check", &spec, "--cpu", "--cpu-backend", backend, "--json"]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
+            assert_eq!(v["result"], "stopped", "{backend}: {v}");
+            let message = v["error"]["message"].as_str().expect("a message");
+            assert!(message.contains(named), "{backend}: {v}");
+        }
+    }
+}
+
+/// A recursion that never ends stops the check with its operator in every part of a model that
+/// can call it. TLC overflows its Java stack there, with an exit that depends on the part
+#[test]
+fn an_endless_recursion_is_named_wherever_it_is_called() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spec = dir.path().join("Endless.tla").display().to_string();
+    let (zero, flip) = ("x = 0", "x' = 1 - x");
+    let called = "P == Down(x) = 0";
+    for (part, init, next, definition) in [
+        ("", "x = Down(0)", flip, ""),
+        ("", zero, "x' = Down(x)", ""),
+        ("", zero, flip, "ASSUME Down(0) = 0"),
+        ("INVARIANT P", zero, flip, called),
+        ("CONSTRAINT P", zero, flip, called),
+        ("ACTION_CONSTRAINT P", zero, flip, called),
+        ("VIEW P", zero, flip, "P == Down(x)"),
+        ("PROPERTY P", zero, flip, "P == [](Down(x) = 0)"),
+        ("PROPERTY P", zero, flip, "P == <>(Down(x) = 0)"),
+        ("PROPERTY P", zero, flip, "P == [][Down(x) = 0]_x"),
+        ("POSTCONDITION P", zero, flip, "P == Down(0) = 0"),
+    ] {
+        let case = format!("{part} {init} {next} {definition}");
+        let text = format!(
+            "---- MODULE Endless ----\nEXTENDS Integers\nVARIABLE x\nRECURSIVE Down(_)\nDown(n) == IF n < 0 THEN 0 ELSE Down(n + 1)\n{definition}\nInit == {init}\nNext == {next}\n====\n"
+        );
+        std::fs::write(&spec, text).expect("spec");
+        std::fs::write(
+            dir.path().join("Endless.cfg"),
+            format!("INIT Init\nNEXT Next\n{part}\n"),
+        )
+        .expect("cfg");
+        for backend in ["interp", "jit", "auto"] {
+            let out = run(&["check", &spec, "--cpu", "--cpu-backend", backend, "--json"]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(1), "{case} {backend}: {v}");
+            assert_eq!(v["result"], "stopped", "{case} {backend}: {v}");
+            // a compiled step stops with the limit it passed, which holds no operator
+            if backend == "jit" && next != flip {
+                let limit = &v["error"]["cause"]["at"];
+                assert_eq!(limit, "recursion_depth", "{case} {backend}: {v}");
+                continue;
+            }
+            let message = v["error"]["message"].as_str().expect("a message");
+            assert!(
+                message.contains("in Down (Endless.tla:5:1)"),
+                "{case} {backend}: {v}"
+            );
+        }
+    }
+}
+
 /// Tree and mutual recursion that walks a ledger the state holds, whose calls may reach
 /// themselves as far as the generator can tell, is staged to a bound and matches TLC's counts
 #[test]
@@ -4438,21 +4545,21 @@ fn initial_errors_show_only_the_state_attached_by_tlc() {
 /// initial state is kept (ViewEvalErrorNat): TLC's exit 75, message and counts
 #[test]
 fn view_error_on_an_initial_state_exits_75() {
-    for (cfg, backend, message, tlc) in [
-        (
-            "ViewEvalErrorInit",
-            "rustc",
-            "Attempted to apply function:\n(0 :> 0 @@ 1 :> 10 @@ 2 :> 20 @@ 3 :> 30)\n\
-             to argument 4, which is not in the domain of the function.",
-            (1, 2, 1),
-        ),
-        (
-            "ViewEvalErrorNat",
-            AUTO_COLD,
-            "TLC has found a state in which the value of a variable contains Nat",
-            (0, 1, 1),
-        ),
-    ] {
+    let argument = "Attempted to apply function:\n(0 :> 0 @@ 1 :> 10 @@ 2 :> 20 @@ 3 :> 30)\n\
+                    to argument 4, which is not in the domain of the function.";
+    for (cfg, backend, message, tlc) in harness::active_rows(
+        [
+            ("ViewEvalErrorInit", "jit", argument, (1, 2, 1)),
+            ("ViewEvalErrorInit", "rustc", argument, (1, 2, 1)),
+            (
+                "ViewEvalErrorNat",
+                AUTO_COLD,
+                "TLC has found a state in which the value of a variable contains Nat",
+                (0, 1, 1),
+            ),
+        ],
+        |row| row.1,
+    ) {
         let out = run(&[
             "check",
             "specs/regress/ViewEvalError.tla",
@@ -4463,14 +4570,14 @@ fn view_error_on_an_initial_state_exits_75() {
             backend,
         ]);
         let v = json(&out);
-        assert_eq!(out.status.code(), Some(75), "{cfg}: {v}");
-        assert_eq!(v["result"], "error", "{cfg}");
-        assert_eq!(v["error"]["kind"], "init_evaluation", "{cfg}");
-        assert_eq!(v["error"]["message"], message, "{cfg}");
-        assert_eq!(counts(&v), tlc, "{cfg}: {v}");
+        assert_eq!(out.status.code(), Some(75), "{cfg} {backend}: {v}");
+        assert_eq!(v["result"], "error", "{cfg} {backend}");
+        assert_eq!(v["error"]["kind"], "view_evaluation", "{cfg} {backend}");
+        assert_eq!(v["error"]["message"], message, "{cfg} {backend}");
+        assert_eq!(counts(&v), tlc, "{cfg} {backend}: {v}");
         assert!(
             !v["error"]["hint"].to_string().contains("--int-bits"),
-            "{cfg}: {v}"
+            "{cfg} {backend}: {v}"
         );
     }
 }
@@ -4479,29 +4586,31 @@ fn view_error_on_an_initial_state_exits_75() {
 /// at x = 2, the last new view, with TLC's counts (2 distinct, 3 generated, depth 2)
 #[test]
 fn view_liveness_finds_tlcs_counterexample() {
-    let out = run(&[
-        "check",
-        "tests/specs/Countdown.tla",
-        "tests/specs/CountdownViewLive.cfg",
-        "--cpu",
-        "--cpu-backend",
-        "rustc",
-        "--json",
-    ]);
-    assert_eq!(out.status.code(), Some(13), "{}", stdout(&out));
-    let v = json(&out);
-    assert_eq!(v["result"], "violation", "{v}");
-    assert_eq!(v["violation"]["property"], "Done", "{v}");
-    let stats = &v["stats"];
-    assert_eq!(
-        (&stats["distinct"], &stats["generated"], &stats["depth"]),
-        (
-            &serde_json::json!(2),
-            &serde_json::json!(3),
-            &serde_json::json!(2)
-        ),
-        "{v}"
-    );
+    for backend in harness::active_backends(&["jit", "rustc"]) {
+        let out = run(&[
+            "check",
+            "tests/specs/Countdown.tla",
+            "tests/specs/CountdownViewLive.cfg",
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ]);
+        assert_eq!(out.status.code(), Some(13), "{}", stdout(&out));
+        let v = json(&out);
+        assert_eq!(v["result"], "violation", "{v}");
+        assert_eq!(v["violation"]["property"], "Done", "{v}");
+        let stats = &v["stats"];
+        assert_eq!(
+            (&stats["distinct"], &stats["generated"], &stats["depth"]),
+            (
+                &serde_json::json!(2),
+                &serde_json::json!(3),
+                &serde_json::json!(2)
+            ),
+            "{v}"
+        );
+    }
 }
 
 /// Every CPU backend checks liveness PROPERTIES on TLC's graph of views, so a VIEW model with
@@ -4529,25 +4638,25 @@ fn view_liveness_runs_on_every_cpu_backend() {
             )])
             .collect()
     };
-    let rustc = json(&run(&[&args[..], &["--cpu-backend", "rustc"]].concat()));
-    assert_eq!(rustc["cpu_backend"], "rustc", "{rustc}");
-    assert!(steps(&rustc).len() > 1, "{rustc}");
-    for backend in [&[][..], &["--cpu-backend", "jit"]] {
+    let interp = json(&run(&[&args[..], &["--cpu-backend", "interp"]].concat()));
+    assert!(steps(&interp).len() > 1, "{interp}");
+    for (backend, ran) in harness::active_rows(
+        [
+            (&[][..], "jit"),
+            (&["--cpu-backend", "jit"], "jit"),
+            (&["--cpu-backend", "rustc"], "rustc"),
+            (&["--cpu-backend", "interp"], "interp"),
+        ],
+        |row| row.1,
+    ) {
         let out = run(&[&args[..], backend].concat());
         let v = json(&out);
         assert_eq!(out.status.code(), Some(13), "{backend:?}: {v}");
-        assert_eq!(v["cpu_backend"], "jit", "{backend:?}: {v}");
+        assert_eq!(v["cpu_backend"], ran, "{backend:?}: {v}");
         assert_eq!(v["violation"]["property"], "Done", "{backend:?}: {v}");
         assert_eq!(counts(&v), (2, 3, 2), "{backend:?}: {v}");
-        assert_eq!(steps(&v), steps(&rustc), "{backend:?}: {v}");
+        assert_eq!(steps(&v), steps(&interp), "{backend:?}: {v}");
     }
-    let out = run(&[&args[..], &["--cpu-backend", "interp"]].concat());
-    let v = json(&out);
-    assert_eq!(out.status.code(), Some(13), "{v}");
-    assert_eq!(v["cpu_backend"], "interp", "{v}");
-    assert_eq!(v["violation"]["property"], "Done", "{v}");
-    assert_eq!(counts(&v), (2, 3, 2), "{v}");
-    assert_eq!(steps(&v), steps(&rustc), "{v}");
     let out = run(&[&args[..], &["--skip-liveness"]].concat());
     let v = json(&out);
     assert_eq!(out.status.code(), Some(0), "{v}");
@@ -4585,11 +4694,14 @@ fn a_function_set_too_large_to_list_is_refused_with_its_size() {
 #[test]
 fn wide_inits_and_runtime_permutations_match_tlc() {
     // TLC 2026.11.28: (distinct, generated, depth)
-    for (spec, backend, want) in [
-        ("InitFilterRuns", "jit", (80601, 160800, 2)),
-        ("InitFilterRuns", "rustc", (80601, 160800, 2)),
-        ("PermsOfRuntime", "interp", (120, 588, 1)),
-    ] {
+    for (spec, backend, want) in harness::active_rows(
+        [
+            ("InitFilterRuns", "jit", (80601, 160800, 2)),
+            ("InitFilterRuns", "rustc", (80601, 160800, 2)),
+            ("PermsOfRuntime", "interp", (120, 588, 1)),
+        ],
+        |row| row.1,
+    ) {
         let tla = format!("specs/regress/{spec}.tla");
         let cfg = format!("specs/regress/{spec}.cfg");
         let out = run(&[
@@ -4624,7 +4736,7 @@ fn wide_inits_and_runtime_permutations_match_tlc() {
 /// The backends that check a VIEW on this machine: each CPU backend, single-threaded so the
 /// state kept for each view is the first in Next's order, and Metal where it is built
 fn view_backends() -> Vec<(&'static str, Vec<&'static str>)> {
-    let mut b: Vec<(&str, Vec<&str>)> = ["jit", "rustc"]
+    let mut b: Vec<(&str, Vec<&str>)> = harness::active_backends(&["jit", "rustc"])
         .into_iter()
         .map(|c| (c, vec!["--cpu", "--cpu-backend", c, "--threads", "1"]))
         .collect();
@@ -4801,7 +4913,7 @@ fn view_specs_match_tlc_on_every_backend() {
         // invariant an initial state before the failing view violates comes first. Forced --gpu
         // declines cleanly without a wrong verdict because GPU records omit VIEW fault sites
         for (cfg, code, kind) in [
-            ("ViewEvalErrorInit", 75, Some("init_evaluation")),
+            ("ViewEvalErrorInit", 75, Some("view_evaluation")),
             ("ViewEvalError", 75, Some("next_evaluation")),
             ("ViewEvalErrorInitInv", 12, None),
         ] {
@@ -4854,7 +4966,7 @@ fn view_specs_match_tlc_on_every_backend() {
             assert!(v["stats"].is_null(), "{backend}: {v}");
         } else {
             assert_eq!(out.status.code(), Some(75), "{backend}: {v}");
-            assert_eq!(v["error"]["kind"], "init_evaluation", "{backend}: {v}");
+            assert_eq!(v["error"]["kind"], "view_evaluation", "{backend}: {v}");
             assert_eq!(counts(&v), (41, 42, 1), "{backend}: {v}");
             assert_eq!(v["trace"][0]["tla"]["x"], "41", "{backend}: {v}");
         }
@@ -4863,7 +4975,7 @@ fn view_specs_match_tlc_on_every_backend() {
     // default auto mode falls back cleanly from the GPU and matches TLC on all four VIEW
     // evaluation-error cases
     for (cfg, code, kind) in [
-        ("ViewEvalErrorInit", 75, Some("init_evaluation")),
+        ("ViewEvalErrorInit", 75, Some("view_evaluation")),
         ("ViewEvalError", 75, Some("next_evaluation")),
         ("ViewEvalErrorInitInv", 12, None),
     ] {
@@ -4894,35 +5006,37 @@ fn view_specs_match_tlc_on_every_backend() {
     let v = json(&out);
     assert_eq!(out.status.code(), Some(75), "auto ViewInitGrow: {v}");
     assert_eq!(
-        v["error"]["kind"], "init_evaluation",
+        v["error"]["kind"], "view_evaluation",
         "auto ViewInitGrow: {v}"
     );
 }
 
 #[test]
 fn view_collapses_states_with_one_view() {
-    let out = run(&[
-        "check",
-        "tests/specs/Countdown.tla",
-        "tests/specs/CountdownView.cfg",
-        "--cpu",
-        "--json",
-        "--cpu-backend",
-        "rustc",
-    ]);
-    assert_eq!(out.status.code(), Some(0));
-    let v = json(&out);
-    assert_eq!(v["result"], "ok");
-    let stats = &v["stats"];
-    assert_eq!(
-        (&stats["distinct"], &stats["generated"], &stats["depth"]),
-        (
-            &serde_json::json!(2),
-            &serde_json::json!(3),
-            &serde_json::json!(2)
-        )
-    );
-    assert_eq!(v["cpu_backend"], "rustc", "{v}");
+    for backend in harness::active_backends(&["jit", "rustc"]) {
+        let out = run(&[
+            "check",
+            "tests/specs/Countdown.tla",
+            "tests/specs/CountdownView.cfg",
+            "--cpu",
+            "--json",
+            "--cpu-backend",
+            backend,
+        ]);
+        assert_eq!(out.status.code(), Some(0));
+        let v = json(&out);
+        assert_eq!(v["result"], "ok");
+        let stats = &v["stats"];
+        assert_eq!(
+            (&stats["distinct"], &stats["generated"], &stats["depth"]),
+            (
+                &serde_json::json!(2),
+                &serde_json::json!(3),
+                &serde_json::json!(2)
+            )
+        );
+        assert_eq!(v["cpu_backend"], backend, "{v}");
+    }
     // a cold check on the default backend runs the VIEW on the tier-0 interpreter, with
     // TLC's counts
     let v = json(
@@ -4941,42 +5055,30 @@ fn view_collapses_states_with_one_view() {
     );
     assert_eq!(v["cpu_backend"], "interp", "{v}");
     assert_eq!(counts(&v), (2, 3, 2), "{v}");
-    // and the JIT checks it too
-    let out = run(&[
-        "check",
-        "tests/specs/Countdown.tla",
-        "tests/specs/CountdownView.cfg",
-        "--cpu",
-        "--json",
-        "--cpu-backend",
-        "jit",
-    ]);
-    let v = json(&out);
-    assert_eq!(out.status.code(), Some(0), "{v}");
-    assert_eq!(v["cpu_backend"], "jit", "{v}");
-    assert_eq!(counts(&v), (2, 3, 2), "{v}");
 
     // a compact run checks invariants before it drops views it has seen, so it is refused
-    let out = run(&[
-        "check",
-        "tests/specs/Countdown.tla",
-        "tests/specs/CountdownView.cfg",
-        "--cpu",
-        "--cpu-backend",
-        "rustc",
-        "--compact",
-        "1024",
-    ]);
-    assert_eq!(out.status.code(), Some(1), "{out:?}");
-    let all = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(
-        all.contains("--compact under the cfg's VIEW is not supported"),
-        "{all}"
-    );
+    for backend in harness::active_backends(&["jit", "rustc"]) {
+        let out = run(&[
+            "check",
+            "tests/specs/Countdown.tla",
+            "tests/specs/CountdownView.cfg",
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--compact",
+            "1024",
+        ]);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let all = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            all.contains("--compact under the cfg's VIEW is not supported"),
+            "{all}"
+        );
+    }
 
     // --dfid keeps a state per view in an order TLC randomizes, and a compiled walk could not
     // start from every initial state
@@ -4992,63 +5094,71 @@ fn view_collapses_states_with_one_view() {
             "compiled walks require safety checks and a complete initial vector without VIEW",
         ),
     ] {
-        let out = run(&[
-            &[
-                "check",
-                "tests/specs/Countdown.tla",
-                "tests/specs/CountdownView.cfg",
-                "--cpu",
-                "--cpu-backend",
-                "rustc",
-                "--json",
-            ][..],
-            mode,
-        ]
-        .concat());
-        let v = json(&out);
-        assert_stopped(&format!("{mode:?}"), &out, &v, (kind, why));
-        assert_eq!(v["error"]["reason"], "unsupported", "{mode:?}: {v}");
+        for backend in harness::active_backends(&["jit", "rustc"]) {
+            let out = run(&[
+                &[
+                    "check",
+                    "tests/specs/Countdown.tla",
+                    "tests/specs/CountdownView.cfg",
+                    "--cpu",
+                    "--cpu-backend",
+                    backend,
+                    "--json",
+                ][..],
+                mode,
+            ]
+            .concat());
+            let v = json(&out);
+            assert_stopped(&format!("{mode:?} {backend}"), &out, &v, (kind, why));
+            assert_eq!(
+                v["error"]["reason"], "unsupported",
+                "{mode:?} {backend}: {v}"
+            );
+        }
     }
 
     // --continue finds what TLC's -continue does, and stops at a view's evaluation error as it
     // does
-    for (backend, spec, cfg, code, tlc) in [
-        (
-            "rustc",
-            "tests/specs/Countdown",
-            "tests/specs/CountdownView",
-            0,
-            Some((2, 3, 2)),
-        ),
-        (
-            "jit",
-            "tests/specs/Countdown",
-            "tests/specs/CountdownView",
-            0,
-            Some((2, 3, 2)),
-        ),
-        (
-            "jit",
-            "specs/regress/ViewHistory",
-            "specs/regress/ViewHistory",
-            0,
-            Some((4, 7, 4)),
-        ),
-        (
-            "jit",
-            "specs/regress/ViewEvalError",
-            "specs/regress/ViewEvalError",
-            75,
-            None,
-        ),
-        (
-            AUTO_COLD,
-            "specs/regress/ViewEvalError",
-            "specs/regress/ViewEvalErrorInit",
-            75,
-            None,
-        ),
-    ] {
+    for (backend, spec, cfg, code, tlc) in harness::active_rows(
+        [
+            (
+                "rustc",
+                "tests/specs/Countdown",
+                "tests/specs/CountdownView",
+                0,
+                Some((2, 3, 2)),
+            ),
+            (
+                "jit",
+                "tests/specs/Countdown",
+                "tests/specs/CountdownView",
+                0,
+                Some((2, 3, 2)),
+            ),
+            (
+                "jit",
+                "specs/regress/ViewHistory",
+                "specs/regress/ViewHistory",
+                0,
+                Some((4, 7, 4)),
+            ),
+            (
+                "jit",
+                "specs/regress/ViewEvalError",
+                "specs/regress/ViewEvalError",
+                75,
+                None,
+            ),
+            (
+                AUTO_COLD,
+                "specs/regress/ViewEvalError",
+                "specs/regress/ViewEvalErrorInit",
+                75,
+                None,
+            ),
+        ],
+        |row| row.0,
+    ) {
         let out = run(&[
             "check",
             &format!("{spec}.tla"),
@@ -5066,7 +5176,7 @@ fn view_collapses_states_with_one_view() {
         }
     }
     // the compiled searches leave a view that fails on an initial state to the interpreter
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let out = run(&[
             "check",
             "specs/regress/ViewEvalError.tla",
@@ -5083,24 +5193,26 @@ fn view_collapses_states_with_one_view() {
         assert_eq!(v["error"]["reason"], "unsupported", "{backend}: {v}");
     }
 
-    // --coverage runs under a VIEW on the rustc runner, which tier 0 and the JIT leave it to,
-    // and lists what TLC 2026.12.01 lists for it
-    let out = run(&[
-        "check",
-        "tests/specs/Countdown.tla",
-        "tests/specs/CountdownView.cfg",
-        "--cpu",
-        "--coverage",
-        "--cpu-backend",
-        "rustc",
-    ]);
-    let text = stdout(&out);
-    assert_eq!(out.status.code(), Some(0), "{out:?}");
-    for row in [
-        "  <Init line 11, col 1 to line 11, col 4 of module Countdown>: 1:1\n",
-        "  <Next line 13, col 1 to line 13, col 4 of module Countdown>: 1:2\n",
-    ] {
-        assert!(text.contains(row), "{text}");
+    // --coverage runs under a VIEW on each compiled search, which tier 0 leaves it to, and lists
+    // what TLC 2026.12.01 lists for it
+    for backend in harness::active_backends(&["jit", "rustc"]) {
+        let out = run(&[
+            "check",
+            "tests/specs/Countdown.tla",
+            "tests/specs/CountdownView.cfg",
+            "--cpu",
+            "--coverage",
+            "--cpu-backend",
+            backend,
+        ]);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        for row in [
+            "  <Init line 11, col 1 to line 11, col 4 of module Countdown>: 1:1\n",
+            "  <Next line 13, col 1 to line 13, col 4 of module Countdown>: 1:2\n",
+        ] {
+            assert!(text.contains(row), "{text}");
+        }
     }
 }
 
@@ -5217,7 +5329,7 @@ fn cuda_backend_names_a_compiler() {
     assert_eq!(v["result"], "stopped", "{v}");
     assert_eq!(v["error"]["kind"], "usage", "{v}");
     assert_eq!(
-        v["error"]["message"], "WARPSPEC_CUDA_BACKEND=\"clang\" is neither nvrtc nor ptx",
+        v["error"]["message"], "WARPSPEC_CUDA_BACKEND: \"clang\" is neither nvrtc nor ptx",
         "{v}"
     );
 }
@@ -5268,95 +5380,254 @@ fn has_kernels(ptx: &str, names: &[&str]) {
     }
 }
 
-/// Asserts that `--install-nvrtc`, which this release does not offer, stops a check by name
-/// with the environment `env`, whichever backend and arch it asks for, and that no download
-/// starts
+/// A `--gpu --build-only` check for sm_120 on the default CUDA backend (a test sets
+/// `WARPSPEC_CUDA_BACKEND` for another): no GPU probe, nothing downloaded unless a test allows
+/// it, and a fresh cache
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
-fn install_nvrtc_is_refused(env: &[(&str, &str)]) {
-    let cache = tempfile::tempdir().expect("a temporary directory");
-    for extra in [&[][..], &["--build-only"][..], &["--simulate"][..]] {
-        let args = ["check", JUGS[0], "--gpu", "--json", "--install-nvrtc"];
-        let out = warpspec(&[&args[..], extra, &["--cache-dir"]].concat())
-            .arg(cache.path())
-            .envs(env.iter().copied())
-            .env_remove("WARPSPEC_NO_GPU")
-            .stdin(std::process::Stdio::null())
-            .output()
-            .expect("run warpspec");
-        let v = json(&out);
-        let at = format!("{extra:?} {env:?}");
-        let why = "option --install-nvrtc is not supported";
-        assert_stopped(&at, &out, &v, ("runner", why));
-        assert_eq!(v["error"]["reason"], "unsupported", "{at}: {v}");
-        assert!(!cache.path().join("nvrtc").exists(), "{at}");
-    }
+fn nvrtc_check(cache: &Path, extra: &[&str]) -> Command {
+    nvrtc_check_of(&["tests/specs/Jugs.tla"], cache, extra)
 }
 
-/// A WARPSPEC_NVRTC that does not load is the error, named by its path, with no other library
-/// tried in its place, and `--install-nvrtc` is refused before anything could download one
+/// [`nvrtc_check`] of the spec (and cfg) `spec`
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+fn nvrtc_check_of(spec: &[&str], cache: &Path, extra: &[&str]) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+    cmd.env("WARPSPEC_TIER0", "off");
+    cmd.arg("check")
+        .args(spec)
+        .args(["--gpu", "--build-only"])
+        .args(extra)
+        .arg("--cache-dir")
+        .arg(cache)
+        .env("WARPSPEC_ARCH", "sm_120")
+        .env_remove("WARPSPEC_CUDA_BACKEND")
+        .env_remove("WARPSPEC_NO_GPU")
+        .env_remove("WARPSPEC_INSTALL_NVRTC")
+        .stdin(std::process::Stdio::null())
+        .current_dir(repo());
+    cmd
+}
+
+/// Under `WARPSPEC_CUDA_BACKEND=nvrtc`, a WARPSPEC_NVRTC that does not load stops `--gpu`
+/// with the variable named, and even `--install-nvrtc` downloads nothing in its place
 #[test]
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
 fn a_broken_nvrtc_override_is_never_replaced_by_a_download() {
-    use warpspec_cuda::nvrtc::{Candidate, Source, load_first};
-
-    let path = "/nowhere/libnvrtc.so.13";
-    let broken = Candidate {
-        path: path.into(),
-        source: Source::Override,
-    };
-    let err = load_first([broken], None).expect_err("no such library");
-    let why = err.to_string();
-    assert!(why.contains(&format!("{path} (override)")), "{why}");
-    install_nvrtc_is_refused(&[("WARPSPEC_CUDA_BACKEND", "nvrtc"), ("WARPSPEC_NVRTC", path)]);
+    let cache = tempfile::tempdir().expect("a temporary directory");
+    let out = nvrtc_check(cache.path(), &["--json", "--install-nvrtc"])
+        .env("WARPSPEC_CUDA_BACKEND", "nvrtc")
+        .env("WARPSPEC_NVRTC", "/nowhere/libnvrtc.so.13")
+        .output()
+        .expect("run warpspec");
+    assert_eq!(out.status.code(), Some(1));
+    let v = json(&out);
+    assert_eq!(v["error"]["kind"], "gpu_unavailable", "{v}");
+    let b = &v["gpu_ineligible"]["blockers"][0];
+    assert_eq!(b["kind"], "device", "{v}");
+    assert_eq!(b["subject"]["kind"], "env", "{v}");
+    assert_eq!(b["subject"]["name"], "WARPSPEC_NVRTC", "{v}");
+    let hint = b["hint"].as_str().expect("a hint");
+    assert!(hint.starts_with("point WARPSPEC_NVRTC at an NVRTC"), "{v}");
+    assert!(!hint.contains("WARPSPEC_INSTALL_NVRTC"), "{v}");
+    let reason = b["reason"].as_str().expect("a reason");
+    assert!(
+        reason.starts_with("WARPSPEC_NVRTC=/nowhere/libnvrtc.so.13 does not load"),
+        "{v}"
+    );
+    assert!(!cache.path().join("nvrtc").exists());
 }
 
-/// The built-in emitter writes the kernels as PTX and keeps them in the cache, with no NVRTC
-/// looked up or downloaded, for a state of one word and of two alike
+/// With `WARPSPEC_CUDA_BACKEND` unset the kernels are written as PTX by the built-in emitter,
+/// with no note asking for NVRTC and nothing looked up or downloaded: a check with `--json`
+/// (or any run without a terminal) never asks, whether or not this machine has NVRTC. A model
+/// whose state is two words wide takes the same path
 #[test]
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
 fn the_default_cuda_backend_writes_ptx_and_fetches_nothing() {
-    use warpspec_cuda::compile::{Compiler, compile_direct};
-
     let cache = tempfile::tempdir().expect("a temporary directory");
-    let [ptx, _] = kernel_dirs(cache.path());
-    let wide = cuda_model_of("WideFn", WIDE, WIDE_CFG, None);
-    assert_eq!(wide.meta().words, 2);
-    for model in [cuda_model(&JUGS, None), wide] {
-        let kernels = compile_direct(&model, "sm_120", Some(&ptx)).expect("the kernels");
-        assert!(matches!(kernels.compiler(), Compiler::DirectPtx));
-        assert!(kernels.cubin().is_none());
-        let file = ptx.path().join(format!("{}.ptx", kernels.key()));
-        let kept = std::fs::read_to_string(&file).expect("the kept PTX");
-        assert!(kept.contains(kernels.ptx().expect("the PTX")));
-        assert!(kept.contains(".target sm_120"), "{kept:.300}");
+    let wide = tempfile::tempdir().expect("a temporary directory");
+    let (tla, cfg) = (
+        wide.path().join("WideFn.tla"),
+        wide.path().join("WideFn.cfg"),
+    );
+    std::fs::write(&tla, WIDE).expect("write the spec");
+    std::fs::write(&cfg, WIDE_CFG).expect("write the cfg");
+    let wide = [&tla, &cfg].map(|path| path.to_str().expect("utf-8"));
+    for spec in [&["tests/specs/Jugs.tla"][..], &wide[..]] {
+        let out = nvrtc_check_of(spec, cache.path(), &["--json"])
+            .env_remove("WARPSPEC_NVRTC")
+            .output()
+            .expect("run warpspec");
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{spec:?}: {v}");
+        assert_eq!(v["result"], "built", "{v}");
+        assert_eq!(
+            Path::new(v["cache"]["dir"].as_str().expect("a dir")),
+            cache.path().join("v1/ptx"),
+            "{v}"
+        );
+        let notes = v["notes"].to_string();
+        assert!(
+            notes.contains("with the built-in direct PTX emitter"),
+            "{v}"
+        );
+        assert!(
+            !notes.contains("NVRTC") && !notes.contains("install-nvrtc"),
+            "{v}"
+        );
     }
     assert!(!cache.path().join("v1/cuda").exists());
     assert!(!cache.path().join("nvrtc").exists());
 }
 
-/// A model the direct PTX emitter refuses, for an arch older than sm_70, starts no download
-/// either: `--install-nvrtc` is refused before the `curl` on PATH could run
-#[test]
+/// Whether an NVRTC is installed on this machine, which leaves a check nothing to download
 #[cfg(target_os = "linux")]
-fn no_nvrtc_download_starts_where_direct_ptx_refuses() {
+fn nvrtc_here() -> bool {
+    warpspec_cuda::nvrtc::Nvrtc::load().is_ok_and(|n| {
+        let source = n.source.name();
+        eprintln!("skipped: this machine has NVRTC at {} ({source})", n.path);
+        true
+    })
+}
+
+/// The PATH whose `curl` is the shell script `body`, kept in `bin`
+#[cfg(target_os = "linux")]
+fn with_curl(bin: &Path, body: &str) -> std::ffi::OsString {
     use std::os::unix::fs::PermissionsExt;
 
-    let bin = tempfile::tempdir().expect("a temporary directory");
-    let (curl, ran) = (bin.path().join("curl"), bin.path().join("ran"));
-    std::fs::write(
-        &curl,
-        format!("#!/bin/sh\ntouch {}\nexit 7\n", ran.display()),
-    )
-    .expect("write the fake curl");
+    let curl = bin.join("curl");
+    std::fs::write(&curl, format!("#!/bin/sh\n{body}")).expect("write the fake curl");
     std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755))
         .expect("make the fake curl executable");
-    let path = std::env::join_paths(std::iter::once(bin.path().to_path_buf()).chain(
-        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
-    ))
-    .expect("a PATH");
-    let path = path.to_str().expect("utf-8");
-    install_nvrtc_is_refused(&[("WARPSPEC_ARCH", "sm_61"), ("PATH", path)]);
-    assert!(!ran.exists(), "curl ran");
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::join_paths(std::iter::once(bin.to_path_buf()).chain(std::env::split_paths(&path)))
+        .expect("a PATH")
+}
+
+/// A model only NVRTC could compile for downloads none without the user's consent, and the
+/// refusal says how to give it. `WARPSPEC_INSTALL_NVRTC` gives it as `--install-nvrtc` does
+#[test]
+#[cfg(target_os = "linux")]
+fn nothing_downloads_an_nvrtc_without_consent() {
+    if nvrtc_here() {
+        return;
+    }
+    let bin = tempfile::tempdir().expect("a temporary directory");
+    let ran = bin.path().join("ran");
+    let path = with_curl(bin.path(), &format!("touch '{}'\nexit 7\n", ran.display()));
+    let cache = tempfile::tempdir().expect("a temporary directory");
+    for (consent, asks) in [(None, false), (Some("0"), false), (Some("1"), true)] {
+        let mut check = nvrtc_check(cache.path(), &["--json"]);
+        check
+            .env_remove("WARPSPEC_NVRTC")
+            .env("WARPSPEC_ARCH", "sm_61")
+            .env("PATH", &path);
+        if let Some(consent) = consent {
+            check.env("WARPSPEC_INSTALL_NVRTC", consent);
+        }
+        let out = check.output().expect("run warpspec");
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(1), "{consent:?}: {v}");
+        assert_eq!(v["error"]["kind"], "gpu_unavailable", "{consent:?}: {v}");
+        assert_eq!(ran.exists(), asks, "{consent:?}: {v}");
+        if !asks {
+            let hint = v["error"]["hint"].as_str().expect("a hint");
+            assert!(
+                hint.starts_with("pass --install-nvrtc (or set WARPSPEC_INSTALL_NVRTC=1)"),
+                "{v}"
+            );
+        }
+    }
+    let installs = cache.path().join("nvrtc");
+    assert_eq!(files_under(&installs), [installs.join("install.lock")]);
+}
+
+/// A download whose SHA-256 is not the pinned one is refused before anything reads it, and no
+/// file of it stays in the cache
+#[test]
+#[cfg(target_os = "linux")]
+fn an_nvrtc_download_with_another_hash_leaves_no_file() {
+    if nvrtc_here() {
+        return;
+    }
+    let bin = tempfile::tempdir().expect("a temporary directory");
+    let ran = bin.path().join("ran");
+    let path = with_curl(
+        bin.path(),
+        &format!(
+            "touch '{}'\n\
+             while [ $# -gt 0 ]; do\n\
+             if [ \"$1\" = -o ]; then printf 'not the archive' > \"$2\"; fi\n\
+             shift\n\
+             done\n\
+             printf 200\n",
+            ran.display()
+        ),
+    );
+    let cache = tempfile::tempdir().expect("a temporary directory");
+    let out = nvrtc_check(cache.path(), &["--json", "--install-nvrtc"])
+        .env_remove("WARPSPEC_NVRTC")
+        .env("WARPSPEC_ARCH", "sm_61")
+        .env("PATH", &path)
+        .output()
+        .expect("run warpspec");
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(1), "{v}");
+    let reason = v["gpu_ineligible"]["blockers"][0]["reason"]
+        .as_str()
+        .expect("a reason");
+    assert!(
+        reason.starts_with("could not install NVRTC")
+            && reason.contains("has SHA-256")
+            && reason.contains("nothing was installed"),
+        "{v}"
+    );
+    assert!(ran.exists(), "the download ran");
+    let installs = cache.path().join("nvrtc");
+    assert_eq!(files_under(&installs), [installs.join("install.lock")]);
+}
+
+/// A download `--install-nvrtc` asks for that fails (here a `curl` that cannot connect), for a
+/// model the direct PTX emitter refuses (an arch older than sm_70), is named among the
+/// check's blockers, ahead of the refusal. Linux only, where warpspec pins a download and the
+/// fake `curl` runs. Skipped where an NVRTC is installed
+#[test]
+#[cfg(target_os = "linux")]
+fn a_failed_nvrtc_download_is_named_where_direct_ptx_refuses() {
+    if nvrtc_here() {
+        return;
+    }
+    let bin = tempfile::tempdir().expect("a temporary directory");
+    let path = with_curl(
+        bin.path(),
+        "echo 'curl: (7) Failed to connect' >&2\nexit 7\n",
+    );
+    let cache = tempfile::tempdir().expect("a temporary directory");
+    let out = nvrtc_check(cache.path(), &["--json", "--install-nvrtc"])
+        .env_remove("WARPSPEC_NVRTC")
+        .env("WARPSPEC_ARCH", "sm_61")
+        .env("PATH", &path)
+        .output()
+        .expect("run warpspec");
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(1), "{v}");
+    let reasons: Vec<&str> = v["gpu_ineligible"]["blockers"]
+        .as_array()
+        .expect("blockers")
+        .iter()
+        .map(|b| b["reason"].as_str().expect("a reason"))
+        .collect();
+    assert_eq!(reasons.len(), 2, "{v}");
+    assert!(
+        reasons[0].starts_with("could not install NVRTC")
+            && reasons[0].contains("curl")
+            && reasons[0].contains("Failed to connect"),
+        "{v}"
+    );
+    assert_eq!(
+        reasons[1], "the direct PTX backend targets sm_70 and newer, not sm_61",
+        "{v}"
+    );
 }
 
 /// A model whose one variable packs into 85 bits, so its state is two words wide
@@ -5373,15 +5644,12 @@ TypeOK == \A i \in 1..5 : f[i] \in {0, 30000, 60000}
 const WIDE_CFG: &str = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n";
 
 /// The direct PTX emitter names an arch older than sm_70 it does not write for, keeping
-/// nothing, and an NVRTC on this machine compiles the same model for it or names the targets
-/// it has
+/// nothing
 #[test]
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
-fn the_default_cuda_backend_takes_nvrtc_for_what_direct_ptx_refuses() {
-    use warpspec_cuda::{CompileError, compile, nvrtc::Nvrtc};
-
+fn direct_ptx_names_an_old_arch_and_keeps_nothing() {
     let cache = tempfile::tempdir().expect("a temporary directory");
-    let [ptx, cuda] = kernel_dirs(cache.path());
+    let [ptx, _] = kernel_dirs(cache.path());
     let model = cuda_model(&JUGS, None);
     let err = compile_direct_error(&model, "sm_61", &ptx);
     assert_eq!(
@@ -5389,14 +5657,20 @@ fn the_default_cuda_backend_takes_nvrtc_for_what_direct_ptx_refuses() {
         "the direct PTX backend targets sm_70 and newer, not sm_61"
     );
     assert!(!cache.path().join("v1/ptx").exists());
-    let nvrtc = match Nvrtc::load() {
-        Ok(nvrtc) => nvrtc,
-        Err(e) => {
-            eprintln!("no NVRTC on this machine ({e}): its half is skipped");
-            return;
-        }
-    };
-    match compile(&nvrtc, &model, "sm_61", Some(&cuda)) {
+}
+
+/// NVRTC compiles the model `direct_ptx_names_an_old_arch_and_keeps_nothing` refuses, or names
+/// the targets it has
+#[test]
+#[ignore = "needs NVRTC: run with --ignored where it is installed"]
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+fn nvrtc_compiles_what_direct_ptx_refuses_or_names_its_archs() {
+    use warpspec_cuda::{CompileError, compile, nvrtc::Nvrtc};
+
+    let cache = tempfile::tempdir().expect("a temporary directory");
+    let [_, cuda] = kernel_dirs(cache.path());
+    let nvrtc = Nvrtc::load().expect("NVRTC");
+    match compile(&nvrtc, &cuda_model(&JUGS, None), "sm_61", Some(&cuda)) {
         Ok(kernels) => has_kernels(kernels.ptx().expect("the PTX"), &SEARCH_KERNELS),
         Err(CompileError::UnsupportedArch {
             arch, supported, ..
@@ -5421,6 +5695,52 @@ fn compile_direct_error(
     }
 }
 
+/// What the direct PTX emitter refuses, an arch older than sm_70, the default backend hands
+/// to NVRTC, found only then: where NVRTC compiles it the check says why it did, and
+/// otherwise the refusal names both reasons, downloading nothing without consent
+#[test]
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+fn the_default_cuda_backend_takes_nvrtc_for_what_direct_ptx_refuses() {
+    let cache = tempfile::tempdir().expect("a temporary directory");
+    let out = nvrtc_check(cache.path(), &["--json"])
+        .env("WARPSPEC_ARCH", "sm_61")
+        .output()
+        .expect("run warpspec");
+    let v = json(&out);
+    let refusal = "the direct PTX backend targets sm_70 and newer, not sm_61";
+    if out.status.code() == Some(0) {
+        assert_eq!(v["result"], "built", "{v}");
+        assert_eq!(
+            Path::new(v["cache"]["dir"].as_str().expect("a dir")),
+            cache.path().join("v1/cuda"),
+            "{v}"
+        );
+        assert!(
+            v["notes"].to_string().contains(&format!(
+                "compiled with NVRTC: the direct PTX backend cannot run this model ({refusal})"
+            )),
+            "{v}"
+        );
+    } else {
+        // no NVRTC, or one too new for sm_61: both reasons, the PTX emitter's among them
+        assert_eq!(v["gpu_ineligible"]["outcome"], "refused", "{v}");
+        let reasons: Vec<&str> = v["gpu_ineligible"]["blockers"]
+            .as_array()
+            .expect("blockers")
+            .iter()
+            .map(|b| b["reason"].as_str().expect("a reason"))
+            .collect();
+        assert_eq!(reasons.len(), 2, "{v}");
+        assert!(reasons.contains(&refusal), "{v}");
+    }
+    assert!(!cache.path().join("nvrtc").exists());
+    let ptx = cache.path().join("v1/ptx");
+    assert!(
+        !ptx.exists() || std::fs::read_dir(&ptx).expect("ptx/").next().is_none(),
+        "{v}"
+    );
+}
+
 /// Kernels every search module defines
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
 const SEARCH_KERNELS: [&str; 6] = [
@@ -5431,6 +5751,43 @@ const SEARCH_KERNELS: [&str; 6] = [
     "ws_vinsert",
     "ws_fingerprints",
 ];
+
+/// `WARPSPEC_CUDA_BACKEND=ptx` on a GPU older than sm_70 refuses the model with advice the
+/// check can follow: NVRTC compiles for it only once that setting is unset, so the hint says
+/// that before naming any download
+#[test]
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+fn direct_ptx_alone_on_an_old_gpu_says_to_unset_the_backend() {
+    let cache = tempfile::tempdir().expect("a temporary directory");
+    let out = nvrtc_check(cache.path(), &["--json", "--install-nvrtc"])
+        .env("WARPSPEC_CUDA_BACKEND", "ptx")
+        .env("WARPSPEC_ARCH", "sm_61")
+        .env_remove("WARPSPEC_NVRTC")
+        .output()
+        .expect("run warpspec");
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(1), "{v}");
+    let blockers = v["gpu_ineligible"]["blockers"]
+        .as_array()
+        .expect("blockers");
+    assert_eq!(blockers.len(), 1, "{v}");
+    let b = &blockers[0];
+    assert_eq!(
+        b["reason"], "the direct PTX backend targets sm_70 and newer, not sm_61",
+        "{v}"
+    );
+    let hint = b["hint"].as_str().expect("a hint");
+    assert!(
+        hint.starts_with("unset WARPSPEC_CUDA_BACKEND (or set it to nvrtc)"),
+        "{v}"
+    );
+    assert!(
+        hint.ends_with("or set WARPSPEC_ARCH if the GPU is not sm_61"),
+        "{v}"
+    );
+    // the flag never downloads where the backend cannot use NVRTC
+    assert!(!cache.path().join("nvrtc").exists());
+}
 
 /// `WARPSPEC_CUDA_BACKEND=ptx` for a GPU older than sm_70 is refused by the arch, for the
 /// search's kernels and the simulation's, and installs nothing
@@ -5449,14 +5806,58 @@ fn direct_ptx_alone_on_an_old_gpu_names_the_arch() {
             }
         }
     }
-    install_nvrtc_is_refused(&[("WARPSPEC_CUDA_BACKEND", "ptx"), ("WARPSPEC_ARCH", "sm_61")]);
+}
+
+/// A liveness check on a GPU older than sm_70 offers no NVRTC download and no backend change:
+/// CUDA runs the liveness pass only with the direct PTX backend's kernels, so `--install-nvrtc`
+/// downloads nothing and no hint names it
+#[test]
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+fn a_liveness_check_on_an_old_gpu_offers_no_nvrtc() {
+    let cache = tempfile::tempdir().expect("a temporary directory");
+    let out = nvrtc_check_of(
+        &[
+            "tests/specs/tier0_liveness/Cycle.tla",
+            "tests/specs/tier0_liveness/CycleOften.cfg",
+        ],
+        cache.path(),
+        &["--json", "--install-nvrtc"],
+    )
+    .env("WARPSPEC_ARCH", "sm_61")
+    .env_remove("WARPSPEC_NVRTC")
+    .env_remove("WARPSPEC_CUDA_BACKEND")
+    .output()
+    .expect("run warpspec");
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(1), "{v}");
+    let blockers = v["gpu_ineligible"]["blockers"]
+        .as_array()
+        .expect("blockers");
+    assert_eq!(
+        blockers[0]["reason"], "the direct PTX backend targets sm_70 and newer, not sm_61",
+        "{v}"
+    );
+    assert_eq!(
+        blockers[0]["hint"],
+        "check on the CPU, as CUDA runs the liveness pass only with the direct PTX backend's kernels, which no NVRTC replaces; or set WARPSPEC_ARCH if the GPU is not sm_61",
+        "{v}"
+    );
+    // WARPSPEC_CUDA_BACKEND is unset and direct PTX has refused, so only skipping helps
+    assert_eq!(blockers.len(), 2, "{v}");
+    assert_eq!(blockers[1]["kind"], "liveness", "{v}");
+    assert_eq!(
+        blockers[1]["hint"],
+        "rerun with --skip-liveness to check safety on the GPU, leaving the liveness PROPERTIES unchecked",
+        "{v}"
+    );
+    assert!(!cache.path().join("nvrtc").exists());
 }
 
 /// The liveness pass has direct PTX's kernels alone, which no NVRTC replaces: they are written
 /// for sm_70 and newer, and an older GPU is refused by its arch with nothing installed
 #[test]
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
-fn a_liveness_check_on_an_old_gpu_offers_no_nvrtc() {
+fn direct_ptx_writes_the_liveness_pass_for_sm_70_and_newer() {
     use warpspec_cuda::{CompileError, live::compile_direct_live};
 
     let cache = tempfile::tempdir().expect("a temporary directory");
@@ -5476,7 +5877,6 @@ fn a_liveness_check_on_an_old_gpu_offers_no_nvrtc() {
     assert!(!cache.path().join("v1/ptx").exists());
     let kernels = compile_direct_live(&model, "sm_70", Some(&ptx)).expect("the kernels");
     assert!(kernels.ptx().contains(".target sm_70"));
-    install_nvrtc_is_refused(&[("WARPSPEC_ARCH", "sm_61")]);
 }
 
 /// Direct PTX writes a model whose variable spans both words of its state, loading and storing
@@ -5538,16 +5938,15 @@ fn direct_ptx_writes_the_simulation_without_nvrtc() {
     assert!(!cache.path().join("v1/cuda").exists());
 }
 
-/// Direct PTX's kernels are cached under `ptx/`, apart from NVRTC's `cuda/`: an NVRTC build of
-/// the same model (where there is one) keys and stores its own, and a second PTX build reads
-/// its PTX back, keyed by the model, so it emits nothing
+/// Direct PTX's kernels are cached under `ptx/`, apart from NVRTC's `cuda/`, and a second PTX
+/// build reads its PTX back, keyed by the model, so it emits nothing
 #[test]
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
 fn direct_ptx_kernels_cache_apart_from_nvrtc() {
-    use warpspec_cuda::compile::{compile, compile_direct};
+    use warpspec_cuda::compile::compile_direct;
 
     let cache = tempfile::tempdir().expect("a temporary directory");
-    let [ptx, cuda] = kernel_dirs(cache.path());
+    let [ptx, _] = kernel_dirs(cache.path());
     let model = cuda_model(&JUGS, None);
     let build = || compile_direct(&model, "sm_89", Some(&ptx)).expect("the kernels");
     let cold = build();
@@ -5566,79 +5965,163 @@ fn direct_ptx_kernels_cache_apart_from_nvrtc() {
     let damaged = build();
     assert!(!damaged.cached());
     assert_eq!(damaged.ptx(), cold.ptx());
+}
 
-    let nvrtc = match warpspec_cuda::nvrtc::Nvrtc::load() {
-        Ok(nvrtc) => nvrtc,
-        Err(e) => {
-            eprintln!("no NVRTC here ({e}): the NVRTC half is skipped");
-            return;
-        }
-    };
+/// NVRTC keys and stores its own build of a model that direct PTX has already built
+#[test]
+#[ignore = "needs NVRTC: run with --ignored where it is installed"]
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+fn nvrtc_kernels_cache_apart_from_direct_ptx() {
+    use warpspec_cuda::compile::{compile, compile_direct};
+
+    let cache = tempfile::tempdir().expect("a temporary directory");
+    let [ptx, cuda] = kernel_dirs(cache.path());
+    let model = cuda_model(&JUGS, None);
+    let direct = compile_direct(&model, "sm_89", Some(&ptx)).expect("the kernels");
+    let nvrtc = warpspec_cuda::nvrtc::Nvrtc::load().expect("NVRTC");
     let other = compile(&nvrtc, &model, "sm_89", Some(&cuda)).expect("the kernels");
     assert!(!other.cached());
-    assert_ne!(other.key(), cold.key());
+    assert_ne!(other.key(), direct.key());
     assert!(cuda.path().join(format!("{}.ptx", other.key())).exists());
 }
 
-/// No environment asks for the NVRTC download either: with none set, or with the consent an
-/// earlier release read, `--install-nvrtc` is refused by name and the cache gains no toolkit
+/// `warpspec check --install-nvrtc` against NVIDIA's server, on a machine with no NVRTC: the
+/// pinned archive downloads, matches its SHA-256 and unpacks NVRTC beside its builtins in the
+/// cache, and the check compiles the model's kernels with that copy, which is on no loader
+/// path. Needs the network, so run it by name:
+/// `cargo test -p warpspec --test check -- --ignored installs_nvidia_s_nvrtc`
 #[test]
+#[ignore = "downloads about 75-115 MB from NVIDIA"]
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
-fn install_nvrtc_is_refused_with_consent_given() {
-    install_nvrtc_is_refused(&[]);
-    install_nvrtc_is_refused(&[("WARPSPEC_INSTALL_NVRTC", "1")]);
+fn installs_nvidia_s_nvrtc_and_compiles_with_it() {
+    let cache = tempfile::tempdir().expect("a temporary directory");
+    let out = nvrtc_check(cache.path(), &["--json", "--install-nvrtc"])
+        .env("WARPSPEC_CUDA_BACKEND", "nvrtc")
+        .env_remove("WARPSPEC_NVRTC")
+        .output()
+        .expect("run warpspec");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v = json(&out);
+    assert_eq!(v["result"], "built", "{v}");
+    // NVRTC and its builtins land side by side under the cache's nvrtc/ directory, unless
+    // discovery found an NVRTC that compiles for sm_120, which leaves nothing to download
+    let installed = cache.path().join("nvrtc");
+    if !installed.exists() {
+        eprintln!("skipped: an NVRTC on this machine compiles for sm_120, so nothing downloaded");
+        return;
+    }
+    let mut files = Vec::new();
+    let mut dirs = vec![installed.clone()];
+    while let Some(d) = dirs.pop() {
+        for e in std::fs::read_dir(&d).expect("the installed NVRTC") {
+            let e = e.expect("an entry");
+            if e.file_type().expect("a type").is_dir() {
+                dirs.push(e.path());
+            } else {
+                files.push(e.path());
+            }
+        }
+    }
+    let named = |prefix: &str| {
+        files.iter().find(|f| {
+            f.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.to_ascii_lowercase().starts_with(prefix))
+        })
+    };
+    let library = named("libnvrtc.so")
+        .or_else(|| named("nvrtc64"))
+        .unwrap_or_else(|| panic!("no NVRTC library under {}: {files:?}", installed.display()));
+    let builtins = named("libnvrtc-builtins")
+        .or_else(|| named("nvrtc-builtins64"))
+        .unwrap_or_else(|| panic!("no builtins under {}: {files:?}", installed.display()));
+    assert_eq!(library.parent(), builtins.parent(), "{files:?}");
 }
 
-/// On a machine with NVRTC and no GPU a model's kernels compile in this process for the arch
-/// asked for, and a second build of it loads them from the cache
+/// `--build-only` for an arch, on a machine with NVRTC and no GPU: the model compiles in this
+/// process, with no runner built, and a second check of it loads the kernels from the cache
 #[test]
+#[ignore = "needs NVRTC: run with --ignored where it is installed"]
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
 fn nvrtc_builds_kernels_ahead_without_a_gpu() {
-    use warpspec_cuda::{compile, nvrtc::Nvrtc};
-
-    let nvrtc = match Nvrtc::load() {
-        Ok(n) => n,
-        Err(e) => {
-            eprintln!("skipped: no NVRTC on this machine ({e})");
-            return;
-        }
-    };
+    let nvrtc = warpspec_cuda::nvrtc::Nvrtc::load().expect("NVRTC");
     // the newest target this NVRTC has, so the test runs with whichever toolkit is installed
     let archs = nvrtc.supported_archs().expect("NVRTC lists its targets");
     let arch = format!("sm_{}", archs.last().expect("a target"));
     let cache = tempfile::tempdir().expect("a temporary directory");
-    let [_, cuda] = kernel_dirs(cache.path());
-    let model = cuda_model(&JUGS, None);
-    let build = || compile(&nvrtc, &model, &arch, Some(&cuda)).expect("the kernels");
+    let build = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .env("WARPSPEC_TIER0", "off")
+            .args([
+                "check",
+                "tests/specs/Jugs.tla",
+                "--gpu",
+                "--build-only",
+                "--json",
+            ])
+            .arg("--cache-dir")
+            .arg(cache.path())
+            .env("WARPSPEC_ARCH", &arch)
+            .env("WARPSPEC_CUDA_BACKEND", "nvrtc")
+            .env_remove("WARPSPEC_NO_GPU")
+            .current_dir(repo())
+            .output()
+            .expect("run warpspec");
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        json(&out)
+    };
     let cold = build();
-    assert!(!cold.cached() && cold.cache_written());
-    let kept = |ext: &str| cuda.path().join(format!("{}.{ext}", cold.key()));
-    let cubin = std::fs::read(kept("cubin")).expect("the CUBIN");
+    assert_eq!(cold["result"], "built", "{cold}");
+    assert_eq!(cold["backend"], "gpu", "{cold}");
+    assert_eq!(cold["cache"]["hit"], false, "{cold}");
+    let key = cold["cache"]["key"].as_str().expect("a cache key");
+    let kernels = cache.path().join("v1/cuda");
+    assert_eq!(
+        Path::new(cold["cache"]["dir"].as_str().expect("a dir")),
+        kernels
+    );
+    let cubin = std::fs::read(kernels.join(format!("{key}.cubin"))).expect("the CUBIN");
     assert_eq!(&cubin[..12], b"WSCUBIN1\x7fELF");
-    let ptx = std::fs::read_to_string(kept("ptx")).expect("the PTX");
-    has_kernels(&ptx, &SEARCH_KERNELS);
+    let ptx = std::fs::read_to_string(kernels.join(format!("{key}.ptx"))).expect("the PTX");
+    for k in [
+        "ws_seed",
+        "ws_expand",
+        "ws_check",
+        "ws_filter",
+        "ws_vinsert",
+        "ws_fingerprints",
+    ] {
+        assert!(
+            ptx.contains(&format!(".entry {k}(")),
+            "{k} is missing from the PTX"
+        );
+    }
     // nothing of the per-spec runner: no model directory and no cargo target
     assert!(!cache.path().join("v1/models").exists());
     assert!(!cache.path().join("v1/target").exists());
 
     let warm = build();
-    assert!(warm.cached());
-    assert_eq!(warm.key(), cold.key());
-    assert_eq!(warm.cubin(), cold.cubin());
+    assert_eq!(warm["cache"]["hit"], true, "{warm}");
+    assert_eq!(warm["cache"]["key"], key, "{warm}");
 }
 
 /// A target the installed NVRTC does not compile for is refused with the toolkit and the
 /// targets it has named, not as a fault in the model's lowering
 #[test]
+#[ignore = "needs NVRTC: run with --ignored where it is installed"]
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
 fn nvrtc_names_a_target_it_does_not_support() {
-    let nvrtc = match warpspec_cuda::nvrtc::Nvrtc::load() {
-        Ok(n) => n,
-        Err(e) => {
-            eprintln!("skipped: no NVRTC on this machine ({e})");
-            return;
-        }
-    };
+    let nvrtc = warpspec_cuda::nvrtc::Nvrtc::load().expect("NVRTC");
     let err = match warpspec_cuda::compile(&nvrtc, &cuda_model(&JUGS, None), "sm_10", None) {
         Ok(_) => panic!("NVRTC compiled for sm_10"),
         Err(e) => e,
@@ -5654,10 +6137,10 @@ fn nvrtc_names_a_target_it_does_not_support() {
     );
 }
 
-/// A violation the exhaustive CUDA search finds gets its counterexample trace from the
-/// zero-rustc CPU runner, with no cargo on PATH: the search's rerun lowers the model for the
-/// Cranelift JIT as a CPU check does. Skipped where no CUDA device runs the search
+/// The GPU rebuilds the counterexample of a violation its exhaustive search finds, the one the
+/// JIT prints, with no CPU runner and no cargo on PATH
 #[test]
+#[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
 #[cfg(target_os = "linux")]
 fn a_cuda_violation_is_traced_without_cargo() {
     let cache = tempfile::tempdir().expect("a temporary directory");
@@ -5678,84 +6161,89 @@ fn a_cuda_violation_is_traced_without_cargo() {
         .output()
         .expect("run warpspec");
     let v = json(&out);
-    if v["error"]["kind"] == "gpu_unavailable" {
-        eprintln!("skipped: no CUDA device runs the search here: {v}");
-        return;
-    }
     assert_eq!(out.status.code(), Some(12), "{v}");
     assert_eq!(v["backend"], "gpu", "{v}");
     assert_eq!(v["violation"]["property"], "NotSolved", "{v}");
-    assert_eq!(v["cpu_backend"], "jit", "{v}");
-    assert!(v["trace"].as_array().is_some_and(|t| t.len() > 1), "{v}");
-    assert!(
-        v["notes"]
-            .to_string()
-            .contains("the CPU runner reconstructed its trace"),
-        "{v}"
-    );
+    assert!(v["cpu_backend"].is_null(), "{v}");
+    let jit = [
+        "check",
+        "tests/specs/Jugs.tla",
+        "--cpu",
+        "--cpu-backend",
+        "jit",
+        "--json",
+    ];
+    let cpu = json(&run(&jit));
+    assert_eq!(v["trace"].as_array().map(Vec::len), Some(7), "{v}");
+    assert_eq!(v["trace"], cpu["trace"], "{v}");
 }
 
+/// `warpspec check` of TracePruned with `backend`, and the exit code it gives
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+fn check_trace_pruned(backend: &str) -> (Option<i32>, Value) {
+    let cache = tempfile::tempdir().expect("a temporary directory");
+    let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .env("WARPSPEC_TIER0", "off")
+        .args(["check", "specs/regress/TracePruned.tla", "--json", backend])
+        .arg("--cache-dir")
+        .arg(cache.path())
+        .env_remove("WARPSPEC_NO_GPU")
+        .env_remove("WARPSPEC_INSTALL_NVRTC")
+        .stdin(std::process::Stdio::null())
+        .current_dir(repo())
+        .output()
+        .expect("run warpspec");
+    (out.status.code(), json(&out))
+}
+
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+const TRACE_PRUNED: [&str; 2] = [
+    "specs/regress/TracePruned.tla",
+    "specs/regress/TracePruned.cfg",
+];
+
+/// The kernels that check the states a CONSTRAINT prunes, and end a counterexample at one
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+const PRUNED_KERNELS: [&str; 4] = ["ws_expand", "ws_tr_eval", "ws_tr_count", "ws_tr_emit"];
+
 /// A model that checks the states its CONSTRAINT prunes, as TLC does, builds for direct PTX
-/// and NVRTC, whose kernels make those checks and whose trace kernels end a counterexample at
-/// the pruned state; where a CUDA device runs the search it finds TLC's violation with the
-/// CPU runner's trace, reconstructed on the GPU
+/// with the kernels that make those checks, and the CPU's trace ends at the pruned state
 #[test]
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
-fn pruned_state_checks_run_on_the_gpu() {
-    let cache = tempfile::tempdir().expect("a temporary directory");
-    let check = |extra: &[&str]| {
-        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
-            .env("WARPSPEC_TIER0", "off")
-            .args(["check", "specs/regress/TracePruned.tla", "--json"])
-            .args(extra)
-            .arg("--cache-dir")
-            .arg(cache.path())
-            .env_remove("WARPSPEC_NO_GPU")
-            .env_remove("WARPSPEC_INSTALL_NVRTC")
-            .stdin(std::process::Stdio::null())
-            .current_dir(repo())
-            .output()
-            .expect("run warpspec");
-        (out.status.code(), json(&out))
-    };
-
-    let model = cuda_model(
-        &[
-            "specs/regress/TracePruned.tla",
-            "specs/regress/TracePruned.cfg",
-        ],
-        None,
-    );
-    let traced = ["ws_expand", "ws_tr_eval", "ws_tr_count", "ws_tr_emit"];
+fn pruned_state_checks_build_for_the_gpu() {
+    let model = cuda_model(&TRACE_PRUNED, None);
     let direct = warpspec_cuda::compile::compile_direct(&model, "sm_89", None).expect("PTX");
-    has_kernels(direct.ptx().expect("the PTX"), &traced);
-    match warpspec_cuda::nvrtc::Nvrtc::load() {
-        Ok(nvrtc) => {
-            let archs = nvrtc.supported_archs().expect("NVRTC lists its targets");
-            let arch = format!("sm_{}", archs.last().expect("a target"));
-            let built = warpspec_cuda::compile(&nvrtc, &model, &arch, None).expect("kernels");
-            has_kernels(built.ptx().expect("the PTX"), &traced);
-        }
-        Err(e) => eprintln!("no NVRTC on this machine ({e}): the NVRTC build is skipped"),
-    }
+    has_kernels(direct.ptx().expect("the PTX"), &PRUNED_KERNELS);
 
     // TLC: Inv is violated at x = 4, a successor Small prunes
-    let (code, cpu) = check(&["--cpu"]);
+    let (code, cpu) = check_trace_pruned("--cpu");
     assert_eq!(code, Some(12), "{cpu}");
     assert_eq!(cpu["violation"]["property"], "Inv", "{cpu}");
     let trace = cpu["trace"].as_array().expect("a trace");
     assert_eq!(trace.len(), 3, "{cpu}");
     assert_eq!(trace[2]["pruned"], true, "{cpu}");
     assert_eq!(trace[2]["tla"]["r"], "[a |-> 4, b |-> \"hi\"]", "{cpu}");
+}
 
-    let (code, v) = check(&["--gpu"]);
-    if v["error"]["kind"] == "gpu_unavailable" {
-        eprintln!("skipped: no CUDA device runs the search here: {v}");
-        return;
-    }
+/// NVRTC builds the same kernels as `pruned_state_checks_build_for_the_gpu`, and the search
+/// finds TLC's violation with the CPU's trace, reconstructed on the GPU
+#[test]
+#[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+fn pruned_state_checks_run_on_the_gpu() {
+    let nvrtc = warpspec_cuda::nvrtc::Nvrtc::load().expect("NVRTC");
+    let archs = nvrtc.supported_archs().expect("NVRTC lists its targets");
+    let arch = format!("sm_{}", archs.last().expect("a target"));
+    let model = cuda_model(&TRACE_PRUNED, None);
+    let built = warpspec_cuda::compile(&nvrtc, &model, &arch, None).expect("kernels");
+    has_kernels(built.ptx().expect("the PTX"), &PRUNED_KERNELS);
+
+    let (_, cpu) = check_trace_pruned("--cpu");
+    let (code, v) = check_trace_pruned("--gpu");
     assert_eq!(code, Some(12), "{v}");
     assert_eq!(v["backend"], "gpu", "{v}");
     assert_eq!(v["violation"]["property"], "Inv", "{v}");
+    assert_eq!(v["trace"].as_array().map(Vec::len), Some(3), "{v}");
     assert_eq!(v["trace"], cpu["trace"], "{v}");
     assert!(
         !v["notes"].to_string().contains("the CPU runner"),
@@ -5772,8 +6260,42 @@ pub mod cuda_fixture;
 #[path = "metal_matrix/fixture.rs"]
 pub mod metal_fixture;
 
-/// A forced GPU check must refuse cleanly or return TLC's pruned initial violation
+/// A forced GPU check without a device refuses, with no part of an answer
 #[test]
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+fn a_cuda_check_of_pruned_states_without_a_device_gives_no_answer() {
+    for spec in [
+        "specs/regress/SpillAllPruned.tla",
+        "specs/regress/SpillFullPruned.tla",
+    ] {
+        let cache = tempfile::tempdir().unwrap();
+        let out = warpspec(&["check", spec, "--gpu", "--json", "--cache-dir"])
+            .arg(cache.path())
+            .env("CUDA_VISIBLE_DEVICES", "")
+            .output()
+            .unwrap();
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(1), "{v}");
+        assert_eq!(v["exit_code"], 1, "{v}");
+        assert_eq!(v["result"], "stopped", "{v}");
+        assert_eq!(v["error"]["kind"], "gpu_unavailable", "{v}");
+        assert_eq!(v["gpu_ineligible"]["outcome"], "refused", "{v}");
+        for field in [
+            "stats",
+            "backend",
+            "violation",
+            "trace",
+            "lasso_trace",
+            "simulation",
+        ] {
+            assert!(v[field].is_null(), "{field}: {v}");
+        }
+    }
+}
+
+/// A forced GPU check returns TLC's pruned initial violation
+#[test]
+#[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
 fn cuda_pruned_initial_cli_never_reports_success() {
     let spec = "specs/regress/SpillAllPruned.tla";
@@ -5783,42 +6305,22 @@ fn cuda_pruned_initial_cli_never_reports_success() {
         .output()
         .unwrap();
     let gpu = json(&out);
-    assert_eq!(gpu["exit_code"], out.status.code().unwrap(), "{gpu}");
+    assert_eq!(out.status.code(), Some(12), "{gpu}");
+    assert_eq!(gpu["exit_code"], 12, "{gpu}");
     assert!(gpu["stats"].is_null(), "{gpu}");
-    match out.status.code() {
-        Some(1) => {
-            assert_eq!(gpu["result"], "stopped", "{gpu}");
-            assert_eq!(gpu["gpu_ineligible"]["outcome"], "refused", "{gpu}");
-            for field in ["backend", "violation", "trace", "lasso_trace", "simulation"] {
-                assert!(gpu[field].is_null(), "{field}: {gpu}");
-            }
-        }
-        Some(12) => {
-            let reference = run(&["check", spec, "--cpu", "--cpu-backend", "interp", "--json"]);
-            let cpu = json(&reference);
-            assert_eq!(reference.status.code(), Some(12), "{cpu}");
-            assert_eq!(gpu["result"], "violation", "{gpu}");
-            assert_eq!(gpu["backend"], "gpu", "{gpu}");
-            assert_eq!(gpu["violation"]["property"], "Inv", "{gpu}");
-            assert_eq!(gpu["trace"], cpu["trace"], "{gpu}");
-        }
-        _ => panic!("unexpected GPU result: {gpu}"),
-    }
+    assert_eq!(gpu["result"], "violation", "{gpu}");
+    assert_eq!(gpu["backend"], "gpu", "{gpu}");
+    assert_eq!(gpu["violation"]["property"], "Inv", "{gpu}");
+    assert_eq!(gpu["trace"], pruned_initial_on_the_cpu()["trace"], "{gpu}");
 }
 
 /// A cold kernel write trims the cache even when the search ends at a pruned successor
 #[test]
+#[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
 fn cuda_pruned_successor_cli_trims_new_kernels() {
     let dir = tempfile::tempdir().unwrap();
     for (compiler, area) in [("ptx", "v1/ptx"), ("nvrtc", "v1/cuda")] {
-        if compiler == "nvrtc" {
-            let dev = cuda_fixture::device();
-            if let Err(error) = warpspec_cuda::nvrtc::Nvrtc::for_device(&dev) {
-                eprintln!("skipped NVRTC comparison: {error}");
-                continue;
-            }
-        }
         let out = warpspec(&[
             "check",
             "specs/regress/SpillFullPruned.tla",
@@ -5832,20 +6334,6 @@ fn cuda_pruned_successor_cli_trims_new_kernels() {
         .output()
         .unwrap();
         let v = json(&out);
-        if v["error"]["kind"] == "gpu_unavailable" {
-            assert_eq!(out.status.code(), Some(1), "{v}");
-            return;
-        }
-        if compiler == "ptx"
-            && v["error"]["kind"] == "build"
-            && let Ok(dev) = warpspec_cuda::driver::Driver::load().and_then(|d| d.device(0))
-            && let (major, minor) = dev.compute_capability()
-            && major * 10 + minor < warpspec_ptx::MIN_SM as i32
-        {
-            assert_eq!(out.status.code(), Some(1), "{v}");
-            eprintln!("skipped CUDA CLI check on pre-Volta GPU {}", dev.arch());
-            continue;
-        }
         assert_eq!(out.status.code(), Some(12), "{v}");
         assert_eq!(v["backend"], "gpu", "{v}");
         assert_eq!(v["violation"]["property"], "Inv", "{v}");
@@ -5856,51 +6344,69 @@ fn cuda_pruned_successor_cli_trims_new_kernels() {
     }
 }
 
-/// TLC fails on Init's only state even though the constraint leaves no state to expand.
-/// The CUDA matrix also checks this endpoint in compact, spill and simulation kernels
-#[test]
+/// The interpreter's report of SpillAllPruned, whose only initial state the constraint prunes
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
-fn an_initial_state_the_constraint_prunes_fails_on_cuda() {
-    use cuda_fixture::device::CudaCompiler;
-    use warpspec_cuda::{CompileError, driver::Driver};
-
+fn pruned_initial_on_the_cpu() -> Value {
     let spec = "specs/regress/SpillAllPruned.tla";
     let reference = run(&["check", spec, "--cpu", "--cpu-backend", "interp", "--json"]);
     let cpu = json(&reference);
     assert_eq!(reference.status.code(), Some(12), "{cpu}");
     assert_eq!(cpu["violation"]["property"], "Inv", "{cpu}");
+    cpu
+}
+
+/// TLC fails on Init's only state even though the constraint leaves no state to expand
+#[test]
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+fn an_initial_state_the_constraint_prunes_fails_on_the_cpu() {
+    let cpu = pruned_initial_on_the_cpu();
     assert_eq!(cpu["trace"].as_array().unwrap().len(), 1);
     assert_eq!(cpu["trace"][0]["pruned"], true);
     assert_eq!(cpu["trace"][0]["tla"]["x"], "1");
     assert!(cpu["stats"].is_null());
-    // this suite also runs on CPU hosts. cuda_matrix requires the device unconditionally
-    if std::env::var_os("WARPSPEC_NO_GPU").is_some_and(|v| !v.is_empty()) {
-        eprintln!("skipped CUDA comparison because WARPSPEC_NO_GPU is set");
-        return;
-    }
-    let dev = match Driver::load().and_then(|driver| driver.device(0)) {
-        Ok(dev) => dev,
-        Err(error) => {
-            eprintln!("skipped CUDA comparison: {error}");
-            return;
-        }
-    };
+}
+
+/// The CUDA kernels fail on the same state with the CPU's trace, in the plain, compact, spill
+/// and simulation programs
+#[test]
+#[ignore = "needs an NVIDIA GPU: run through the GPU queue with --ignored"]
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+fn an_initial_state_the_constraint_prunes_fails_on_cuda() {
+    use cuda_fixture::device::CudaCompiler;
+
+    let cpu = pruned_initial_on_the_cpu();
+    let dev = cuda_fixture::device();
+    let spec = "specs/regress/SpillAllPruned.tla";
+    let spill = tempfile::tempdir().expect("a spill directory");
+    let spill = spill.path().to_str().expect("utf-8 path");
     for backend in [CudaCompiler::DirectPtx, CudaCompiler::Nvrtc] {
-        let rendered = match cuda_fixture::initial(&dev, backend) {
-            Ok(rendered) => rendered,
-            Err(error @ CompileError::ArchTooOld { .. }) => {
-                eprintln!("skipped CUDA comparison: {error}");
-                continue;
-            }
-            Err(error @ (CompileError::Nvrtc(_) | CompileError::UnsupportedArch { .. })) => {
-                eprintln!("skipped NVRTC comparison: {error}");
-                continue;
-            }
-            Err(error) => panic!("{backend:?}: {error}"),
-        };
+        let rendered =
+            cuda_fixture::initial(&dev, backend).unwrap_or_else(|e| panic!("{backend:?}: {e}"));
         assert_eq!(rendered["violation"]["name"], cpu["violation"]["property"]);
         assert_eq!(rendered["trace"], cpu["trace"], "{backend:?}");
-        eprintln!("{backend:?} matched the CPU trace on {}", dev.name());
+        let compiler = match backend {
+            CudaCompiler::DirectPtx => "ptx",
+            CudaCompiler::Nvrtc => "nvrtc",
+        };
+        for extra in [
+            &[][..],
+            &["--compact", "1024"][..],
+            &["--compact", "1024", "--spill", spill][..],
+            &["--simulate"][..],
+        ] {
+            let out = warpspec(&[&["check", spec, "--gpu", "--json"][..], extra].concat())
+                .env("WARPSPEC_CUDA_BACKEND", compiler)
+                .output()
+                .expect("run warpspec");
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(12), "{compiler} {extra:?}: {v}");
+            assert_eq!(v["backend"], "gpu", "{compiler} {extra:?}: {v}");
+            assert_eq!(
+                v["violation"]["property"], "Inv",
+                "{compiler} {extra:?}: {v}"
+            );
+            assert_eq!(v["trace"], cpu["trace"], "{compiler} {extra:?}: {v}");
+        }
     }
 }
 
@@ -5908,9 +6414,8 @@ fn an_initial_state_the_constraint_prunes_fails_on_cuda() {
 #[cfg(all(target_os = "macos", feature = "metal"))]
 mod metal {
     use super::*;
-    use metal_fixture::{compact_options, growing, options, package, settle};
+    use metal_fixture::{compact_options, growing, options, package};
     use warpspec_abi::CapacityKind;
-    use warpspec_abi::wire::claim::{EngineStop, SearchExit, Stop as ClaimStop};
     use warpspec_gpu::LevelStop;
     use warpspec_lir::{Dialect, RunnableGpu};
     use warpspec_metal::compact;
@@ -5979,16 +6484,33 @@ mod metal {
             .unwrap_or_else(|e| panic!("{name}: {e}"))
     }
 
-    /// The buffer that filled in the exact search of `art` under `opts`, which claims no answer
-    fn exact_full(art: &RunnableGpu, opts: &metal_fixture::device::metal::Options) -> CapacityKind {
-        let exit = settle(art, &[], opts).expect("a settled search");
-        match exit.claim().outcome() {
-            SearchExit::Stopped(EngineStop {
-                reason: ClaimStop::Capacity { limit },
-                ..
-            }) => *limit,
-            other => panic!("expected a capacity stop, got {other:?}"),
-        }
+    /// The report of the check `args` under `--gpu`, which Metal answers with exit `code`
+    fn on_metal(args: &[&str], code: i32) -> Value {
+        let args = [args, &["--gpu", "--json"]].concat();
+        let out = run(&args);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(code), "{args:?}: {v}");
+        assert_eq!(v["backend"], "metal", "{args:?}: {v}");
+        v
+    }
+
+    /// Asserts that the check `args` under `--gpu` stops because the buffer `full` filled, naming
+    /// the flag `sized_by` that sizes it
+    fn gpu_fills(args: &[&str], full: &str, sized_by: &str) {
+        let args = [args, &["--gpu", "--json"]].concat();
+        let out = run(&args);
+        let v = json(&out);
+        let why = format!("GPU search reached its {full} capacity limit");
+        assert_stopped(&format!("{args:?}"), &out, &v, ("capacity", &why));
+        let hint = v["error"]["hint"].as_str().expect("a hint");
+        assert!(hint.contains(sized_by), "{args:?}: {v}");
+        let b = &v["gpu_ineligible"]["blockers"][0];
+        assert_eq!(b["kind"], "capacity", "{args:?}: {v}");
+        assert_eq!(
+            b["subject"],
+            serde_json::json!({"kind": "flag", "name": sized_by}),
+            "{args:?}: {v}"
+        );
     }
 
     /// Asserts that `--gpu` refuses the check `args` for `why`, naming `subject` where one part
@@ -6010,15 +6532,28 @@ mod metal {
     /// The report of the default check of `args`, which ends with `code` on the CPU because
     /// the GPU cannot give the answer
     fn cpu_answers(args: &[&str], code: i32, blocker: &str) -> Value {
+        on_cpu(args, code, ("cpu_fallback", blocker))
+    }
+
+    /// The report of a check of `args` that ends with `code` on the CPU, with and without
+    /// `--gpu`, because Metal met a failure it cannot settle
+    fn cpu_settles(args: &[&str], code: i32, blocker: &str) -> Value {
+        let forced = on_cpu(&[args, &["--gpu"]].concat(), code, ("cpu_settled", blocker));
+        let auto = on_cpu(args, code, ("cpu_settled", blocker));
+        for field in ["result", "violation", "trace", "error"] {
+            assert_eq!(forced[field], auto[field], "{args:?} {field}");
+        }
+        auto
+    }
+
+    fn on_cpu(args: &[&str], code: i32, (outcome, blocker): (&str, &str)) -> Value {
         let args = [args, &["--json"]].concat();
         let out = run(&args);
         let v = json(&out);
         assert_eq!(out.status.code(), Some(code), "{args:?}: {v}");
         assert_eq!(v["backend"], "cpu", "{args:?}: {v}");
-        assert_eq!(
-            v["gpu_ineligible"]["outcome"], "cpu_fallback",
-            "{args:?}: {v}"
-        );
+        assert_eq!(v["gpu_ineligible"]["backend"], "metal", "{args:?}: {v}");
+        assert_eq!(v["gpu_ineligible"]["outcome"], outcome, "{args:?}: {v}");
         assert_eq!(
             v["gpu_ineligible"]["blockers"][0]["kind"], blocker,
             "{args:?}: {v}"
@@ -6125,52 +6660,31 @@ mod metal {
         assert_eq!(counts(&v), (1_520_618, 11_238_019, 59));
     }
 
-    /// Init's only state is one the CONSTRAINT prunes, and it fails Inv: TLC reports it. The
-    /// device keeps no such state, so `--gpu` refuses the search and the walks with no answer,
-    /// and the default check gives TLC's on the CPU
     #[test]
     fn an_initial_state_the_constraint_prunes_fails_on_metal() {
+        // Init's only state is one the CONSTRAINT prunes, and it fails Inv: TLC reports it, so
+        // every Metal search and the simulation must too, with no initial state to expand
         let spec = "specs/regress/SpillAllPruned.tla";
         let cpu = json(&run(&["check", spec, "--cpu", "--json"]));
         assert_eq!(cpu["violation"]["property"], "Inv", "{cpu}");
-        assert_eq!(
-            cpu["trace"],
-            serde_json::json!([{"action": "Initial predicate", "pruned": true, "state": 1,
-                "tla": {"x": "1"}, "vars": {"x": 1}}]),
-            "{cpu}"
-        );
-        let construct = "unsupported_construct";
-        for (args, kind, why) in [
-            (
-                &["check", spec][..],
-                "runner",
-                "the GPU does not retain constraint-pruned initial states",
-            ),
-            (
-                &["check", spec, "--simulate"][..],
-                "generation",
-                "GPU walks require a nonempty initial vector with no pruned state",
-            ),
-        ] {
-            gpu_refuses(args, (kind, why), construct);
-            let v = cpu_answers(args, 12, construct);
-            assert_eq!(v["violation"]["property"], "Inv", "{args:?}: {v}");
-            assert_eq!(v["trace"], cpu["trace"], "{args:?}: {v}");
-        }
         let spill = tempfile::tempdir().expect("a spill directory");
         let spill = spill.path().to_str().expect("utf-8 path");
-        for (extra, flag) in [
-            (&["--compact", "1024"][..], "--compact"),
-            (&["--compact", "1024", "--spill", spill][..], "--spill"),
+        for extra in [
+            &[][..],
+            &["--compact", "1024"][..],
+            &["--compact", "1024", "--spill", spill][..],
+            &["--simulate"][..],
         ] {
-            let args = [&["check", spec][..], extra].concat();
-            gpu_refuses_flag(&args, flag);
-            let v = cpu_answers(&args, 12, "mode");
+            let args = [&["check", spec, "--gpu", "--json"][..], extra].concat();
+            let out = run(&args);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(12), "{extra:?}: {v}");
+            assert_eq!(v["backend"], "metal", "{extra:?}: {v}");
             assert_eq!(v["violation"]["property"], "Inv", "{extra:?}: {v}");
             assert_eq!(v["trace"], cpu["trace"], "{extra:?}: {v}");
         }
 
-        // the device searches still stop on the failure Init's metadata records
+        // the device searches themselves stop on it, before any trace
         let (_, art, x) = metal_fixture::all_pruned();
         assert_eq!(x, 1);
         let model = metal_fixture::model(&art);
@@ -6217,20 +6731,15 @@ Next == \\/ x < 255 /\\ x' = x + 1 /\\ y' = y
 ";
     const GRID_CFG: &str = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
 
-    /// The compact set and the spill tier keep TLC's counts on Metal. The CLI takes neither
-    /// mode on the GPU yet, so the Metal searches run on the model the check compiles, beside
-    /// the CPU's exact check of the same spec. Skipped only under `WARPSPEC_NO_GPU`; with it
-    /// unset a missing Metal device fails the test
+    /// The compact set and the spill tier keep TLC's counts on Metal, as `--gpu` and as searches
+    /// of the model the check compiles, beside the CPU's exact check of the same spec. A missing
+    /// Metal device fails the test
     #[test]
     fn compact_and_spill_on_metal_keep_tlc_counts() {
         use metal_fixture::{compact_options, growing, package, settle};
         use warpspec_abi::search_counts::WorkerStop;
         use warpspec_abi::wire::claim::{BfsExit, SearchExit};
 
-        if std::env::var_os("WARPSPEC_NO_GPU").is_some_and(|v| !v.is_empty()) {
-            eprintln!("skipped Metal compact and spill because WARPSPEC_NO_GPU is set");
-            return;
-        }
         let dir = tempfile::tempdir().expect("temp dir");
         let spec = dir.path().join("Grid.tla");
         std::fs::write(&spec, GRID).expect("write spec");
@@ -6278,6 +6787,23 @@ Next == \\/ x < 255 /\\ x' = x + 1 /\\ y' = y
             "{report}"
         );
         assert_eq!(std::fs::read_dir(&spill).expect("spill dir").count(), 0);
+
+        let (spec, tier) = (
+            spec.to_str().expect("utf-8"),
+            spill.to_str().expect("utf-8"),
+        );
+        let small = ["check", spec, "--compact", "1024", "--frontier", "2^12"];
+        let spilled = ["--spill", tier, "--spill-ram", "64K"];
+        let v = on_metal(&[&small[..], &spilled].concat(), 0);
+        assert_eq!(counts(&v), (65_536, 130_561, 511), "{v}");
+        let report = &v["runner"]["extra"]["spill"];
+        assert!(report["flushes"].as_u64().expect("flushes") > 4, "{v}");
+        assert!(report["file_runs"].as_u64().expect("file runs") > 0, "{v}");
+        assert_eq!(std::fs::read_dir(&spill).expect("spill dir").count(), 0);
+        let v = on_metal(&["check", spec, "--compact", "2^14"], 0);
+        assert_eq!(counts(&v), (65_536, 130_561, 511), "{v}");
+        assert_eq!(v["runner"]["extra"]["compact"]["buckets"], 1 << 14, "{v}");
+        gpu_fills(&small, "compact_set_full", "--compact");
 
         // without --spill the set too small for the model stops on its typed capacity limit
         let full = warpspec_metal::compact::run(&model, &compact_options(1024, None))
@@ -6514,8 +7040,7 @@ State 6: <Send(p2, 0)>
             "specs/regress/ChooseNone.tla",
             "specs/regress/ChooseNoneInv.cfg",
         ];
-        let why = "evaluating invariant 1 raised an error the GPU does not record";
-        gpu_refuses(&choose, ("runner", why), "unsupported_construct");
+        cpu_settles(&choose, 76, "unsupported_construct");
         let eval = run_without_rust(dir.path(), &choose);
         assert_eq!(eval.status.code(), Some(76), "{}", stdout(&eval));
         assert_eq!(
@@ -6601,21 +7126,11 @@ State 6: <Send(p2, 0)>
         }
     }
 
-    /// A compact set that fills in the initial level stops the search with no answer, even
-    /// where a state seeded after it filled fails the invariant: the states it dropped were
-    /// never checked, so nothing says which failure comes first. The exact search reports it
+    /// A compact set that fills in the initial level stops the search with its capacity, and a
+    /// state of that level that fails the invariant is the violation the exact search reports
     #[test]
-    fn a_full_compact_set_on_metal_gives_no_verdict() {
-        let spec = "tests/specs/CompactFull.tla";
-        for cfg in [
-            "tests/specs/CompactFull.cfg",
-            "tests/specs/CompactFullNoInv.cfg",
-        ] {
-            gpu_refuses_flag(&["check", spec, cfg, "--compact", "16"], "--compact");
-        }
-
-        // CompactFull's 300,001 initial states over two variables, whose ranges fit the
-        // compiled layout
+    fn full_compact_set_on_metal_still_reports_the_violation() {
+        // 301,000 initial states over two variables, whose ranges fit the compiled layout
         let tla = "---- MODULE CompactFull ----
 EXTENDS Naturals
 VARIABLES x, y
@@ -6635,18 +7150,25 @@ Next == UNCHANGED <<x, y>>
         let dir = tempfile::tempdir().expect("temp dir");
         let spec = dir.path().join("CompactFull.tla");
         std::fs::write(&spec, tla).expect("write spec");
+        let full = dir.path().join("CompactFullNoInv.cfg");
+        std::fs::write(&full, none).expect("write cfg");
         std::fs::write(spec.with_extension("cfg"), inv).expect("write cfg");
-        let spec = spec.to_str().expect("utf-8");
-        let out = run(&["check", spec, "--gpu", "--json"]);
-        let v = json(&out);
-        assert_eq!(out.status.code(), Some(12), "{v}");
-        assert_eq!(v["backend"], "metal", "{v}");
-        assert_eq!(v["violation"]["property"], "Small", "{v}");
-        assert_eq!(
-            v["trace"][0]["vars"],
-            serde_json::json!({"x": 300, "y": 999}),
-            "{v}"
+        let (spec, full) = (spec.to_str().expect("utf-8"), full.to_str().expect("utf-8"));
+        let sized = ["--compact", "16", "--frontier", "2^16"];
+        gpu_fills(
+            &[&["check", spec, full][..], &sized].concat(),
+            "compact_set_full",
+            "--compact",
         );
+        for sized in [&[][..], &sized] {
+            let v = on_metal(&[&["check", spec][..], sized].concat(), 12);
+            assert_eq!(v["violation"]["property"], "Small", "{v}");
+            assert_eq!(
+                v["trace"][0]["vars"],
+                serde_json::json!({"x": 300, "y": 999}),
+                "{v}"
+            );
+        }
     }
 
     /// The walk fills a 16-bucket compact set long before the violation, so the search reaches
@@ -6655,10 +7177,9 @@ Next == UNCHANGED <<x, y>>
     fn spilled_violation_on_metal_has_its_gpu_trace() {
         let dir = tempfile::tempdir().expect("a spill directory");
         let (spec, cfg) = ("tests/specs/SpillTrace.tla", "tests/specs/SpillTrace.cfg");
-        let spilled = ["--spill", dir.path().to_str().expect("utf-8")];
-        let args = ["check", spec, "--compact", "16"];
-        gpu_refuses_flag(&args, "--compact");
-        gpu_refuses_flag(&[&args[..], &spilled].concat(), "--spill");
+        let path = dir.path().to_str().expect("utf-8");
+        let spilled = ["--spill", path, "--spill-ram", "0"];
+        let args = ["check", spec, "--compact", "16", "--frontier", "64"];
 
         let art = artifact(spec, cfg);
         let sized = |spill| {
@@ -6677,11 +7198,14 @@ Next == UNCHANGED <<x, y>>
         let (end, _) = compact_end(&art, &sized(None));
         assert_eq!(end, End::Full(CapacityKind::CompactSetFull));
 
-        // the exact search gives the same failure, and its trace is the walk to the corner
-        let out = run(&["check", spec, "--gpu", "--json"]);
-        let v = json(&out);
-        assert_eq!(out.status.code(), Some(12), "{v}");
-        assert_eq!(v["backend"], "metal", "{v}");
+        gpu_fills(&args, "compact_set_full", "--compact");
+
+        // the spilled search's trace is the exact search's, the walk to the corner
+        let exact = on_metal(&["check", spec], 12);
+        let v = on_metal(&[&args[..], &spilled].concat(), 12);
+        assert_eq!(v["trace"], exact["trace"], "{v}");
+        assert!(v["runner"]["extra"]["compact"].is_object(), "{v}");
+        assert_eq!(std::fs::read_dir(dir.path()).expect("spill dir").count(), 0);
         assert_eq!(v["violation"]["property"], "NotFar", "{v}");
         let steps = v["trace"].as_array().expect("trace array");
         assert_eq!(steps.len(), 121, "{v}");
@@ -6696,33 +7220,34 @@ Next == UNCHANGED <<x, y>>
         gpu_orbit_checks();
     }
 
-    /// A level past a full frontier is incomplete, so a fixed frontier stops with no answer and
-    /// one that may grow finds the violation TLC, with no frontier, reports
+    /// A state of the level past a full frontier still has its invariants checked, and the
+    /// violation outranks the full frontier, as TLC, with no frontier, reports it
     #[test]
     fn an_invariant_past_a_full_frontier_on_metal_still_fails() {
         let (spec, cfg) = (
             "tests/specs/LateFrontierInvariant.tla",
             "tests/specs/LateFrontierInvariant.cfg",
         );
-        gpu_refuses_flag(&["check", spec, "--frontier", "2"], "--frontier");
-        let art = artifact(spec, cfg);
-        assert_eq!(exact_full(&art, &options(2, 2)), CapacityKind::FrontierFull);
-        let model = metal_fixture::model(&art);
+        let model = metal_fixture::model(&artifact(spec, cfg));
+        let fixed = warpspec_metal::bfs::search(&model, &options(2, 2)).expect("a search");
+        assert_eq!(
+            LevelStop::try_from(fixed.plain.stop.expect("a full frontier")),
+            Ok(LevelStop::Capacity(CapacityKind::FrontierFull))
+        );
         let grown = warpspec_metal::bfs::search(&model, &growing(2)).expect("a search");
         assert!(grown.plain.frontier > 2, "{:?}", grown.plain);
         let stop = grown.plain.stop.expect("the violation");
         assert_eq!(stop.err, warpspec_abi::ERR_INVARIANT);
 
-        let out = run(&["check", spec, "--gpu", "--json"]);
-        let v = json(&out);
-        assert_eq!(out.status.code(), Some(12), "{v}");
-        assert_eq!(v["backend"], "metal", "{v}");
-        assert_eq!(v["violation"]["property"], "Inv", "{v}");
-        assert_eq!(counts(&v), (5, 5, 2), "{v}");
-        let xs: Vec<&Value> = (v["trace"].as_array().expect("a trace").iter())
-            .map(|s| &s["vars"]["x"])
-            .collect();
-        assert_eq!(xs, [0, 4], "{v}");
+        for sized in [&[][..], &["--frontier", "2"]] {
+            let v = on_metal(&[&["check", spec][..], sized].concat(), 12);
+            assert_eq!(v["violation"]["property"], "Inv", "{v}");
+            assert_eq!(counts(&v), (5, 5, 2), "{v}");
+            let xs: Vec<&Value> = (v["trace"].as_array().expect("a trace").iter())
+                .map(|s| &s["vars"]["x"])
+                .collect();
+            assert_eq!(xs, [0, 4], "{v}");
+        }
     }
 
     #[test]
@@ -6810,16 +7335,14 @@ Next == UNCHANGED <<x, y>>
             "{text}"
         );
 
-        // an action PROPERTY violation keeps no within-depth order on Metal, so --gpu refuses
-        // it and the default backend hands it to the CPU runner for TLC's first failure
+        // an action PROPERTY violation keeps no within-depth order on Metal, which hands it to
+        // the CPU for TLC's first failure
         let action = [
             "check",
             "specs/regress/LiveCounter.tla",
             "specs/regress/LiveCounterAction.cfg",
         ];
-        let why = "the GPU liveness pass cannot tell which failure TLC reports first: at depth 4 a step violates OnlyInc";
-        gpu_refuses(&action, ("runner", why), "liveness");
-        let v = cpu_answers(&action, 13, "liveness");
+        let v = cpu_settles(&action, 13, "liveness");
         assert_eq!(v["violation"]["kind"], "action", "{v}");
         assert_eq!(v["violation"]["property"], "OnlyInc", "{v}");
         assert_eq!(
@@ -6827,7 +7350,8 @@ Next == UNCHANGED <<x, y>>
             ["Initial predicate", "Inc", "Inc", "Inc", "Reset"]
         );
 
-        // --compact needs the CPU, whose liveness pass checks the same PROPERTIES beside it
+        // the GPU liveness pass keeps its own graph, so --compact leaves the PROPERTIES to the
+        // CPU, whose pass checks them beside it
         let compact = [
             "check",
             "specs/regress/LiveCounter.tla",
@@ -6835,23 +7359,26 @@ Next == UNCHANGED <<x, y>>
             "--compact",
             "16",
         ];
-        gpu_refuses_flag(&compact, "--compact");
+        let out = run(&[&compact[..], &["--gpu", "--json"]].concat());
+        let v = json(&out);
+        let why = "the GPU liveness pass keeps its own state graph, which --compact does not hold";
+        assert_stopped("--compact", &out, &v, ("runner", why));
+        let hint = v["error"]["hint"].as_str().expect("a hint");
+        assert!(hint.contains("--skip-liveness"), "{v}");
         let v = cpu_answers(&compact, 0, "mode");
+        assert_eq!(counts(&v), (4, 5, 4), "{v}");
+        let v = on_metal(&[&compact[..], &["--skip-liveness"]].concat(), 0);
         assert_eq!(counts(&v), (4, 5, 4), "{v}");
     }
 
-    /// The liveness recording fits the table it is given, though the safety search left one that
-    /// size over half full, and the CLI, which takes no `--slots` on the GPU, checks the same
-    /// model with TLC's counts
+    /// A fixed `--slots` holds the safety search, and the liveness recording fits the table it is
+    /// given, though the safety search left one that size over half full
     #[test]
     fn a_fixed_slots_sizes_the_liveness_pass() {
         let (spec, cfg) = ("tests/specs/LiveSlots.tla", "tests/specs/LiveSlots.cfg");
-        gpu_refuses_flag(&["check", spec, cfg, "--slots", "262144"], "--slots");
-        let out = run(&["check", spec, cfg, "--gpu", "--json"]);
-        let v = json(&out);
-        assert_eq!(out.status.code(), Some(0), "{v}");
-        assert_eq!(v["backend"], "metal", "{v}");
+        let v = on_metal(&["check", spec, cfg, "--slots", "262144"], 0);
         assert_eq!(counts(&v), (160_000, 320_001, 799), "{v}");
+        assert_eq!(v["runner"]["extra"]["slots"], 262_144, "{v}");
 
         let model = metal_fixture::model(&artifact(spec, cfg));
         let sized = warpspec_metal::live::Options {
@@ -6868,24 +7395,35 @@ Next == UNCHANGED <<x, y>>
         );
     }
 
-    /// The invariant a safety search finds violated is not the failure TLC reports first where
-    /// a PROPERTY's initial predicate failed before it, so the CPU checks the model, with a
-    /// `--frontier` the GPU search has no use for or without one
+    /// The liveness pass does not order an invariant the safety search found violated after a
+    /// PROPERTY's initial predicate, which TLC reports first, so the CPU settles the check. A
+    /// frontier that fills in the same search changes nothing, and one Init overfills starts none
     #[test]
     fn an_unsized_liveness_pass_goes_to_the_cpu() {
-        for cfg in ["LiveFrontier", "LiveFrontierInit"] {
-            let cfg = format!("tests/specs/{cfg}.cfg");
-            let args = ["check", "tests/specs/LiveFrontier.tla", &cfg];
-            let sized = [&args[..], &["--frontier", "1"]].concat();
-            gpu_refuses_flag(&sized, "--frontier");
-            let why = "a check failed in the search, which the GPU liveness pass does not order among the PROPERTIES' own";
-            gpu_refuses(&args, ("runner", why), "liveness");
-            for (args, blocker) in [(&sized[..], "mode"), (&args[..], "liveness")] {
-                let v = cpu_answers(args, 13, blocker);
-                assert_eq!(v["violation"]["kind"], "initial", "{v}");
-                assert_eq!(v["violation"]["property"], "P", "{v}");
-                assert_eq!(v["trace"].as_array().map(Vec::len), Some(1), "{v}");
-            }
+        let spec = "tests/specs/LiveFrontier.tla";
+        let one = [
+            "check",
+            spec,
+            "tests/specs/LiveFrontier.cfg",
+            "--frontier",
+            "1",
+        ];
+        let two = [
+            "check",
+            spec,
+            "tests/specs/LiveFrontierInit.cfg",
+            "--frontier",
+            "1",
+        ];
+        gpu_fills(&two, "frontier_overflow", "--frontier");
+        for v in [
+            cpu_settles(&one, 13, "liveness"),
+            cpu_settles(&one[..3], 13, "liveness"),
+            cpu_answers(&two, 13, "capacity"),
+            cpu_settles(&two[..3], 13, "liveness"),
+        ] {
+            assert_eq!(v["violation"]["kind"], "initial", "{v}");
+            assert_eq!(v["violation"]["property"], "P", "{v}");
         }
     }
 
@@ -6972,16 +7510,26 @@ Inv == ~(f[1] = 30000 /\\ f[5] = 60000)
 
     #[test]
     fn frontier_past_metals_counts_names_the_flag() {
-        // the kernels count states in uints, so these sizes are past any Mac's GPU, and none
-        // reaches one: the GPU sizes its own frontiers, so --gpu names the flag it refuses
+        // the kernels count states in uints, so these sizes are past any Mac's GPU and none
+        // allocates: 2^31 candidates under --compact, 2^32 frontier states without it, and a
+        // --frontier whose level table would pass u64
         let spec = "tests/specs/Jugs.tla";
-        for (flags, named) in [
-            (&["--compact", "16", "--frontier", "2^31"][..], "--compact"),
-            (&["--compact", "16", "--frontier", "2^62"][..], "--compact"),
-            (&["--frontier", "2^32"][..], "--frontier"),
-            (&["--slots", "2^20", "--frontier", "2^32"][..], "--frontier"),
+        for flags in [
+            &["--compact", "16", "--frontier", "2^31"][..],
+            &["--compact", "16", "--frontier", "2^62"],
+            &["--frontier", "2^32"],
+            &["--slots", "2^20", "--frontier", "2^32"],
         ] {
-            gpu_refuses_flag(&[&["check", spec][..], flags].concat(), named);
+            let out = run(&[&["check", spec, "--gpu", "--json"][..], flags].concat());
+            let v = json(&out);
+            assert_stopped(&format!("{flags:?}"), &out, &v, ("capacity", "--frontier "));
+            let b = &v["gpu_ineligible"]["blockers"][0];
+            assert_eq!(b["kind"], "capacity", "{v}");
+            assert_eq!(
+                b["subject"],
+                serde_json::json!({"kind": "flag", "name": "--frontier"}),
+                "{v}"
+            );
         }
         // the Metal searches refuse the same sizes, and name the count they hold
         let model = metal_fixture::model(&artifact(spec, "tests/specs/Jugs.cfg"));
@@ -7011,55 +7559,54 @@ Inv == ~(f[1] = 30000 /\\ f[5] = 60000)
         assert_eq!(v["gpu_ineligible"]["outcome"], "cpu_fallback", "{v}");
     }
 
-    /// `--build-only` builds the CPU's search alone, so with `--gpu` it stops by name, with
-    /// `--simulate` or without, and caches nothing. A model given a pipeline cache keeps its
-    /// simulation kernels' pipelines there, and the next one loads them all
+    /// `--simulate --build-only` builds the simulation kernels' pipelines into the model's
+    /// archive and says so, where the search's `--build-only` only compiles the MSL
     #[test]
     fn simulate_build_only_on_metal_keeps_its_pipelines() {
-        use warpspec_metal::{CacheDir, runtime::ArchiveUse, sim::Simulator};
-
         let dir = tempfile::tempdir().expect("a temporary directory");
-        for (extra, why) in [
-            (&[][..], "--build-only builds for the CPU, not the GPU"),
-            (
-                &["--simulate"][..],
-                "--build-only builds a search, not --simulate or --generate",
-            ),
-        ] {
-            let args = ["check", "tests/specs/Jugs.tla", "--gpu", "--build-only"];
-            let out = warpspec(&[&args[..], &["--json"], extra].concat())
+        let build = |extra: &[&str]| {
+            let args = [
+                &[
+                    "check",
+                    "tests/specs/Jugs.tla",
+                    "--gpu",
+                    "--build-only",
+                    "--json",
+                ][..],
+                extra,
+            ]
+            .concat();
+            // a cache of its own, so the archive count is this test's alone
+            let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+                .env("WARPSPEC_TIER0", "off")
+                .args(&args)
                 .arg("--cache-dir")
                 .arg(dir.path())
+                .env_remove("WARPSPEC_CACHE_DIR")
                 .env_remove("WARPSPEC_NO_GPU")
+                .current_dir(repo())
                 .output()
                 .expect("run warpspec");
-            let v = json(&out);
-            assert_stopped(&format!("{extra:?}"), &out, &v, ("runner", why));
-            assert_eq!(v["error"]["reason"], "unsupported", "{v}");
-            assert!(v["cache"].is_null(), "{v}");
-        }
-        assert!(!dir.path().join("v1/models").exists());
-
-        let art = artifact("tests/specs/Jugs.tla", "tests/specs/Jugs.cfg");
-        let mut model = metal_fixture::model(&art);
-        model.set_pipeline_cache(Some(CacheDir::root(dir.path())));
-        let archive = || {
-            let sim = Simulator::new(&model, warpspec_metal::StepRule::Successor);
-            sim.expect("the simulation kernels").archive
+            assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+            json(&out)["notes"].to_string()
         };
-        let cold = archive();
-        assert!(
-            matches!(
-                cold,
-                ArchiveUse::On {
-                    loaded: false,
-                    stored: true,
-                    ..
-                }
-            ),
-            "{cold:?}"
-        );
-        assert_eq!(archive().as_str(), "warm");
+        let archives = || {
+            std::fs::read_dir(dir.path().join("v1/metal"))
+                .into_iter()
+                .flatten()
+                .filter(|f| {
+                    f.as_ref()
+                        .is_ok_and(|f| f.path().extension().is_some_and(|x| x == "metalarchive"))
+                })
+                .count()
+        };
+
+        let search = build(&[]);
+        assert!(search.contains("nothing was cached"), "{search}");
+        assert_eq!(archives(), 0);
+        let sim = build(&["--simulate"]);
+        assert!(sim.contains("kept their pipelines in the cache"), "{sim}");
+        assert_eq!(archives(), 1);
     }
 
     /// `--simulate` walks the CPU runner's behaviors from the same seed, so the failure, its
@@ -7104,12 +7651,10 @@ Inv == ~(f[1] = 30000 /\\ f[5] = 60000)
 
         // a standard-module division by zero computing a successor, whose trace names the
         // action and exits 255 as TLC does. The device cannot tell which of several choices
-        // raised it, so --gpu gives no answer and the default backend gives the CPU's
+        // raised it, so the CPU settles it
         let spec = "specs/regress/TraceOverflow.tla";
         let args = ["check", spec, "--simulate", "--seed", "3"];
-        let why = "an evaluation error among several choices requires per-action evaluation";
-        gpu_refuses(&args, ("runner", why), "unsupported_construct");
-        let auto = cpu_answers(&args, 255, "unsupported_construct");
+        let auto = cpu_settles(&args, 255, "unsupported_construct");
         let cpu = sim(spec, &["--cpu"], 255);
         assert_eq!(cpu["error"]["action"], "Div", "{cpu}");
         assert_eq!(auto["trace"], cpu["trace"], "{auto}");
@@ -7140,9 +7685,9 @@ Inv == ~(f[1] = 30000 /\\ f[5] = 60000)
 
     /// A buffer that overflows beside a deadlock or a Next evaluation error on Metal never
     /// lets the check report that secondary failure, since the successors it dropped were not
-    /// checked: a compact, spilled or exact search under sizes too small for a level stops on
-    /// what filled, and one with room, as the CLI's sizes have by growing, gives TLC's
-    /// invariant violation
+    /// checked: the ordered walk settles a compact, spilled or exact search on TLC's invariant
+    /// violation, and a SYMMETRY state whose successors overflow one span, which no partial
+    /// orbit can check, stops on its capacity
     #[test]
     fn capacity_overflow_beside_fault_on_metal_settles_to_tlc_verdict() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -7231,6 +7776,23 @@ Inv == ~(f[1] = 30000 /\\ f[5] = 60000)
             "INIT Init\nNEXT Next\nINVARIANT Inv\nVIEW V\n",
         );
 
+        // the level that fills either buffer is the one that breaks Inv
+        let table_dl = (
+            "MetalPlainTblDl",
+            "---- MODULE MetalPlainTblDl ----\n\
+             EXTENDS Naturals\n\
+             VARIABLES x, y, z\n\
+             Init == x = 0 /\\ y = 0 /\\ z = 0\n\
+             Next ==\n\
+               \\/ (x = 0 /\\ x' = 1 /\\ y' \\in 0..600 /\\ z' = 0)\n\
+               \\/ (x = 1 /\\ y < 600 /\\ x' = 3 /\\ y' = y /\\ z' \\in 1..600)\n\
+               \\/ (x = 1 /\\ y = 0 /\\ x' = 2 /\\ y' = 0 /\\ z' = 0)\n\
+               \\/ (x \\in {2, 3} /\\ UNCHANGED <<x, y, z>>)\n\
+             Inv == x # 2\n\
+             ====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        );
+
         let bounded = |held, spill| {
             let mut opts = compact_options(64, spill);
             (opts.chunk, opts.cands) = (32, held);
@@ -7254,22 +7816,47 @@ Inv == ~(f[1] = 30000 /\\ f[5] = 60000)
         }
         assert_eq!(std::fs::read_dir(&spill).expect("spill dir").count(), 0);
 
-        // a fixed table or frontier too small for the level that breaks Inv gives no answer
-        for (name, tla, cfg) in [plain_dl, view_late] {
-            let art = built(name, tla, cfg);
-            for (opts, full) in [
-                (options(1 << 20, 1 << 20), CapacityKind::TableFull),
-                (options(1024, 1024), CapacityKind::FrontierFull),
-            ] {
-                assert_eq!(exact_full(&art, &opts), full, "{name}");
-            }
-        }
-        for (name, tla, cfg) in [det_dl, sym_dl, det_enc, plain_dl, view_late] {
+        let small = ["--compact", "64", "--frontier", "32"];
+        let spill_path = spill.to_str().expect("utf-8");
+        let spilled = [&small[..], &["--spill", spill_path, "--spill-ram", "0"]].concat();
+        let table = ["--slots", "262144"];
+        let both = [&table[..], &["--frontier", "1024"]].concat();
+        for ((name, tla, cfg), sizes) in [
+            (det_dl, &[&small[..], &spilled[..]][..]),
+            (det_enc, &[&small[..], &spilled[..]]),
+            (sym_dl, &[&small[..], &spilled[..]]),
+            (table_dl, &[&table[..], &both[..]]),
+            (plain_dl, &[&table[..]]),
+            (view_late, &[]),
+        ] {
             let spec = dir.path().join(format!("{name}.tla"));
             std::fs::write(&spec, tla).expect("write tla");
             std::fs::write(spec.with_extension("cfg"), cfg).expect("write cfg");
             let spec = spec.to_str().expect("utf-8");
-            gpu_refuses_flag(&["check", spec, "--slots", "262144"], "--slots");
+            let exact = on_metal(&["check", spec], 12);
+            assert_eq!(exact["violation"]["property"], "Inv", "{name}: {exact}");
+            for sizes in sizes {
+                let args = [&["check", spec][..], sizes].concat();
+                if cfg.contains("SYMMETRY") {
+                    gpu_fills(&args, "frontier_full", "--frontier");
+                    continue;
+                }
+                let v = on_metal(&args, 12);
+                assert_eq!(v["violation"], exact["violation"], "{args:?}: {v}");
+                assert_eq!(v["trace"], exact["trace"], "{args:?}: {v}");
+                assert_eq!(counts(&v), counts(&exact), "{args:?}: {v}");
+            }
+            if name == "FullDl" {
+                // its third level has 4,096 states, and only the one after it breaks Inv
+                let args = [&["check", spec][..], &both].concat();
+                gpu_fills(&args, "frontier_full", "--frontier");
+            }
+            if name == "FullLate" {
+                // the table is full before the search reaches the last parents, one of which
+                // breaks Inv
+                let args = [&["check", spec][..], &table].concat();
+                gpu_fills(&args, "table_full", "--slots");
+            }
             if cfg.contains("VIEW") {
                 // a compact search under a VIEW is refused on every device
                 let args = ["check", spec, "--compact", "64", "--gpu", "--json"];
@@ -7278,16 +7865,9 @@ Inv == ~(f[1] = 30000 /\\ f[5] = 60000)
                 let why = "--compact under the cfg's VIEW is not supported";
                 assert_stopped(&format!("{args:?}"), &out, &v, ("generation", why));
                 assert_eq!(v["error"]["reason"], "unsupported", "{args:?}: {v}");
-            } else {
-                gpu_refuses_flag(&["check", spec, "--compact", "64"], "--compact");
             }
-            let args = ["check", spec, "--gpu", "--no-trace", "--json"];
-            let out = run(&args);
-            let v = json(&out);
-            assert_eq!(out.status.code(), Some(12), "{args:?}: {v}");
-            assert_eq!(v["backend"], "metal", "{args:?}: {v}");
-            assert_eq!(v["violation"]["property"], "Inv", "{args:?}: {v}");
         }
+        assert_eq!(std::fs::read_dir(&spill).expect("spill dir").count(), 0);
     }
 }
 
@@ -7527,7 +8107,7 @@ fn usage_error_with_json_prints_one_object() {
         // a TLA+ file whose name is no module name, which SANY would not read back
         &["--dump-trace-tla", "broken-name.tla"],
         // TLC writes no counterexample file under -dfid, and under -continue only at a
-        // deadlock, which a continued search keeps no trace to write
+        // deadlock, where `warpspec tlc` writes it. `check` keeps its own refusal of the pair
         &["--dump-trace-json", "t.json", "--continue"],
         &["--dump-trace-tla", "t.tla", "--dfid", "3"],
     ] {
@@ -7554,9 +8134,7 @@ fn usage_error_with_json_prints_one_object() {
     assert_eq!(v["error"]["kind"], "usage", "{v}");
     let message = v["error"]["message"].as_str().expect("a message");
     assert!(
-        message.starts_with(
-            "the json counterexample and the tla counterexample would both be written to "
-        ),
+        message.starts_with("--dump-trace-json and --dump-trace-tla would both be written to "),
         "{message}"
     );
 }
@@ -7786,22 +8364,51 @@ fn symmetry_nested_values_and_liveness_match_tlc() {
         ])
     };
     // TLC counts under interpreter, JIT, and automatic selection
-    for (spec, want) in [
-        ("SymSeqRec", (62, 131, 10)),
-        ("SymNested", (1648, 4074, 18)),
-        ("SymVariant", (16, 30, 6)),
-        ("SymAcross", (24, 93, 2)),
-        ("SymZeroWidth", (2, 3, 2)),
-        ("SymShapes", (131, 17031, 3)),
-        ("SymShapeSet", (131, 17031, 3)),
-        ("SymSingleton", (3, 5, 2)),
-        ("SymEmptySeq", (1, 4, 1)),
+    for (dir, spec, cfg, want) in [
+        ("specs/regress", "SymSeqRec", "SymSeqRec", (62, 131, 10)),
+        ("specs/regress", "SymNested", "SymNested", (1648, 4074, 18)),
+        ("specs/regress", "SymVariant", "SymVariant", (16, 30, 6)),
+        ("specs/regress", "SymAcross", "SymAcross", (24, 93, 2)),
+        ("specs/regress", "SymZeroWidth", "SymZeroWidth", (2, 3, 2)),
+        ("specs/regress", "SymShapes", "SymShapes", (131, 17031, 3)),
+        (
+            "specs/regress",
+            "SymShapeSet",
+            "SymShapeSet",
+            (131, 17031, 3),
+        ),
+        ("specs/regress", "SymSingleton", "SymSingleton", (3, 5, 2)),
+        ("specs/regress", "SymEmptySeq", "SymEmptySeq", (1, 4, 1)),
+        // sets that meet in no variable, then sets that do. Taking SymFactorCoupled's sets one
+        // after another would count 49 states
+        ("specs/regress", "SymFactor", "SymFactor", (280, 1961, 13)),
+        ("specs/regress", "SymFactor", "SymFactor3", (210, 1471, 13)),
+        (
+            "specs/regress",
+            "SymFactorCoupled",
+            "SymFactorCoupled",
+            (43, 159, 13),
+        ),
+        ("specs/regress", "SymMapBag", "SymMapBag", (9, 38, 6)),
+        (
+            "specs/sym/SimplifiedFastPaxos",
+            "Paxos",
+            "Paxos",
+            (1207, 13290, 22),
+        ),
+        ("specs/sym/Paxos", "MCVoting", "MCVoting", (77, 451, 11)),
+        (
+            "specs/sym/GermanProtocol",
+            "MCGermanData",
+            "MCGermanData",
+            (852, 2493, 19),
+        ),
     ] {
         for backend in ["interp", "jit", "auto"] {
             let o = run(&[
                 "check",
-                &format!("specs/regress/{spec}.tla"),
-                &format!("specs/regress/{spec}.cfg"),
+                &format!("{dir}/{spec}.tla"),
+                &format!("{dir}/{cfg}.cfg"),
                 "--cpu",
                 "--cpu-backend",
                 backend,
@@ -7815,15 +8422,15 @@ fn symmetry_nested_values_and_liveness_match_tlc() {
                 assert_eq!(v["error"]["reason"], "unsupported", "{spec}: {v}");
                 continue;
             }
-            assert_eq!(o.status.code(), Some(0), "{spec} {backend}: {v}");
+            assert_eq!(o.status.code(), Some(0), "{cfg} {backend}: {v}");
             match backend {
-                "interp" | "jit" => assert_eq!(v["cpu_backend"], backend, "{spec} {backend}: {v}"),
+                "interp" | "jit" => assert_eq!(v["cpu_backend"], backend, "{cfg} {backend}: {v}"),
                 _ => assert!(
                     matches!(v["cpu_backend"].as_str(), Some("interp" | "jit")),
-                    "{spec} {backend}: {v}"
+                    "{cfg} {backend}: {v}"
                 ),
             }
-            assert_eq!(counts(&v), want, "{spec} {backend}");
+            assert_eq!(counts(&v), want, "{cfg} {backend}");
         }
     }
 
@@ -7953,15 +8560,104 @@ fn symmetry_nested_values_and_liveness_match_tlc() {
     assert_eq!(v["lasso_trace"]["back_to"]["action"], "Flip", "{v}");
 }
 
+/// A temporal check under SYMMETRY searches every state and says so, with the PROPERTIES that
+/// need a tableau. In OrbitConstraint the ACTION_CONSTRAINT names one of the permuted values:
+/// TLC 2026.11.28 (`-workers 1`) reports a lasso through `x = a, phase = "R"`, a state the
+/// constraint prunes, and without SYMMETRY the lasso asserted here (exit 13 both times)
 #[test]
-fn orbit_liveness_flag_is_unknown() {
-    let out = run(&[
-        "check",
-        "specs/regress/SymEdges.tla",
-        "--unsafe-symmetry-liveness",
-    ]);
+fn a_temporal_check_under_symmetry_searches_every_state_and_says_so() {
+    let orbit = "tests/specs/OrbitConstraint.tla";
+    let dir = tempfile::tempdir().expect("temp dir");
+    let plain = dir.path().join("Plain.cfg");
+    let cfg = std::fs::read_to_string(repo().join("tests/specs/OrbitConstraint.cfg")).unwrap();
+    std::fs::write(&plain, cfg.replace("SYMMETRY Sym\n", "")).unwrap();
+    let state = |state: u32, x: &str, phase: &str, action: &str| {
+        serde_json::json!({
+            "state": state,
+            "action": action,
+            "vars": {"phase": phase, "x": x},
+            "tla": {"phase": format!("{phase:?}"), "x": x},
+        })
+    };
+    let lasso = serde_json::json!({
+        "stem": [state(1, "a", "start", "Initial predicate")],
+        "cycle": [
+            state(2, "b", "R", "EnterR"),
+            state(3, "b", "S", "StepR"),
+            state(4, "b", "L", "StepS"),
+        ],
+        "back_to": {"state": 2, "action": "StepL"},
+    });
+    for backend in ["interp", "jit", "auto"] {
+        let check = |args: &[&str]| {
+            let fixed = ["check", "--cpu", "--json", "--cpu-backend", backend];
+            let out = run(&[&fixed, args].concat());
+            (out.status.code(), json(&out))
+        };
+        for (args, want) in [
+            (vec![orbit], (4, 7, 3)),
+            (vec![orbit, plain.to_str().unwrap()], (7, 11, 3)),
+        ] {
+            for traced in [true, false] {
+                let flag: &[&str] = if traced { &[] } else { &["--no-trace"] };
+                let (code, v) = check(&[&args, flag].concat());
+                assert_eq!(code, Some(13), "{backend} {args:?}: {v}");
+                assert_eq!(v["violation"]["property"], "Prop", "{backend}: {v}");
+                assert_eq!(counts(&v), want, "{backend} {args:?}");
+                let expected = if traced { &lasso } else { &Value::Null };
+                assert_eq!(v["lasso_trace"], *expected, "{backend} {args:?}: {v}");
+            }
+        }
+
+        for (spec, cfg, tableau) in [
+            ("SymFairExit", "SymFairExit", &[][..]),
+            ("SymMutex", "SymMutexSFStarve", &["Starve"]),
+            ("SymTableau", "SymTableau", &["Prop"]),
+        ] {
+            let (tla, cfg) = (
+                format!("specs/regress/{spec}.tla"),
+                format!("specs/regress/{cfg}.cfg"),
+            );
+            let (_, v) = check(&[&tla, &cfg]);
+            let how = serde_json::json!({
+                "mode": "unreduced",
+                "sound": true,
+                "tableau_properties": tableau,
+            });
+            assert_eq!(v["symmetry_liveness"], how, "{backend} {cfg}: {v}");
+            // a check with no temporal part has nothing to say about it
+            let (code, v) = check(&[&tla, &cfg, "--skip-liveness"]);
+            assert_eq!(code, Some(0), "{backend} {cfg}: {v}");
+            assert!(v["symmetry_liveness"].is_null(), "{backend} {cfg}: {v}");
+        }
+    }
+}
+
+/// The retired option stays a usage error, which says that it can be dropped
+#[test]
+fn the_retired_orbit_liveness_option_can_be_dropped() {
+    let flag = "--unsafe-symmetry-liveness";
+    let out = run(&["check", "specs/regress/SymEdges.tla", flag]);
     assert_eq!(out.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("unexpected argument"));
+    assert!(out.stdout.is_empty());
+    let text = String::from_utf8_lossy(&out.stderr).into_owned();
+    let out = run(&["check", "specs/regress/SymEdges.tla", "--json", flag]);
+    assert_eq!(out.status.code(), Some(1));
+    let v = json(&out);
+    assert_eq!(v["error"]["kind"], "usage", "{v}");
+    for said in [text.as_str(), v["error"]["message"].as_str().unwrap()] {
+        assert!(
+            said.contains(&format!("unexpected argument '{flag}'")),
+            "{said}"
+        );
+        assert!(said.contains("use the full state graph"), "{said}");
+        assert!(said.contains("can be dropped"), "{said}");
+        assert!(!said.contains(&format!("-- {flag}")), "{said}");
+    }
+    // an option no release had gets no such advice
+    let out = run(&["check", "specs/regress/SymEdges.tla", "--unsafe-symmetry"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("dropped"));
 }
 
 /// SYMMETRY over a sparse set, whose permuted members' keys the image sorts again, and over
@@ -7975,7 +8671,7 @@ fn symmetry_over_sparse_sets_and_wide_sequences_matches_tlc() {
         ("specs/regress/SymWideSeq.tla", (4, 5, 3)),
         ("specs/regress/SymWideSplit.tla", (24, 27, 17)),
     ] {
-        for backend in ["jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
             let o = run(&[
                 "check",
                 spec,
@@ -8173,37 +8869,39 @@ fn view_edges_witness_order_and_subscripts_match_tlc() {
             }
         }
     }
-    // two trips around the view cycle return to the initial concrete state, which a compiled
-    // search's replay, one trip long, does not reach
-    let v = declined_then_answered_with(
-        &[
+    // two trips around the view cycle return to the initial concrete state, on every engine
+    for backend in ["interp", "jit", "rustc", "auto"] {
+        let spec = [
             "specs/regress/ViewLive.tla",
             "specs/regress/ViewLiveFail.cfg",
-        ],
-        ("runner", "replay of the counterexample to Settles reaches"),
-        13,
-        (2, 3, 2),
-    );
-    let lasso = &v["lasso_trace"];
-    let states: Vec<_> = lasso["cycle"]
-        .as_array()
-        .expect("a cycle")
-        .iter()
-        .map(|s| (s["vars"]["x"].clone(), s["vars"]["n"].clone()))
-        .collect();
-    assert_eq!(
-        states,
-        [
-            (serde_json::json!(0), serde_json::json!(0)),
-            (serde_json::json!(1), serde_json::json!(1)),
-            (serde_json::json!(0), serde_json::json!(2)),
-            (serde_json::json!(1), serde_json::json!(3))
-        ],
-        "{v}"
-    );
-    assert_eq!(lasso["stem"], serde_json::json!([]), "{v}");
-    assert_eq!(lasso["back_to"]["state"], 1, "{v}");
-    assert_eq!(lasso["back_to"]["action"], "Next", "{v}");
+        ];
+        let on = ["--cpu", "--cpu-backend", backend, "--json"];
+        let o = run(&[&["check"][..], &spec, &on].concat());
+        let v = json(&o);
+        assert_eq!(o.status.code(), Some(13), "{backend}: {v}");
+        assert_eq!(counts(&v), (2, 3, 2), "{backend}: {v}");
+        assert_eq!(v["violation"]["property"], "Settles", "{backend}: {v}");
+        let lasso = &v["lasso_trace"];
+        let states: Vec<_> = lasso["cycle"]
+            .as_array()
+            .expect("a cycle")
+            .iter()
+            .map(|s| (s["vars"]["x"].clone(), s["vars"]["n"].clone()))
+            .collect();
+        assert_eq!(
+            states,
+            [
+                (serde_json::json!(0), serde_json::json!(0)),
+                (serde_json::json!(1), serde_json::json!(1)),
+                (serde_json::json!(0), serde_json::json!(2)),
+                (serde_json::json!(1), serde_json::json!(3))
+            ],
+            "{backend}: {v}"
+        );
+        assert_eq!(lasso["stem"], serde_json::json!([]), "{backend}: {v}");
+        assert_eq!(lasso["back_to"]["state"], 1, "{backend}: {v}");
+        assert_eq!(lasso["back_to"]["action"], "Next", "{backend}: {v}");
+    }
 }
 
 #[test]
@@ -8713,7 +9411,7 @@ mod continue_search {
         assert_eq!(v["error"]["reason"], "unsupported", "{v}");
 
         // TLC -continue: 6 states generated, 5 distinct, depth 5, Inv failing at x = 1 alone
-        for backend in ["jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
             for storage in [&[][..], &["--compact", "1024"]] {
                 let out = run(&[
                     &["check", "specs/regress/GuardedEnumCounter.tla"][..],
@@ -8805,8 +9503,7 @@ fn checkpoint_pauses_and_recover_ends_with_tlc_counts() {
         (Some("paused"), Some(3))
     );
     assert_eq!(v["backend"], "cpu");
-    // a paused search has no totals: its depth is the checkpoint's
-    assert!(v["stats"].is_null(), "{v}");
+    assert_eq!(v["stats"]["depth"], 30, "{v}");
     assert_eq!(v["checkpoint"]["depth"], 30, "{v}");
     assert_eq!(v["checkpoint"]["dir"], d, "{v}");
     assert!(dir.join("manifest.json").is_file());
@@ -9267,6 +9964,15 @@ fn generator_limits_are_flags_that_key_the_model() {
     assert_eq!(counts(&v), (602, 1002, 3), "{v}");
 }
 
+/// The `InternAction` models of `specs/regress`, each with the action that fails in it
+const INTERNED_ACTIONS: [(&str, Option<&str>); 5] = [
+    ("InternActionExists", None),
+    ("InternActionNest", None),
+    ("InternActionRecords", None),
+    ("InternActionError", Some("Past")),
+    ("InternActionErrorNone", Some("None")),
+];
+
 /// An action's `\E` over a set of interned values that assigns inside walks the members as a
 /// loop level of one slot, beside a second bound or inside another `\E`, with the members'
 /// parts indexing packed functions, through a nested EXCEPT path too, and deciding IFs and
@@ -9275,13 +9981,7 @@ fn generator_limits_are_flags_that_key_the_model() {
 /// (specs/regress/manifest.json), on one worker and on four
 #[test]
 fn interned_action_exists_follows_tlc() {
-    for (cfg, action) in [
-        ("InternActionExists", None),
-        ("InternActionNest", None),
-        ("InternActionRecords", None),
-        ("InternActionError", Some("Past")),
-        ("InternActionErrorNone", Some("None")),
-    ] {
+    for (cfg, action) in INTERNED_ACTIONS {
         let (spec, cfg_path, result, want) = regress_verdict(cfg);
         for threads in ["1", "4"] {
             let out = run_without_toolchain(&[
@@ -9315,26 +10015,6 @@ fn interned_action_exists_follows_tlc() {
                 .collect();
             assert_eq!(steps, ["Initial predicate", "Grow"], "{tag}: {v}");
         }
-        // rustc backend agrees too
-        let out = run(&[
-            "check",
-            &spec,
-            &cfg_path,
-            "--cpu",
-            "--cpu-backend",
-            "rustc",
-            "--threads",
-            "1",
-            "--json",
-        ]);
-        let v = json(&out);
-        if let Some(action) = action {
-            assert_eq!(out.status.code(), Some(75), "{cfg} rustc: {v}");
-            assert_eq!(v["error"]["kind"], "next_evaluation", "{cfg} rustc: {v}");
-            assert_eq!(v["error"]["action"], action, "{cfg} rustc: {v}");
-        } else {
-            assert_tlc_verdict(&format!("{cfg} rustc"), &out, &v, &result, want);
-        }
     }
     // a body that forks at a member still walks the members in TLC's order: 49 distinct states
     // of 80 generated, depth 8
@@ -9352,6 +10032,38 @@ fn interned_action_exists_follows_tlc() {
     assert_eq!(counts(&v), (49, 80, 8), "{v}");
 }
 
+/// The rustc runner gives the JIT's answers of [`interned_action_exists_follows_tlc`]
+#[test]
+fn interned_action_exists_follows_tlc_on_rustc() {
+    for (cfg, action) in INTERNED_ACTIONS {
+        let (spec, cfg_path, result, want) = regress_verdict(cfg);
+        for backend in harness::active_backends(&["rustc"]) {
+            let out = run(&[
+                "check",
+                &spec,
+                &cfg_path,
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--threads",
+                "1",
+                "--json",
+            ]);
+            let v = json(&out);
+            if let Some(action) = action {
+                assert_eq!(out.status.code(), Some(75), "{cfg} {backend}: {v}");
+                assert_eq!(
+                    v["error"]["kind"], "next_evaluation",
+                    "{cfg} {backend}: {v}"
+                );
+                assert_eq!(v["error"]["action"], action, "{cfg} {backend}: {v}");
+            } else {
+                assert_tlc_verdict(&format!("{cfg} {backend}"), &out, &v, &result, want);
+            }
+        }
+    }
+}
+
 /// Regression tests for soundness edge cases in interned `\E` loops and sparse-bitset unions:
 /// an empty later bound does not hide a non-set earlier bound (`InternActionBadDom` and
 /// `InternActionBadDomTup`), an earlier member's invariant violation is reported before a
@@ -9363,7 +10075,7 @@ fn interned_action_exists_follows_tlc() {
 /// variable's universe (`SparseBitsetTransientUnion`)
 #[test]
 fn interned_action_exists_and_sparse_union_edge_cases_match_tlc() {
-    for backend in ["auto", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["auto", "jit", "rustc"]) {
         // Non-set first bound (arena int or tuple) before an empty bound -> exit 75
         for cfg in [
             "tests/specs/InternActionBadDom.cfg",
@@ -9573,8 +10285,9 @@ fn interned_specs_check_on_cranelift_without_a_rust_toolchain() {
 }
 
 /// Nested sequences under SYMMETRY and interned values on the Cranelift JIT: a trace decodes
-/// exactly as the rustc runner's does, and a checkpoint saves the arena, so a search paused on
-/// either backend recovers on the JIT with no Rust toolchain and reads the same handles
+/// exactly as the interpreter's and the rustc runner's do, and a checkpoint saves the arena, so
+/// a search paused on either backend recovers on the JIT with no Rust toolchain and reads the
+/// same handles
 #[test]
 fn interned_traces_and_checkpoints_match_on_cranelift_and_rustc() {
     let spec = "specs/regress/InternSymSeqs.tla";
@@ -9599,23 +10312,30 @@ fn interned_traces_and_checkpoints_match_on_cranelift_and_rustc() {
         assert_eq!(v["cpu_backend"], "jit", "{v}");
         (out, v)
     };
-    let rustc = |spec: &str, cfg: &str| {
+    let others = harness::active_backends(&["interp", "rustc"]);
+    let trace = |spec: &str, cfg: &str, backend: &str| {
         let v = json(&run(&[
             "check",
             spec,
             cfg,
             "--cpu",
             "--cpu-backend",
-            "rustc",
+            backend,
             "--json",
         ]));
-        assert_eq!(v["cpu_backend"], "rustc", "{v}");
+        assert_eq!(v["cpu_backend"], backend, "{v}");
         v["trace"].clone()
     };
     let (out, v) = jit(spec, trace_cfg, &[]);
     assert_eq!(out.status.code(), Some(12), "{v}");
     assert_eq!(v["violation"]["property"], "Short", "{v}");
-    assert_eq!(v["trace"], rustc(spec, trace_cfg), "{v}");
+    for backend in &others {
+        assert_eq!(
+            v["trace"],
+            trace(spec, trace_cfg, backend),
+            "{backend}: {v}"
+        );
+    }
     assert_eq!(v["trace"].as_array().map(Vec::len), Some(4), "{v}");
 
     // --continue reports every violation, each with its shortest trace
@@ -9626,30 +10346,39 @@ fn interned_traces_and_checkpoints_match_on_cranelift_and_rustc() {
     // a paused search saves the JIT's arena beside the frontier; one the rustc runner paused
     // saves its own, which the JIT installs before it first interns a value
     // TLC: InternActionNest passes, and PrunedSeqMaps' Inv fails on its third state
-    let pruned = rustc(
-        "tests/specs/PrunedSeqMaps.tla",
-        "tests/specs/PrunedSeqMaps.cfg",
-    );
-    for (name, model, pauser, pause) in [
-        (
-            "cranelift-ckpt-nest",
-            "specs/regress/InternActionNest",
-            "cranelift",
-            "2",
-        ),
-        (
-            "cranelift-ckpt-trace",
-            "tests/specs/PrunedSeqMaps",
-            "cranelift",
-            "1",
-        ),
-        (
-            "cranelift-ckpt-from-rustc",
-            "tests/specs/PrunedSeqMaps",
-            "rustc",
-            "1",
-        ),
-    ] {
+    let pruned: Vec<Value> = others
+        .iter()
+        .map(|backend| {
+            trace(
+                "tests/specs/PrunedSeqMaps.tla",
+                "tests/specs/PrunedSeqMaps.cfg",
+                backend,
+            )
+        })
+        .collect();
+    for (name, model, pauser, pause) in harness::active_rows(
+        [
+            (
+                "cranelift-ckpt-nest",
+                "specs/regress/InternActionNest",
+                "cranelift",
+                "2",
+            ),
+            (
+                "cranelift-ckpt-trace",
+                "tests/specs/PrunedSeqMaps",
+                "cranelift",
+                "1",
+            ),
+            (
+                "cranelift-ckpt-from-rustc",
+                "tests/specs/PrunedSeqMaps",
+                "rustc",
+                "1",
+            ),
+        ],
+        |row| row.2,
+    ) {
         let spec = &format!("{model}.tla")[..];
         let cfg = &format!("{model}.cfg")[..];
         let dir = fresh_dir(name);
@@ -9693,7 +10422,9 @@ fn interned_traces_and_checkpoints_match_on_cranelift_and_rustc() {
         if name != "cranelift-ckpt-nest" {
             assert_eq!(done.status.code(), Some(12), "{name}: {v}");
             assert_eq!(counts(&v), (2, 3, 2), "{name}: {v}");
-            assert_eq!(v["trace"], pruned, "{name}: {v}");
+            for trace in &pruned {
+                assert_eq!(v["trace"], *trace, "{name}: {v}");
+            }
             assert_eq!(
                 v["trace"][2]["tla"]["s"], "<<[a |-> 0], [a |-> 1, b |-> 1]>>",
                 "{v}"
@@ -9798,18 +10529,20 @@ fn interned_liveness_and_simulation_run_on_cranelift() {
         .map(|s| s["tla"]["q"].as_str().expect("q"))
         .collect();
     assert_eq!(qs, want[..4], "{v}");
-    // the rustc runner's generated decoders print the same trace
-    let rustc = run(&[
-        "check",
-        spec,
-        "specs/regress/InternLivePruned.cfg",
-        "--cpu",
-        "--cpu-backend",
-        "rustc",
-        "--json",
-    ]);
-    assert_eq!(rustc.status.code(), Some(12), "{}", stdout(&rustc));
-    assert_eq!(json(&rustc)["trace"], v["trace"], "{v}");
+    // the interpreter and the rustc runner's generated decoders print the same trace
+    for backend in harness::active_backends(&["interp", "rustc"]) {
+        let other = run(&[
+            "check",
+            spec,
+            "specs/regress/InternLivePruned.cfg",
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ]);
+        assert_eq!(other.status.code(), Some(12), "{}", stdout(&other));
+        assert_eq!(json(&other)["trace"], v["trace"], "{v}");
+    }
 
     // the deadlock TLC reports, which --no-deadlock waives
     let (out, v) = check("specs/regress/InternLiveDeadlock.cfg", &["--no-deadlock"]);
@@ -9893,8 +10626,8 @@ fn interned_corpus_models_check_without_a_rust_toolchain() {
 #[test]
 fn interned_coverage_and_state_graph_match_on_cranelift_and_rustc() {
     let dir = tempfile::tempdir().expect("temp dir");
-    let mut seen = Vec::new();
-    for backend in ["cranelift", "rustc"] {
+    let mut dumps = Vec::new();
+    for backend in crate::harness::active_backends(&["cranelift", "rustc"]) {
         let dot = dir.path().join(format!("{backend}.dot"));
         let args = [
             "check",
@@ -9918,21 +10651,27 @@ fn interned_coverage_and_state_graph_match_on_cranelift_and_rustc() {
             .filter(|l| l.starts_with("  <"))
             .map(str::to_string)
             .collect();
-        seen.push((
+        assert_eq!(
             coverage,
-            std::fs::read_to_string(&dot).expect("the dot file"),
-        ));
+            [
+                "  <Init line 8, col 1 to line 8, col 4 of module InternShapes>: 1:1",
+                "  <Grow line 11, col 1 to line 11, col 4 of module InternShapes>: 66:66",
+                "  <Prune line 15, col 1 to line 15, col 5 of module InternShapes>: 40:85",
+            ],
+            "{backend}"
+        );
+        // the graph holds the states and steps the coverage counts
+        let dump = std::fs::read_to_string(&dot).expect("the dot file");
+        let graph = parse_dot(&dump);
+        assert_eq!(graph.states.len(), 107, "{backend}: {dump}");
+        assert_eq!(graph.initial.len(), 1, "{backend}: {dump}");
+        for (action, steps) in [("Grow", 66), ("Prune", 85)] {
+            let taken = graph.edges.iter().filter(|(_, _, a)| a == action).count();
+            assert_eq!(taken, steps, "{backend} {action}: {dump}");
+        }
+        dumps.push(dump);
     }
-    assert_eq!(
-        seen[0].0,
-        [
-            "  <Init line 8, col 1 to line 8, col 4 of module InternShapes>: 1:1",
-            "  <Grow line 11, col 1 to line 11, col 4 of module InternShapes>: 66:66",
-            "  <Prune line 15, col 1 to line 15, col 5 of module InternShapes>: 40:85",
-        ],
-        "{seen:?}"
-    );
-    assert_eq!(seen[0], seen[1]);
+    assert!(dumps.iter().all(|dump| *dump == dumps[0]), "{dumps:?}");
 }
 
 /// An interned model stays off the GPU: the report names the variable and where the spec
@@ -10282,39 +11021,20 @@ fn simulate_checks_pruned_successors_before_a_deadlock() {
 }
 
 /// A pruned successor's sequence one element past Cap's cap is stored whole, so the check
-/// passes as TLC does, with 1 distinct state of 2 generated. Where its wide elements leave no
-/// room for the 13th, the compiled check without widening stops as an encoding overflow and
-/// names it, and the interpreter answers unless the check asked for a compact set
+/// passes as TLC does, with 1 distinct state of 2 generated. Wide elements leave the default
+/// room too small for the 13th. Its bound is proven, so the check gives it the room it needs,
+/// with and without widening
 #[test]
-fn a_pruned_successor_past_its_cap_passes_or_names_what_overflowed() {
+fn a_pruned_successor_past_its_cap_passes() {
     for mode in [&[][..], &["--compact", "1024"], &["--dfid", "4"]] {
-        for (spec, widen, compiles) in [
-            ("PrunedTruncated", false, true),
-            ("PrunedTruncated", true, true),
-            ("PrunedTruncatedWide", false, false),
-            ("PrunedTruncatedWide", true, true),
-        ] {
-            // the interpreter has no compact set to answer with
-            let fits = compiles || mode != ["--compact", "1024"];
-            let what = format!("{spec} {mode:?} widen {widen}");
-            let path = format!("tests/specs/{spec}.tla");
-            let mut args = vec!["check", path.as_str(), "--cpu", "--json"];
-            args.extend(mode);
-            if !widen {
-                args.push("--no-auto-widen");
-            }
-            let out = run(&args);
-            let v = json(&out);
-            if fits {
-                assert_eq!(out.status.code(), Some(0), "{what}: {v}");
-                assert_eq!(counts(&v), (1, 2, 1), "{what}: {v}");
-            } else {
-                assert_eq!(out.status.code(), Some(1), "{what}: {v}");
-                assert_eq!(v["result"], "stopped", "{what}: {v}");
-                assert_eq!(v["error"]["kind"], "encoding_overflow", "{what}: {v}");
-                assert_eq!(v["error"]["cause"]["kind"], "seq_len", "{what}: {v}");
-                assert_eq!(v["error"]["cause"]["at"], "s", "{what}: {v}");
-                assert!(v["stats"].is_null(), "{what}: {v}");
+        for spec in ["PrunedTruncated", "PrunedTruncatedWide"] {
+            for widen in [&["--no-auto-widen"][..], &[]] {
+                let path = format!("tests/specs/{spec}.tla");
+                let args = [&["check", path.as_str(), "--cpu", "--json"], mode, widen].concat();
+                let out = run(&args);
+                let v = json(&out);
+                assert_eq!(out.status.code(), Some(0), "{args:?}: {v}");
+                assert_eq!(counts(&v), (1, 2, 1), "{args:?}: {v}");
             }
         }
     }
@@ -10407,7 +11127,7 @@ fn a_guard_reading_a_value_past_its_variables_cap_follows_tlc() {
 /// under that cap: stored into a variable that holds more, it is kept, as TLC keeps it
 #[test]
 fn an_append_stored_past_its_operands_cap_keeps_the_successor() {
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let out = run(&[
             "check",
             "tests/specs/PrunedAppendWide.tla",
@@ -11206,7 +11926,7 @@ ASSUME PrintT(Range((1 :> 2) (-) (2 :> 1)))"#;
             ),
         )
         .unwrap();
-        for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
+        for backend in crate::harness::active_backends(&[AUTO_COLD, "interp", "jit", "rustc"]) {
             let out = run(&[
                 "check",
                 spec.to_str().unwrap(),
@@ -11235,9 +11955,11 @@ Check == ~IsInjective(P)
 Sort == Cardinality(P) = 2
 Absent == [a |-> 1] \notin P
 ====";
-    for (name, body) in [
+    // a compiled graph can lose the order Java uses for IsInjective
+    for (name, compiled_declines, body) in [
         (
             "FilterOrder",
+            true,
             r"VARIABLES x, y
 F == {g \in [{1} -> {(20 :> x @@ 30 :> 1 @@ 10 :> TRUE)}] : TRUE}
 Init == x = 1 /\ y = 0
@@ -11247,6 +11969,7 @@ Next == /\ \E g \in F : Cardinality({g[1], (10 :> FALSE @@ 20 :> 1 @@ 30 :> 1)})
         ),
         (
             "SubOrder",
+            true,
             r"VARIABLE x
 S == INSTANCE Sub WITH P <- (20 :> x @@ 30 :> 1 @@ 10 :> TRUE)
 Init == x = 1
@@ -11254,6 +11977,7 @@ Next == S!Norm /\ S!Check /\ UNCHANGED x",
         ),
         (
             "SubMembers",
+            false,
             r"VARIABLE x
 S == INSTANCE Sub WITH P <- {<<x, 2>>, <<2, 3>>}
 Init == x = 1
@@ -11268,7 +11992,7 @@ Next == S!Sort /\ S!Absent /\ UNCHANGED x",
         std::fs::write(dir.path().join("Sub.tla"), helper).unwrap();
         std::fs::write(&path, spec).unwrap();
         std::fs::write(path.with_extension("cfg"), "INIT Init NEXT Next").unwrap();
-        for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["interp", AUTO_COLD, "jit", "rustc"]) {
             let out = run(&[
                 "check",
                 path.to_str().unwrap(),
@@ -11280,12 +12004,12 @@ Next == S!Sort /\ S!Absent /\ UNCHANGED x",
                 "--json",
             ]);
             let v = json(&out);
-            // a compiled graph can lose the order Java uses for IsInjective, or the member TLC
-            // compares first
-            if matches!(backend, "jit" | "rustc") && out.status.code() == Some(1) {
-                assert_eq!(v["result"], "stopped");
-                assert_eq!(v["error"]["reason"], "unsupported");
-                assert!(v["stats"].is_null() && v["trace"].is_null());
+            if compiled_declines && matches!(backend, "jit" | "rustc") {
+                let at = format!("{name} {backend}: {v}");
+                assert_eq!(out.status.code(), Some(1), "{at}");
+                assert_eq!(v["result"], "stopped", "{at}");
+                assert_eq!(v["error"]["reason"], "unsupported", "{at}");
+                assert!(v["stats"].is_null() && v["trace"].is_null(), "{at}");
             } else {
                 assert_eq!(out.status.code(), Some(0), "{name} {backend}: {v}");
                 assert_eq!(counts(&v), (1, 2, 1), "{name} {backend}: {v}");
@@ -11314,12 +12038,15 @@ fn prints_require_all_values_to_format_before_emitting_a_line() {
             .unwrap();
             let path = spec.to_str().unwrap();
             let base = ["check", path, "--cpu", "--threads", "1", "--json"];
-            let answers = [
-                &["--cpu-backend", AUTO_COLD][..],
-                &["--cpu-backend", "interp"],
-                &["--cpu-backend", "jit"],
-                &["--cpu-backend", "rustc"],
-            ];
+            let answers = harness::active_rows(
+                [
+                    &["--cpu-backend", AUTO_COLD][..],
+                    &["--cpu-backend", "interp"],
+                    &["--cpu-backend", "jit"],
+                    &["--cpu-backend", "rustc"],
+                ],
+                |flags| harness::selected(flags),
+            );
             // an ASSUME is evaluated before a backend is chosen, while no compiled search can
             // build a set in Next that TLC cannot
             let answers = if exit == 10 {
@@ -11363,7 +12090,7 @@ fn an_unprintable_assumption_cannot_pass_silently() {
             ),
         )
         .unwrap();
-        for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
+        for backend in crate::harness::active_backends(&[AUTO_COLD, "interp", "jit", "rustc"]) {
             let out = run(&[
                 "check",
                 spec.to_str().unwrap(),
@@ -11443,7 +12170,7 @@ fn startup_and_runtime_writes_share_one_interpreter_run() {
     );
     write("Effects.cfg", "INIT Init\nNEXT Next\nINVARIANT Inv\n");
     let spec = dir.path().join("Effects.tla");
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let out = warpspec(&[
             "check",
             spec.to_str().unwrap(),
@@ -11702,67 +12429,76 @@ fn coverage_lists_untaken_actions_where_the_spec_defines_them() {
 fn dump_dot_and_coverage_under_a_view_match_tlc() {
     let dir = tempfile::tempdir_in(target()).expect("temp dir");
     let dot = dir.path().join("view.dot");
-    let out = run(&[
-        "check",
-        "specs/regress/ViewHistory.tla",
-        "--cpu",
-        "--coverage",
-        "--dump-dot",
-        dot.to_str().expect("utf-8 path"),
-        "--json",
-        "--cpu-backend",
-        "rustc",
-    ]);
-    let v = json(&out);
-    assert_eq!(out.status.code(), Some(0), "{v}");
-    let tlc = std::fs::read_to_string(repo().join("results/tlc/dump/viewhistory.dot"))
-        .expect("TLC's dump");
-    assert_eq!(
-        parse_dot(&std::fs::read_to_string(&dot).expect("the dump")),
-        parse_dot(&tlc)
-    );
-    assert_eq!(
-        coverage_rows(&v),
-        [
-            ("Init".to_string(), 1, 1),
-            ("Up".to_string(), 3, 3),
-            ("Down".to_string(), 0, 3)
-        ]
-    );
+    for backend in harness::active_backends(&["jit", "rustc"]) {
+        let out = run(&[
+            "check",
+            "specs/regress/ViewHistory.tla",
+            "--cpu",
+            "--coverage",
+            "--dump-dot",
+            dot.to_str().expect("utf-8 path"),
+            "--json",
+            "--cpu-backend",
+            backend,
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{v}");
+        let tlc = std::fs::read_to_string(repo().join("results/tlc/dump/viewhistory.dot"))
+            .expect("TLC's dump");
+        assert_eq!(
+            parse_dot(&std::fs::read_to_string(&dot).expect("the dump")),
+            parse_dot(&tlc)
+        );
+        assert_eq!(
+            coverage_rows(&v),
+            [
+                ("Init".to_string(), 1, 1),
+                ("Up".to_string(), 3, 3),
+                ("Down".to_string(), 0, 3)
+            ]
+        );
 
-    let out = run(&[
-        "check",
-        "specs/regress/ViewEvalError.tla",
-        "specs/regress/ViewEvalErrorInit.cfg",
-        "--cpu",
-        "--coverage",
-        "--json",
-        "--cpu-backend",
-        "rustc",
-    ]);
-    let v = json(&out);
-    assert_eq!(out.status.code(), Some(75), "{v}");
-    assert_eq!(v["error"]["kind"], "init_evaluation", "{v}");
+        let out = run(&[
+            "check",
+            "specs/regress/ViewEvalError.tla",
+            "specs/regress/ViewEvalErrorInit.cfg",
+            "--cpu",
+            "--coverage",
+            "--json",
+            "--cpu-backend",
+            backend,
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(75), "{v}");
+        assert_eq!(v["error"]["kind"], "view_evaluation", "{v}");
+    }
 
     // with liveness PROPERTIES the liveness pass on the graph of views runs first and gives
     // the plain search's verdict, TLC's: Live holds, and Settles fails, on a lasso only the
     // interpreter closes
-    for (cfg, code, property) in [("ViewLive", 0, None), ("ViewLiveFail", 13, Some("Settles"))] {
+    for (cfg, backend, code, property) in harness::active_rows(
+        [
+            ("ViewLive", "jit", 0, None),
+            ("ViewLive", "rustc", 0, None),
+            ("ViewLiveFail", "auto", 13, Some("Settles")),
+        ],
+        |row| row.1,
+    ) {
         let out = run(&[
             "check",
             "specs/regress/ViewLive.tla",
             &format!("specs/regress/{cfg}.cfg"),
             "--cpu",
             "--cpu-backend",
-            if code == 0 { "rustc" } else { "auto" },
+            backend,
             "--coverage",
             "--json",
         ]);
         let v = json(&out);
-        assert_eq!(out.status.code(), Some(code), "{cfg}: {v}");
+        assert_eq!(out.status.code(), Some(code), "{cfg} {backend}: {v}");
         match property {
-            None => assert_eq!(counts(&v), (2, 3, 2), "{cfg}: {v}"),
-            Some(p) => assert_eq!(v["violation"]["property"], p, "{cfg}: {v}"),
+            None => assert_eq!(counts(&v), (2, 3, 2), "{cfg} {backend}: {v}"),
+            Some(p) => assert_eq!(v["violation"]["property"], p, "{cfg} {backend}: {v}"),
         }
     }
 }
@@ -11810,7 +12546,7 @@ fn dump_dot_labels_each_call_as_tlc_does_on_every_cpu_backend() {
     assert_eq!(tlc.edges.len(), 17);
 
     let dir = tempfile::tempdir().expect("temp dir");
-    for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&[AUTO_COLD, "interp", "jit", "rustc"]) {
         // the compiled pipeline takes no assignment inside Done's `\A`, so the compiled
         // backends check the same model with the assignment outside it
         let spec = match backend {
@@ -11890,9 +12626,9 @@ fn dump_dot_and_coverage_match_tlc() {
         /// TLC 2026.11.28's `-workers 1 -dump dot,actionlabels` of the same model
         oracle: &'static str,
         exit: i32,
-        /// TLC's `-coverage` rows (distinct:generated), with an action's disjuncts summed;
-        /// `None` when the run stops early, where TLC's counts include its trace search
-        coverage: Option<&'static [(&'static str, u64, u64)]>,
+        /// TLC's `-coverage` rows (distinct:generated), with an action's disjuncts summed. A run
+        /// that stops early counts the rebuilding of its trace too
+        coverage: &'static [(&'static str, u64, u64)],
         pruned: u64,
     }
     let cases = [
@@ -11900,7 +12636,7 @@ fn dump_dot_and_coverage_match_tlc() {
             args: &["tests/specs/Jugs.tla", "tests/specs/JugsTypeOK.cfg"],
             oracle: "jugs-ok",
             exit: 0,
-            coverage: Some(&[
+            coverage: &[
                 ("Init", 1, 1),
                 ("FillSmall", 3, 16),
                 ("FillBig", 3, 16),
@@ -11908,7 +12644,7 @@ fn dump_dot_and_coverage_match_tlc() {
                 ("EmptyBig", 1, 16),
                 ("SmallToBig", 3, 16),
                 ("BigToSmall", 3, 16),
-            ]),
+            ],
             pruned: 0,
         },
         Case {
@@ -11916,14 +12652,14 @@ fn dump_dot_and_coverage_match_tlc() {
             args: &["tests/specs/Coverage.tla"],
             oracle: "coverage",
             exit: 0,
-            coverage: Some(&[
+            coverage: &[
                 ("Init", 1, 1),
                 ("Inc", 3, 8),
                 ("Dec", 0, 6),
                 ("Flip", 4, 24),
                 ("Wait", 0, 20),
                 ("Stuck", 0, 0),
-            ]),
+            ],
             pruned: 2,
         },
         Case {
@@ -11931,7 +12667,7 @@ fn dump_dot_and_coverage_match_tlc() {
             args: &["corpus/examples/specifications/transaction_commit/TCommit.tla"],
             oracle: "tcommit",
             exit: 0,
-            coverage: Some(&[("Init", 1, 1), ("Prepare", 13, 27), ("Decide", 20, 66)]),
+            coverage: &[("Init", 1, 1), ("Prepare", 13, 27), ("Decide", 20, 66)],
             pruned: 0,
         },
         Case {
@@ -11939,7 +12675,15 @@ fn dump_dot_and_coverage_match_tlc() {
             args: &["tests/specs/Jugs.tla"],
             oracle: "jugs-notsolved",
             exit: 12,
-            coverage: None,
+            coverage: &[
+                ("Init", 3, 3),
+                ("FillSmall", 2, 24),
+                ("FillBig", 3, 24),
+                ("EmptySmall", 1, 20),
+                ("EmptyBig", 1, 18),
+                ("SmallToBig", 3, 18),
+                ("BigToSmall", 3, 18),
+            ],
             pruned: 0,
         },
         Case {
@@ -11947,7 +12691,7 @@ fn dump_dot_and_coverage_match_tlc() {
             args: &["tests/specs/Countdown.tla"],
             oracle: "countdown",
             exit: 11,
-            coverage: None,
+            coverage: &[("Init", 3, 3), ("Next", 3, 9)],
             pruned: 0,
         },
         Case {
@@ -11956,7 +12700,7 @@ fn dump_dot_and_coverage_match_tlc() {
             args: &["tests/specs/DivStep.tla"],
             oracle: "divstep",
             exit: 12,
-            coverage: None,
+            coverage: &[("Init", 2, 2), ("Big", 1, 3), ("Div", 0, 0)],
             pruned: 0,
         },
         Case {
@@ -11965,7 +12709,7 @@ fn dump_dot_and_coverage_match_tlc() {
             args: &["tests/specs/MultiLabel.tla"],
             oracle: "multilabel",
             exit: 0,
-            coverage: Some(&[("Init", 1, 1), ("A", 1, 1), ("B", 0, 3)]),
+            coverage: &[("Init", 1, 1), ("A", 1, 1), ("B", 0, 3)],
             pruned: 0,
         },
         Case {
@@ -11973,7 +12717,7 @@ fn dump_dot_and_coverage_match_tlc() {
             args: &["tests/specs/OnlyPruned.tla"],
             oracle: "onlypruned",
             exit: 0,
-            coverage: Some(&[("Init", 1, 1), ("Next", 0, 1)]),
+            coverage: &[("Init", 1, 1), ("Next", 0, 1)],
             pruned: 1,
         },
         Case {
@@ -11981,7 +12725,7 @@ fn dump_dot_and_coverage_match_tlc() {
             args: &["tests/specs/InitRank.tla"],
             oracle: "initrank",
             exit: 0,
-            coverage: Some(&[("Init", 2, 2), ("Next", 1, 1)]),
+            coverage: &[("Init", 2, 2), ("Next", 1, 1)],
             pruned: 0,
         },
         Case {
@@ -11989,7 +12733,7 @@ fn dump_dot_and_coverage_match_tlc() {
             args: &["tests/specs/InitRank.tla", "tests/specs/InitRankDead.cfg"],
             oracle: "initrank-dead",
             exit: 11,
-            coverage: None,
+            coverage: &[("Init", 4, 4), ("Next", 0, 0)],
             pruned: 0,
         },
         Case {
@@ -11998,7 +12742,7 @@ fn dump_dot_and_coverage_match_tlc() {
             args: &["tests/specs/MissingAction.tla"],
             oracle: "missingaction",
             exit: 0,
-            coverage: Some(&[("Init", 1, 1), ("Stay", 0, 1), ("Unused", 0, 0)]),
+            coverage: &[("Init", 1, 1), ("Stay", 0, 1), ("Unused", 0, 0)],
             pruned: 0,
         },
     ];
@@ -12044,23 +12788,18 @@ fn dump_dot_and_coverage_match_tlc() {
         );
 
         let rows = coverage_rows(&v);
-        assert_eq!(rows[0].0, "Init", "{}", c.oracle);
-        if let Some(want) = c.coverage {
-            let want: Vec<(String, u64, u64)> = want
-                .iter()
-                .map(|&(a, d, g)| (a.to_string(), d, g))
-                .collect();
-            assert_eq!(rows, want, "{}", c.oracle);
-            assert_eq!(v["coverage_constraint_pruned"], c.pruned, "{}", c.oracle);
+        let want: Vec<(String, u64, u64)> = (c.coverage.iter())
+            .map(|&(a, d, g)| (a.to_string(), d, g))
+            .collect();
+        assert_eq!(rows, want, "{}", c.oracle);
+        assert_eq!(v["coverage_constraint_pruned"], c.pruned, "{}", c.oracle);
+        if c.exit == 0 {
             let (distinct, generated, _) = counts(&v);
             assert_eq!(rows.iter().map(|r| r.1).sum::<u64>(), distinct);
             assert_eq!(rows.iter().map(|r| r.2).sum::<u64>(), generated);
-        } else if c.exit != 75 {
-            assert!(
-                !v["trace"].as_array().expect("a trace").is_empty(),
-                "{}",
-                c.oracle
-            );
+        } else {
+            let trace = v["trace"].as_array().expect("a trace");
+            assert!(!trace.is_empty(), "{}", c.oracle);
         }
     }
 
@@ -12078,7 +12817,8 @@ fn dump_dot_and_coverage_match_tlc() {
     ]);
     assert_eq!(out.status.code(), Some(12));
     let v = json(&out);
-    assert_eq!(coverage_rows(&v)[1], ("Next".to_string(), 1, 1));
+    // TLC generates the three copies again each time it rebuilds the trace
+    assert_eq!(coverage_rows(&v)[1], ("Next".to_string(), 1, 7));
     let g = parse_dot(&std::fs::read_to_string(&dot).expect("the dump"));
     assert_eq!(
         g.edges,
@@ -12149,8 +12889,8 @@ fn dump_dot_and_coverage_match_tlc() {
         assert_eq!((g.states, g.ranks), (vec![], vec![]), "{spec}");
     }
 
-    // an action PROPERTY's dump and coverage stop at the first step that fails it, where TLC's
-    // dump and totals do
+    // an action PROPERTY's dump and totals stop at the first step that fails it, where TLC's do,
+    // and the coverage adds what TLC generates rebuilding the trace to it twice
     let act = dir.path().join("actfirst.dot");
     let act_arg = act.to_str().expect("utf-8 path");
     let out = run(&[
@@ -12173,7 +12913,7 @@ fn dump_dot_and_coverage_match_tlc() {
     );
     assert_eq!(
         coverage_rows(&v),
-        [("Init".to_string(), 1, 1), ("Next".to_string(), 1, 1)]
+        [("Init".to_string(), 2, 2), ("Next".to_string(), 1, 5)]
     );
 
     // and at the first step whose action PROPERTY fails to evaluate: A's step to x = 1, so
@@ -12207,10 +12947,11 @@ fn dump_dot_and_coverage_match_tlc() {
     // a run that ends in an error still reports what it explored: a step that fails to
     // evaluate stops LiveDiv's search before any state is new, and Prop's conjunct fails to
     // evaluate on LiveAssert's first step, x = 0 to itself, where TLC's dump stops too
-    for (spec, extra, code, next, graph) in [
+    // TLC counts Init again where it rebuilds a trace, and Next where it replays the error
+    for (spec, extra, code, init, next, graph) in [
         // Next's division by zero, the Integers module's error, exits 255 as in TLC
-        ("LiveDiv", &["--skip-liveness"][..], 255, (0, 0), (1, 0)),
-        ("LiveAssert", &[][..], 14, (0, 1), (1, 1)),
+        ("LiveDiv", &["--skip-liveness"][..], 255, 2, (0, 0), (1, 0)),
+        ("LiveAssert", &[][..], 14, 1, (0, 5), (1, 1)),
     ] {
         let tla = format!("tests/specs/{spec}.tla");
         let mut args = vec![
@@ -12229,7 +12970,7 @@ fn dump_dot_and_coverage_match_tlc() {
         assert_eq!(
             coverage_rows(&v),
             [
-                ("Init".to_string(), 1, 1),
+                ("Init".to_string(), init, init),
                 ("Next".to_string(), next.0, next.1)
             ],
             "{spec}"
@@ -12536,6 +13277,16 @@ fn a_spilling_check_in_process_killed_by_a_signal_leaves_no_spill_directory() {
     for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
         let spill = fresh_dir(&format!("inproc-spill-sig{sig}"));
         std::fs::create_dir_all(&spill).expect("spill dir");
+        // another process's spill directory, a user's file in one, a user's directory and one
+        // reached through a link are not this check's to remove
+        let outside = fresh_dir(&format!("inproc-spill-sig{sig}-outside"));
+        std::fs::create_dir_all(outside.join("warpspec-spill-1-99")).expect("a linked directory");
+        std::os::unix::fs::symlink(&outside, spill.join("link")).expect("a link");
+        for dir in ["warpspec-spill-1-17", "warpspec-spill-1-18", "keep"] {
+            std::fs::create_dir(spill.join(dir)).expect("another's directory");
+        }
+        let notes = spill.join("warpspec-spill-1-18/notes.txt");
+        std::fs::write(&notes, "keep").expect("a user's file");
         let mut cmd = warpspec(&[
             "check",
             "tests/specs/Slow.tla",
@@ -12579,12 +13330,19 @@ fn a_spilling_check_in_process_killed_by_a_signal_leaves_no_spill_directory() {
         assert_eq!(unsafe { libc::kill(pid as i32, sig) }, 0);
         let status = child.wait().expect("wait for warpspec");
         assert_eq!(status.signal(), Some(sig), "warpspec exits by the signal");
-        let left: Vec<_> = std::fs::read_dir(&spill)
+        let mut left: Vec<_> = std::fs::read_dir(&spill)
             .expect("spill dir")
             .flatten()
-            .map(|e| e.file_name())
+            .map(|e| e.file_name().into_string().expect("utf-8"))
             .collect();
-        assert!(left.is_empty(), "signal {sig} left {left:?}");
+        left.sort();
+        assert_eq!(
+            left,
+            ["keep", "link", "warpspec-spill-1-17", "warpspec-spill-1-18"],
+            "signal {sig}"
+        );
+        assert_eq!(std::fs::read_to_string(&notes).expect("the notes"), "keep");
+        assert!(outside.join("warpspec-spill-1-99").is_dir());
     }
 }
 
@@ -12721,7 +13479,7 @@ fn cpu_backends_agree_with_each_other_and_tlc() {
         let spec = format!("specs/regress/{name}.tla");
         let cfg = format!("specs/regress/{name}.cfg");
         let mut seen: Vec<(&str, Value)> = Vec::new();
-        for backend in ["jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
             let mut args = vec![
                 "check",
                 &spec,
@@ -12849,7 +13607,7 @@ fn negative_arithmetic_and_initial_states_past_bounds_match_tlc() {
     // each check spends most of its time starting up, so they run side by side
     std::thread::scope(|scope| {
         for c in &cases {
-            for &backend in c.backends {
+            for backend in crate::harness::active_backends(c.backends) {
                 scope.spawn(move || {
                     let spec = format!("specs/regress/{}.tla", c.module);
                     let cfg = format!("specs/regress/{}.cfg", c.cfg);
@@ -12933,7 +13691,7 @@ fn several_overflows_from_one_state_agree_across_cpu_backends() {
     {
         let cfg = format!("tests/specs/{cfg}.cfg");
         let mut seen: Vec<(&str, Value)> = Vec::new();
-        for backend in ["jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
             let mut args = vec![
                 "check",
                 "tests/specs/MultiOverflow.tla",
@@ -13281,7 +14039,7 @@ fn cpu_backends_agree_on_liveness() {
     let mut lassos = 0;
     for (spec, cfg, flags, result, code) in &cases {
         let mut seen: Vec<(&str, Value)> = Vec::new();
-        for backend in ["jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
             let mut args = vec![
                 "check",
                 spec,
@@ -13358,7 +14116,7 @@ fn path_without_cargo() -> std::ffi::OsString {
             .is_file()
     };
     let kept: Vec<PathBuf> = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .filter(|d| !exe(d, "cargo") && !exe(d, "rustc"))
+        .filter(|d| !["cargo", "rustc"].iter().any(|tool| exe(d, tool)))
         .collect();
     std::env::join_paths(kept).expect("a PATH")
 }
@@ -13537,8 +14295,9 @@ fn cpu_backend_choice_falls_back_or_refuses() {
     let wide = WIDTH;
     // both jit and rustc share the single LIR lowering (max 512 state words), so a 515-word
     // model stops cleanly on each and falls back to the interpreter under auto
-    for extra in [&["--cpu-backend", "rustc"], &["--cpu-backend", "jit"]] {
-        let out = run(&[&wide[..], extra].concat());
+    for backend in harness::active_backends(&["rustc", "jit"]) {
+        let extra = ["--cpu-backend", backend];
+        let out = run(&[&wide[..], &extra].concat());
         let v = json(&out);
         assert_eq!(out.status.code(), Some(1), "{extra:?}: {v}");
         assert_eq!(v["result"], "stopped", "{extra:?}: {v}");
@@ -13588,23 +14347,25 @@ fn cpu_backend_choice_falls_back_or_refuses() {
         "{v}"
     );
     // the variable picks the backend when the flag does not
-    let out = warpspec(&[
-        "check",
-        "specs/regress/InternActionNest.tla",
-        "--cpu",
-        "--json",
-    ])
-    .env("WARPSPEC_CPU_BACKEND", "rustc")
-    .output()
-    .expect("run warpspec");
-    let v = json(&out);
-    assert_eq!(v["cpu_backend"], "rustc", "{v}");
-    assert_eq!(counts(&v), (158, 727, 8), "{v}");
+    for backend in harness::active_backends(&["interp", "rustc"]) {
+        let out = warpspec(&[
+            "check",
+            "specs/regress/InternActionNest.tla",
+            "--cpu",
+            "--json",
+        ])
+        .env("WARPSPEC_CPU_BACKEND", backend)
+        .output()
+        .expect("run warpspec");
+        let v = json(&out);
+        assert_eq!(v["cpu_backend"], backend, "{v}");
+        assert_eq!(counts(&v), (158, 727, 8), "{v}");
+    }
 }
 
 /// A model that checks the states its CONSTRAINT prunes, as TLC does, runs on the Cranelift
 /// JIT, which makes those checks: `auto` finds the violation only a pruned state shows and
-/// prints its trace as the rustc runner does
+/// prints its trace as the interpreter and the rustc runner do
 #[test]
 fn pruned_state_checks_run_on_the_jit() {
     let args = ["check", "specs/regress/TracePruned.tla", "--cpu", "--json"];
@@ -13614,17 +14375,19 @@ fn pruned_state_checks_run_on_the_jit() {
     assert_eq!(out.status.code(), Some(12), "{v}");
     assert_eq!(v["cpu_backend"], "jit", "{v}");
     assert_eq!(v["violation"]["property"], "Inv", "{v}");
-    let rustc = run(&[&args[..], &["--cpu-backend", "rustc"]].concat());
-    let r = json(&rustc);
-    assert_eq!(rustc.status.code(), Some(12), "{r}");
-    assert_eq!(v["trace"], r["trace"], "{v}\n{r}");
+    for backend in harness::active_backends(&["interp", "rustc"]) {
+        let other = run(&[&args[..], &["--cpu-backend", backend]].concat());
+        let r = json(&other);
+        assert_eq!(other.status.code(), Some(12), "{r}");
+        assert_eq!(v["trace"], r["trace"], "{v}\n{r}");
+    }
     let last = &v["trace"][2];
     assert_eq!(last["pruned"], true, "{v}");
     assert_eq!(last["tla"]["pair"], "{2, 4}", "{v}");
     assert_eq!(last["tla"]["r"], "[a |-> 4, b |-> \"hi\"]", "{v}");
 
     // a PROPERTY's state predicate, checked on the initial states the constraint prunes,
-    // fails there as under the rustc runner
+    // fails there as under the interpreter and the rustc runner
     let args = [
         "check",
         "specs/regress/PrunedStart.tla",
@@ -13634,12 +14397,14 @@ fn pruned_state_checks_run_on_the_jit() {
     ];
     let out = run(&[&args[..], &["--cpu-backend", "jit"]].concat());
     let v = json(&out);
-    let rustc = run(&[&args[..], &["--cpu-backend", "rustc"]].concat());
-    let r = json(&rustc);
     assert_eq!(out.status.code(), Some(13), "{v}");
-    assert_eq!(rustc.status.code(), Some(13), "{r}");
-    assert_eq!(v["violation"], r["violation"], "{v}\n{r}");
-    assert_eq!(v["trace"], r["trace"], "{v}\n{r}");
+    for backend in harness::active_backends(&["interp", "rustc"]) {
+        let other = run(&[&args[..], &["--cpu-backend", backend]].concat());
+        let r = json(&other);
+        assert_eq!(other.status.code(), Some(13), "{r}");
+        assert_eq!(v["violation"], r["violation"], "{v}\n{r}");
+        assert_eq!(v["trace"], r["trace"], "{v}\n{r}");
+    }
 }
 
 /// The code Cranelift compiled is cached, so a second check maps it and compiles nothing. The
@@ -13711,6 +14476,10 @@ fn zero_rustc_backends_cache_their_model() {
     let human = run(&two);
     let text = stdout(&human);
     assert_eq!(human.status.code(), Some(0), "{text}");
+    assert!(
+        text.contains("on the CPU (2 threads) with the Cranelift JIT"),
+        "{text}"
+    );
     assert!(
         text.contains("No error has been found.\n6 states generated, 6 distinct states found"),
         "{text}"
@@ -13858,7 +14627,7 @@ fn a_model_past_64_words_runs_on_every_backend_as_tlc() {
             ("Ok", "ok", 0, (9, 13, 5)),
         ] {
             let cfg = spec.replace(".tla", &format!("{cfg}.cfg"));
-            let mut backends: Vec<(&str, Vec<&str>)> = ["jit", "rustc"]
+            let mut backends: Vec<(&str, Vec<&str>)> = harness::active_backends(&["jit", "rustc"])
                 .into_iter()
                 .map(|b| (b, vec!["--cpu", "--cpu-backend", b, "--threads", "2"]))
                 .collect();
@@ -13914,7 +14683,7 @@ fn a_function_too_wide_to_compile_is_answered_as_tlc() {
         ] {
             let cfg = format!("tests/specs/{cfg}.cfg");
             let args = ["check", &tla, &cfg, "--int-bits", "32", "--cpu", "--json"];
-            for backend in ["jit", "rustc"] {
+            for backend in crate::harness::active_backends(&["jit", "rustc"]) {
                 let out = run(&[&args[..], &["--cpu-backend", backend]].concat());
                 let v = json(&out);
                 assert_eq!(out.status.code(), Some(1), "{cfg} {backend}: {v}");
@@ -13957,7 +14726,7 @@ fn a_512_word_model_runs_in_compact_and_spill_modes() {
     let cfg = spec.replace(".tla", "Ok.cfg");
     let spill = dir.path().join("spill");
     let spill = spill.to_str().expect("utf-8");
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         for mode in [
             &["--compact", "16", "--slots", "128"][..],
             &[
@@ -14013,18 +14782,25 @@ fn a_model_past_the_abi_width_goes_to_the_interpreter() {
     assert_eq!(counts(&v), (3, 3, 3), "TLC's counts: {v}");
     assert_eq!(v["cpu_backend"], "interp", "{v}");
     assert_eq!(v["tier0"]["outcome"], "fallback", "{v}");
-    for backend in ["jit", "rustc"] {
+    let reason = v["tier0"]["reason"].as_str().expect("why it was declined");
+    assert!(
+        reason.contains("a function over more than 64 values"),
+        "{v}"
+    );
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let out = run(&[&args[..], &["--cpu-backend", backend]].concat());
         let v = json(&out);
         assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
         assert_eq!(v["result"], "stopped", "{backend}: {v}");
         assert_eq!(v["error"]["kind"], "generation", "{backend}: {v}");
         assert_eq!(v["error"]["reason"], "unsupported", "{backend}: {v}");
+        assert_eq!(v["error"]["message"], reason, "{backend}: {v}");
     }
 }
 
-/// The JIT runs only the exact code it cached: a file that is cut short, altered by a byte, no
-/// code at all or another model's is compiled again, and the answer stays TLC's
+/// The JIT runs only the exact code it cached: a file that is cut short, altered by a byte or
+/// another model's is compiled again, and one that is no code of warpspec's is left alone. The
+/// answer stays TLC's
 #[test]
 fn the_jit_requires_the_generators_matching_module() {
     let cache = tempfile::tempdir().expect("temp dir");
@@ -14057,8 +14833,6 @@ fn the_jit_requires_the_generators_matching_module() {
     let mut altered = code.clone();
     altered[code.len() / 2] ^= 0xff;
     for (what, bytes) in [
-        ("empty", &[][..]),
-        ("no code", b"not the code"),
         ("cut short", &code[..code.len() - 1]),
         ("altered", &altered),
         ("another model's", &other),
@@ -14069,6 +14843,15 @@ fn the_jit_requires_the_generators_matching_module() {
         assert!(left == code, "{what}: the model's own code is back");
         own(true);
     }
+    for foreign in [&[][..], b"not the code"] {
+        std::fs::write(&path, foreign).expect("put another file there");
+        for _ in 0..2 {
+            own(false);
+            assert_eq!(std::fs::read(&path).expect("the other file"), foreign);
+        }
+    }
+    std::fs::write(&path, &code).expect("put the code back");
+    own(true);
 }
 
 /// Copies the checkpoint directory `from` to a fresh `to`, so each recovery resumes the same
@@ -14107,7 +14890,7 @@ fn a_checkpoint_master_saved_is_refused() {
             format!("tests/specs/{name}.tla"),
             format!("tests/specs/{name}.cfg"),
         );
-        for backend in ["jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
             let copy = dir.join(format!("{name}-{backend}"));
             copy_checkpoint(&saved, &copy);
             let out = run(&[
@@ -14177,7 +14960,7 @@ fn checkpoints_resume_under_every_cpu_backend() {
             "--json",
         ])
     };
-    for saved in ["jit", "rustc"] {
+    for saved in crate::harness::active_backends(&["jit", "rustc"]) {
         let ckpt = dir.join(format!("saved-{saved}"));
         let out = check(saved, "--checkpoint", &ckpt)
             .env("TLAGPU_PAUSE_AT_DEPTH", "3")
@@ -14193,7 +14976,8 @@ fn checkpoints_resume_under_every_cpu_backend() {
             manifest["identity"]["state_words"], 18,
             "{saved}: {manifest}"
         );
-        for (resume, runs) in [("auto", "jit"), ("jit", "jit"), ("rustc", "rustc")] {
+        for resume in crate::harness::active_backends(&["auto", "jit", "rustc"]) {
+            let runs = if resume == "auto" { "jit" } else { resume };
             let copy = dir.join(format!("{saved}-to-{resume}"));
             copy_checkpoint(&ckpt, &copy);
             let out = check(resume, "--recover", &copy)
@@ -14220,7 +15004,7 @@ fn a_checkpoint_from_before_the_fault_flags_is_refused() {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/specs/CheckpointV021");
     let spec = fixture.join("Wide17.tla");
     let spec = spec.to_str().expect("utf-8 path");
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let copy = dir.join(format!("to-{backend}"));
         copy_checkpoint(&fixture.join("saved"), &copy);
         let out = warpspec(&[
@@ -14252,7 +15036,7 @@ fn a_checkpoint_from_before_the_fault_flags_is_refused() {
 }
 
 /// The default CPU backend runs every mode on the Cranelift JIT when it can lower the model, or
-/// on the interpreter where the mode or the spec's prints follow each step in TLC's order, so no
+/// on the interpreter where the spec's prints follow each step in TLC's order, so no
 /// flag quietly builds the rustc runner with cargo
 #[test]
 fn auto_runs_every_mode_without_cargo() {
@@ -14270,8 +15054,8 @@ fn auto_runs_every_mode_without_cargo() {
             "jit",
         ),
         ("simulate", vec![sym, "--simulate", "--depth", "20"], "jit"),
-        ("coverage", vec![sym, "--coverage"], "interp"),
-        ("dump-dot", vec![sym, "--dump-dot", &dot], "interp"),
+        ("coverage", vec![sym, "--coverage"], "jit"),
+        ("dump-dot", vec![sym, "--dump-dot", &dot], "jit"),
         ("int-bits", vec![sym, "--int-bits", "32"], "jit"),
         ("dfid", vec![sym, "--dfid", "5"], "jit"),
         ("checkpoint", vec![sym, "--checkpoint", &ck], "jit"),
@@ -14299,7 +15083,7 @@ fn auto_runs_every_mode_without_cargo() {
 /// -workers 1`) on both CPU backends, where the JIT once printed no trace at all
 #[test]
 fn a_pruned_sequence_of_maps_prints_in_its_trace() {
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let out = run(&[
             "check",
             "tests/specs/PrunedSeqMaps.tla",
@@ -14733,7 +15517,7 @@ mod runtime_builtins {
 
         // the register is read only after a conjunct no state passes, so the compiled search
         // never needs its order
-        for backend in [AUTO_COLD, "jit", "rustc"] {
+        for backend in crate::harness::active_backends(&[AUTO_COLD, "jit", "rustc"]) {
             let (out, v) = check(
                 "RuntimeConstraintRead",
                 &["--cpu", "--cpu-backend", backend],
@@ -14932,8 +15716,7 @@ mod runtime_builtins {
 
     /// Next reaches `x = 1`, which breaks Safe, only through the register an invariant wrote on
     /// a pruned successor. TLC fails to rebuild that step and prints a trace of `x = 0` alone,
-    /// where Safe holds, so it is no counterexample. The check must give both states, or stop
-    /// without any part of an answer
+    /// where Safe holds, so it is no counterexample. The check must give both states
     #[test]
     fn a_register_written_in_an_invariant_does_not_publish_a_partial_trace() {
         let spec = "tests/specs/RuntimeBoundInvariantSet.tla";
@@ -14941,25 +15724,15 @@ mod runtime_builtins {
 
         let out = run(&["check", spec, "--cpu", "--cpu-backend", AUTO_COLD, "--json"]);
         let v = json(&out);
-        match out.status.code() {
-            Some(12) => {
-                assert_eq!(v["violation"]["property"], "Safe", "{v}");
-                let xs: Vec<&str> = v["trace"]
-                    .as_array()
-                    .expect("a trace")
-                    .iter()
-                    .map(|s| s["tla"]["x"].as_str().expect("x"))
-                    .collect();
-                assert_eq!(xs, ["0", "1"], "{v}");
-            }
-            Some(1) => {
-                assert_eq!(v["result"], "stopped", "{v}");
-                for part in ["stats", "violation", "trace"] {
-                    assert!(v[part].is_null(), "{part}: {v}");
-                }
-            }
-            code => panic!("exit {code:?}: {v}"),
-        }
+        assert_eq!(out.status.code(), Some(12), "{v}");
+        assert_eq!(v["violation"]["property"], "Safe", "{v}");
+        let xs: Vec<&str> = v["trace"]
+            .as_array()
+            .expect("a trace")
+            .iter()
+            .map(|s| s["tla"]["x"].as_str().expect("x"))
+            .collect();
+        assert_eq!(xs, ["0", "1"], "{v}");
     }
 
     /// A model whose Next prints checks the invariants on a successor the CONSTRAINT prunes,
@@ -15228,40 +16001,49 @@ mod runtime_builtins {
             stdout(&human)
         );
         assert_eq!(human.status.code(), Some(1), "{err}");
-        let why = "unsupported effect: a GPU target performs no print, register or random effect";
-        for want in [why, "run with --cpu"] {
+        for want in [
+            "`PrintT` is a CPU-only runtime builtin: it prints as states are explored",
+            "(RuntimePrint.tla:7:12)",
+            "`Print` is a CPU-only runtime builtin",
+            "(RuntimePrint.tla:10:12)",
+            "run with --cpu",
+        ] {
             assert!(err.contains(want), "{want}: {err}");
         }
 
-        let blocker = |v: &Value| {
-            let b = &v["gpu_ineligible"]["blockers"][0];
-            assert_eq!(b["kind"], "cpu_only_builtin", "{v}");
-            assert_eq!(b["reason"], why, "{v}");
+        // a check and the report name each builtin and where the spec calls it
+        let named = |v: &Value, blockers: &Value| {
+            let placed: Vec<_> = blockers
+                .as_array()
+                .expect("blockers")
+                .iter()
+                .map(|b| {
+                    assert_eq!(b["kind"], "cpu_only_builtin", "{v}");
+                    (
+                        b["subject"]["name"].as_str().expect("name").to_owned(),
+                        b["location"]["line"].as_u64().expect("line"),
+                        b["location"]["column"].as_u64().expect("column"),
+                    )
+                })
+                .collect();
+            let calls = [("PrintT".into(), 7, 12), ("Print".into(), 10, 12)];
+            assert_eq!(placed, calls, "{v}");
         };
-        let out = check(&["--gpu", "--json"]);
-        let v = json(&out);
-        assert_stopped("--gpu", &out, &v, ("generation", why));
-        assert_eq!(v["error"]["hint"], "run with --cpu", "{v}");
-        assert_eq!(v["gpu_ineligible"]["outcome"], "refused", "{v}");
-        blocker(&v);
-
-        // the report names each builtin and where the spec calls it
+        for walks in [&[][..], &["--simulate"]] {
+            let out = check(&[&["--gpu", "--json"], walks].concat());
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(1), "{v}");
+            assert_eq!(v["error"]["kind"], "generation", "{v}");
+            assert_eq!(
+                v["error"]["hint"], "remove the PrintT calls, or run with --cpu",
+                "{v}"
+            );
+            assert_eq!(v["gpu_ineligible"]["outcome"], "refused", "{v}");
+            named(&v, &v["gpu_ineligible"]["blockers"]);
+        }
         let spec = "specs/regress/RuntimePrint";
         let v = gpu_report(&format!("{spec}.tla"), &format!("{spec}.cfg"));
-        let placed: Vec<_> = v["blockers"]
-            .as_array()
-            .expect("blockers")
-            .iter()
-            .map(|b| {
-                assert_eq!(b["kind"], "cpu_only_builtin", "{v}");
-                (
-                    b["subject"]["name"].as_str().expect("name"),
-                    b["location"]["line"].as_u64().expect("line"),
-                    b["location"]["column"].as_u64().expect("column"),
-                )
-            })
-            .collect();
-        assert_eq!(placed, [("PrintT", 7, 12), ("Print", 10, 12)], "{v}");
+        named(&v, &v["blockers"]);
 
         // without --gpu or --cpu the check goes to the CPU and prints as TLC does
         let out = check(&["--threads", "1", "--json"]);
@@ -15269,7 +16051,7 @@ mod runtime_builtins {
         assert_eq!(out.status.code(), Some(0), "{v}");
         assert_eq!(v["backend"], "cpu", "{v}");
         assert_eq!(v["gpu_ineligible"]["outcome"], "cpu_fallback", "{v}");
-        blocker(&v);
+        named(&v, &v["gpu_ineligible"]["blockers"]);
         assert_eq!(prints(&v), runtime_print_tlc(), "{v}");
     }
 }
@@ -15308,13 +16090,16 @@ fn dump_dot_and_coverage_agree_across_cpu_backends() {
     ];
     let dir = tempfile::tempdir().expect("temp dir");
     for (spec, flags, result, code) in cases {
-        let mut args = vec!["check", spec, "--cpu", "--cpu-backend", "rustc", "--json"];
-        args.extend_from_slice(flags);
-        let plain = json(&run(&args));
-        assert_eq!(plain["result"], result, "{spec} {flags:?}: {plain}");
-
         let mut seen = Vec::new();
-        for backend in ["jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
+            let mut args = vec!["check", spec, "--cpu", "--cpu-backend", backend, "--json"];
+            args.extend_from_slice(flags);
+            let plain = json(&run(&args));
+            assert_eq!(
+                plain["result"], result,
+                "{spec} {flags:?} {backend}: {plain}"
+            );
+
             let dot = dir.path().join(format!("{backend}.dot"));
             let dot_arg = dot.to_str().expect("utf-8 path");
             // no --cpu: the flags take the check to the CPU themselves
@@ -15381,25 +16166,27 @@ fn dump_dot_and_coverage_check_pruned_states() {
             2,
         ),
     ] {
-        let out = run(&[
-            "check",
-            &format!("{spec}.tla"),
-            &format!("{cfg}.cfg"),
-            "--cpu-backend",
-            "rustc",
-            "--coverage",
-            "--dump-dot",
-            dot.to_str().expect("utf-8 path"),
-            "--json",
-        ]);
-        let v = json(&out);
-        assert_eq!(out.status.code(), Some(12), "{cfg}: {v}");
-        assert_eq!(v["violation"]["property"], inv, "{cfg}: {v}");
-        assert_eq!(
-            v["trace"].as_array().map(Vec::len),
-            Some(states),
-            "{cfg}: {v}"
-        );
+        for backend in harness::active_backends(&["jit", "rustc"]) {
+            let out = run(&[
+                "check",
+                &format!("{spec}.tla"),
+                &format!("{cfg}.cfg"),
+                "--cpu-backend",
+                backend,
+                "--coverage",
+                "--dump-dot",
+                dot.to_str().expect("utf-8 path"),
+                "--json",
+            ]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(12), "{cfg} {backend}: {v}");
+            assert_eq!(v["violation"]["property"], inv, "{cfg} {backend}: {v}");
+            assert_eq!(
+                v["trace"].as_array().map(Vec::len),
+                Some(states),
+                "{cfg} {backend}: {v}"
+            );
+        }
     }
 }
 
@@ -15416,15 +16203,6 @@ fn evaluation_failures_stop_the_dump_in_order_on_every_cpu_backend() {
     let dir = tempfile::tempdir().expect("temp dir");
     for name in ["FailOrder", "OverflowRepeat", "Prefix"] {
         let spec = format!("tests/specs/{name}.tla");
-        let plain = json(&run(&[
-            "check",
-            &spec,
-            "--cpu",
-            "--cpu-backend",
-            "rustc",
-            "--json",
-        ]));
-        assert_eq!(plain["result"], "error", "{name}: {plain}");
         let mut tlc = parse_dot(
             &std::fs::read_to_string(
                 repo().join(format!("results/tlc/dump/{}.dot", name.to_lowercase())),
@@ -15433,7 +16211,16 @@ fn evaluation_failures_stop_the_dump_in_order_on_every_cpu_backend() {
         );
         tlc.drop_rewritten_steps();
         let mut seen = Vec::new();
-        for backend in ["jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
+            let plain = json(&run(&[
+                "check",
+                &spec,
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ]));
+            assert_eq!(plain["result"], "error", "{name} {backend}: {plain}");
             let dot = dir.path().join(format!("{name}-{backend}.dot"));
             let dot_arg = dot.to_str().expect("utf-8 path");
             let out = run(&[
@@ -15671,13 +16458,24 @@ fn postconditions_read_the_run_s_settings_and_counterexample() {
     // the whole record holds where TLC is installed, which warpspec does not know, and a
     // search's holds the seed and the fingerprint polynomial, which TLC picks at random
     // without -seed and -fp, so both are refused, while their other fields read
-    for extra in [&sim[..], &["--threads", "2"]] {
+    let installed = "TLCGet(\"config\").install: TLC reports the directory its own installation \
+                     runs from, which warpspec does not know";
+    let seeded = "TLCGet(\"config\").seed: TLC picks its seed at random unless the command line \
+                  gives one, so the value it reports is not known; give warpspec tlc -seed N";
+    for (extra, why) in [(&sim[..], installed), (&["--threads", "2"], seeded)] {
         let (code, _, v) = printed("Post", "PostConfig", extra);
         assert_eq!(code, Some(1), "{extra:?}: {v}");
         assert_eq!(v["result"], "stopped", "{extra:?}: {v}");
         assert_eq!(v["error"]["reason"], "unsupported", "{extra:?}: {v}");
         assert_eq!(
-            v["error"]["message"], "TLCGet(\"config\")",
+            v["error"]["message"],
+            format!("POSTCONDITION Config: {why}"),
+            "{extra:?}: {v}"
+        );
+        assert_eq!(
+            v["error"]["hint"],
+            "the search itself found no error; remove the POSTCONDITION or _POSSIBLE entry from \
+             the cfg to check the model without it",
             "{extra:?}: {v}"
         );
         assert_eq!(
@@ -15912,30 +16710,6 @@ fn a_model_value_key_on_an_initial_tuple_is_tlcs_error() {
 /// process run at startup already sees
 #[test]
 fn community_io_and_visualization_match_tlc() {
-    // columns out of TLC's order of their names ("b" comes before "a" in CommunityIO, whose
-    // strings TLC interned in that order) make a record the interpreter does not lay out as
-    // TLC does, so it stops at that read, with what ran before it done. The same reads with the
-    // columns in TLC's order pass on both, below
-    let dir = tempfile::tempdir().expect("a temporary directory");
-    let fixture = |f: &str| std::fs::read_to_string(repo().join("tests/specs").join(f)).expect(f);
-    let write = |f: &str, text: &str| std::fs::write(dir.path().join(f), text).expect(f);
-    write("CommunityIO.tla", &fixture("CommunityIO.tla"));
-    write("CommunityIO.cfg", &fixture("CommunityIO.cfg"));
-    let out = warpspec(&["check", "CommunityIO.tla", "--cpu", "--json"])
-        .current_dir(dir.path())
-        .output()
-        .expect("run warpspec");
-    let v = json(&out);
-    let why = (
-        "generation",
-        "CSVRead of 3 lines whose columns are not in TLC's order of their names",
-    );
-    assert_stopped("CommunityIO", &out, &v, why);
-    assert_eq!(v["error"]["reason"], "unsupported", "{v}");
-    let csv = std::fs::read_to_string(dir.path().join("out.csv")).expect("out.csv");
-    assert_eq!(csv, "1#\"x\"\nb#a\n{1, 2}#7\n");
-    assert!(!dir.path().join("note.txt").exists());
-
     for spec in [
         "CommunityIO",
         "CommunityViz",
@@ -15955,31 +16729,6 @@ fn community_io_and_visualization_match_tlc() {
             )
             .expect("copy the fixture");
         }
-        if spec == "CommunityIO" {
-            let mut text = fixture("CommunityIO.tla");
-            for (from, to, times) in [
-                (r#"CSVRead(<<"a", "b">>"#, r#"CSVRead(<<"b", "a">>"#, 3),
-                (
-                    r#"r[1].a = "1" /\ r[1].b = "\"x\"""#,
-                    r#"r[1].b = "1" /\ r[1].a = "\"x\"""#,
-                    1,
-                ),
-                (
-                    r#"r[2].a = "b" /\ r[2].b = "a""#,
-                    r#"r[2].b = "b" /\ r[2].a = "a""#,
-                    1,
-                ),
-                (
-                    r#"r[3].a = "{1, 2}" /\ r[3].b = "7""#,
-                    r#"r[3].b = "{1, 2}" /\ r[3].a = "7""#,
-                    1,
-                ),
-            ] {
-                assert_eq!(text.matches(from).count(), times, "{from}");
-                text = text.replace(from, to);
-            }
-            std::fs::write(dir.path().join("CommunityIO.tla"), text).expect("write the fixture");
-        }
         let out = warpspec(&["check", &format!("{spec}.tla"), "--cpu"])
             .current_dir(dir.path())
             .output()
@@ -15996,7 +16745,7 @@ fn community_io_and_visualization_match_tlc() {
             assert_eq!(read("note.txt"), "hello\nmore");
             assert!(
                 text.contains(
-                    "<<[b |-> \"1\", a |-> \"\\\"x\\\"\"], [b |-> \"b\", a |-> \"a\"], [b |-> \"{1, 2}\", a |-> \"7\"]>>"
+                    "<<[b |-> \"\\\"x\\\"\", a |-> \"1\"], [b |-> \"a\", a |-> \"b\"], [b |-> \"7\", a |-> \"{1, 2}\"]>>"
                 ),
                 "{text}"
             );
@@ -16077,8 +16826,7 @@ fn community_io_and_visualization_match_tlc() {
 }
 
 /// Each fixture in `specs/review` exits as TLC 1.8.0 with CommunityModules does: 0 when its
-/// ASSUMEs or invariant hold, 10 when an ASSUME fails; `ExecShapeBuilt`, which TLC passes, is
-/// refused (1) rather than printed in an order that may not be TLC's
+/// ASSUMEs or invariant hold, 10 when an ASSUME fails
 #[test]
 fn review_fixtures_exit_as_tlc_does() {
     let mut wrong = Vec::new();
@@ -16094,7 +16842,7 @@ fn review_fixtures_exit_as_tlc_does() {
         // with all observed counts 0 the p-value is NaN, which ChiSquare does not reject
         ("ChiSquareZero", 10),
         // records Java builds print in its order, records the spec writes in TLC's
-        ("ExecShapeBuilt", 1),
+        ("ExecShapeBuilt", 0),
         ("ExecShapeLiteral", 10),
         ("CounterExampleLiteral", 10),
         // SetToSeq compares ints with strings, which TLC refuses, and lists strings in the
@@ -16167,10 +16915,6 @@ fn review_fixtures_exit_as_tlc_does() {
         if out.status.code() != Some(code) {
             let exit = out.status.code();
             wrong.push(format!("{spec}: {exit:?}, want {code}: {}", stdout(&out)));
-        }
-        if spec == "ExecShapeBuilt" {
-            let text = stdout(&out) + &String::from_utf8_lossy(&out.stderr);
-            assert!(text.contains("result record taken whole"), "{text}");
         }
         if spec == "TextErrors" {
             assert_eq!(
@@ -16344,7 +17088,7 @@ fn check_simulate_seed_reproduces_fixed_seed_random_element() {
         assert_eq!(v["violation"]["property"], "Inv", "{backend}: {v}");
         assert_eq!(v["trace"][0]["tla"]["x"], "731", "{backend}: {v}");
     }
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let (out, v) = check(backend);
         let why = ("generation", "this walk requires the interpreter");
         assert_stopped(backend, &out, &v, why);
@@ -16392,7 +17136,7 @@ impl Decline {
 /// check `args` describes for `why`, before giving any part of an answer. `startup` is what
 /// the spec's constant definitions print first. The caller asserts TLC's answer on [`AUTO_COLD`]
 fn assert_compiled_declines(args: &[&str], why: Decline, startup: &[&str]) {
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let out = run(&[
             &["check"][..],
             args,
@@ -16510,7 +17254,7 @@ Inv == Len(Pick) = 0 \\/ Pick[Len(Pick)].v # 3 \\/ Len(Pick) # 12
 ====
 ";
     let dir = tempfile::tempdir().expect("a temporary directory");
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let (code, v) = check_text(
             dir.path(),
             "IfJoin",
@@ -16590,7 +17334,7 @@ Next == x < 2 /\\ x' = x + 1
             (0, "ok", (2, 3, 2), &[], &[]),
         ));
     }
-    for backend in ["interp", AUTO_COLD, "auto", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", AUTO_COLD, "auto", "jit", "rustc"]) {
         for (name, tla, cfg, (exit, result, stats, xs, prints)) in &cases {
             let what = format!("{backend}: {cfg}");
             let (code, v) = check_text(dir.path(), name, tla, cfg, backend);
@@ -16602,7 +17346,7 @@ Next == x < 2 /\\ x' = x + 1
         }
     }
     // a random walk along the one behavior each cfg allows
-    for backend in ["interp", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", "jit", "rustc"]) {
         for mode in ["--simulate", "--generate"] {
             for (name, _, cfg, (exit, result, _, xs, prints)) in &cases[..4] {
                 let what = format!("{backend} {mode}: {cfg}");
@@ -16674,7 +17418,7 @@ fn only_a_pass_without_effects_leaves_a_warm_startup_entry() {
             ("interp", 0, "ok", &["\"five\""]),
             false,
         ),
-        ("", &dump, ("interp", 0, "ok", &[]), false),
+        ("", &dump, ("jit", 0, "ok", &[]), false),
     ]
     .into_iter()
     .enumerate()
@@ -16699,5 +17443,821 @@ fn only_a_pass_without_effects_leaves_a_warm_startup_entry() {
             assert_eq!(v["cpu_backend"], engine, "{what}: {v}");
             assert_eq!(entries(), usize::from(kept), "{what}: {v}");
         }
+    }
+}
+
+/// Init's second branch divides by zero after `x = 0` passes `Inv`, so TLC stops with exit 75
+/// and `(1, 1, 1)`; spilling Init's level (with or without `--checkpoint`) must keep that stop
+#[test]
+fn init_fault_stops_when_init_spills_with_or_without_checkpoint() {
+    let spec = "tests/specs/tlc/InitFaultPasses.tla";
+    for backend in [AUTO_COLD, "interp", "jit"] {
+        let out = run(&[
+            "check",
+            spec,
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            "1",
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(75), "{backend}: {v}");
+        assert_eq!(v["result"], "error", "{backend}: {v}");
+        assert_eq!(v["error"]["kind"], "init_evaluation", "{backend}: {v}");
+        let totals = closing(&v);
+        assert_eq!(totals["generated"], 1, "{backend}: {v}");
+        assert_eq!(totals["distinct"], 1, "{backend}: {v}");
+        assert!(v["trace"].is_null(), "{backend}: {v}");
+        if backend == "jit" {
+            assert_eq!(v["cpu_backend"], "jit", "{v}");
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let sp1 = dir.path().join("spill-1");
+    let sp2 = dir.path().join("spill-2");
+    let ck = dir.path().join("ck");
+    let (sp1_s, sp2_s, ck_s) = (
+        sp1.to_str().unwrap(),
+        sp2.to_str().unwrap(),
+        ck.to_str().unwrap(),
+    );
+    for (label, extra, ck_mode) in [
+        ("auto-ram-0", vec!["--auto-ram", "0"], None),
+        (
+            "spill-ram-0",
+            vec!["--spill", sp1_s, "--spill-ram", "0"],
+            None,
+        ),
+        (
+            "spill-checkpoint",
+            vec!["--spill", sp2_s, "--spill-ram", "0", "--checkpoint", ck_s],
+            Some("spill"),
+        ),
+    ] {
+        let mut args = vec![
+            "check",
+            spec,
+            "--cpu",
+            "--cpu-backend",
+            "jit",
+            "--threads",
+            "1",
+            "--json",
+        ];
+        args.extend(extra);
+        let out = run(&args);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(75), "{label}: {v}");
+        assert_eq!(v["result"], "error", "{label}: {v}");
+        assert_eq!(v["cpu_backend"], "jit", "{label}: {v}");
+        assert_eq!(v["error"]["kind"], "init_evaluation", "{label}: {v}");
+        assert_eq!(v["runner"]["index"]["kind"], "spill", "{label}: {v}");
+        let totals = closing(&v);
+        assert_eq!(totals["generated"], 1, "{label}: {v}");
+        assert_eq!(totals["distinct"], 1, "{label}: {v}");
+        assert!(v["trace"].is_null(), "{label}: {v}");
+        if let Some(mode) = ck_mode {
+            assert_eq!(v["checkpoint"]["mode"], mode, "{label}: {v}");
+        }
+    }
+}
+
+/// Under `--continue`, `ContinueKinds` meets `Boom`'s Assert expanding `x = 1` before `Inv`'s
+/// evaluation error on `x = 3`, so TLC stops with exit 14 (`Boom`); spilling under `--auto-ram 0`
+/// must preserve that exact stop order rather than falling back to the evaluation error
+#[test]
+fn spilled_continue_keeps_tlc_stop_order_on_continue_kinds() {
+    let spec = "tests/specs/tlc/ContinueKinds.tla";
+    for (backend, extra, expect_spill) in [
+        (AUTO_COLD, &[][..], false),
+        ("interp", &[][..], false),
+        ("jit", &[][..], false),
+        ("jit", &["--auto-ram", "0"][..], true),
+    ] {
+        let mut args = vec![
+            "check",
+            spec,
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            "1",
+            "--continue",
+            "--json",
+        ];
+        args.extend_from_slice(extra);
+        let out = run(&args);
+        let v = json(&out);
+        let at = format!("{backend} {extra:?}");
+        assert_eq!(out.status.code(), Some(14), "{at}: {v}");
+        assert_eq!(v["result"], "error", "{at}: {v}");
+        assert_eq!(v["error"]["kind"], "assert", "{at}: {v}");
+        assert_eq!(v["error"]["action"], "Boom", "{at}: {v}");
+        assert_eq!(trace_xs(&v), [0, 1], "{at}: {v}");
+        let totals = closing(&v);
+        assert_eq!(totals["generated"], 3, "{at}: {v}");
+        assert_eq!(totals["distinct"], 3, "{at}: {v}");
+        assert_eq!(totals["depth"], 2, "{at}: {v}");
+        if backend == "jit" {
+            assert_eq!(v["cpu_backend"], "jit", "{at}: {v}");
+        }
+        if expect_spill {
+            assert_eq!(v["runner"]["index"]["kind"], "spill", "{at}: {v}");
+        }
+    }
+}
+
+/// Constrained `MC_EWD998_big_N2` keeps TLC's exact per-action coverage and pruned count
+/// across backends and between 1 and 4 threads
+#[test]
+fn coverage_of_constrained_ewd998_matches_tlc_on_one_and_four_threads() {
+    let spec = "specs/ewd998/MC_EWD998_big.tla";
+    let cfg = "specs/ewd998/MC_EWD998_big_N2.cfg";
+    let plain = json(&run(&[
+        "check",
+        spec,
+        cfg,
+        "--cpu",
+        "--cpu-backend",
+        "jit",
+        "--threads",
+        "4",
+        "--json",
+    ]));
+    assert_eq!(plain["exit_code"], 0, "{plain}");
+    assert_eq!(counts(&plain), (16_354, 83_308, 35), "{plain}");
+    assert!(plain["coverage"].is_null(), "{plain}");
+
+    let expected_rows = serde_json::json!([
+        ["Init", 32, 32],
+        ["InitiateProbe", 140, 26_528],
+        ["PassToken", 822, 1_562],
+        ["SendMsg", 3_821, 15_777],
+        ["RecvMsg", 3_284, 23_632],
+        ["Deactivate", 8_255, 15_777]
+    ]);
+    for (backend, threads) in [
+        (AUTO_COLD, "1"),
+        ("interp", "1"),
+        ("jit", "1"),
+        ("jit", "4"),
+    ] {
+        let out = run(&[
+            "check",
+            spec,
+            cfg,
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            threads,
+            "--coverage",
+            "--json",
+        ]);
+        let v = json(&out);
+        let at = format!("{backend} t={threads}");
+        assert_eq!(out.status.code(), Some(0), "{at}: {v}");
+        assert_eq!(counts(&v), (16_354, 83_308, 35), "{at}: {v}");
+        assert_eq!(v["coverage_constraint_pruned"], 4_385, "{at}: {v}");
+        let rows: Vec<Value> = v["coverage"]
+            .as_array()
+            .expect("coverage rows")
+            .iter()
+            .map(|a| serde_json::json!([a["action"], a["distinct"], a["generated"]]))
+            .collect();
+        assert_eq!(Value::Array(rows), expected_rows, "{at}: {v}");
+        let distinct_sum: u64 = v["coverage"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["distinct"].as_u64().unwrap())
+            .sum();
+        assert_eq!(distinct_sum, 16_354, "{at}: {v}");
+        if backend == "jit" {
+            assert_eq!(v["cpu_backend"], "jit", "{at}: {v}");
+        }
+    }
+}
+
+/// DOT dumps stay byte-identical between 1 and 4 threads on wide levels (`MC_EWD998_big_N2`)
+/// and keep exact node, edge, and state counts on `SYMMETRY` safety models (`MCVoting`)
+#[test]
+fn dump_dot_and_states_cover_symmetry_and_multi_thread_parity() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let ewd_spec = "specs/ewd998/MC_EWD998_big.tla";
+    let ewd_cfg = "specs/ewd998/MC_EWD998_big_N2.cfg";
+    let dot1 = dir.path().join("ewd-t1.dot");
+    let dot4 = dir.path().join("ewd-t4.dot");
+    for (threads, path) in [("1", &dot1), ("4", &dot4)] {
+        let out = run(&[
+            "check",
+            ewd_spec,
+            ewd_cfg,
+            "--cpu",
+            "--cpu-backend",
+            "jit",
+            "--threads",
+            threads,
+            "--dump-dot",
+            path.to_str().unwrap(),
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "t={threads}: {v}");
+        assert_eq!(v["cpu_backend"], "jit", "t={threads}: {v}");
+        assert_eq!(counts(&v), (16_354, 83_308, 35), "t={threads}: {v}");
+        assert_eq!(v["dump_dot"]["nodes"], 16_354, "t={threads}: {v}");
+        assert_eq!(v["dump_dot"]["edges"], 78_891, "t={threads}: {v}");
+    }
+    assert_eq!(
+        std::fs::read(&dot1).expect("read t1 dot"),
+        std::fs::read(&dot4).expect("read t4 dot"),
+        "1-thread and 4-thread DOT dumps must match byte for byte"
+    );
+
+    let sym_spec = "specs/sym/Paxos/MCVoting.tla";
+    let sym_cfg = "specs/sym/Paxos/MCVoting.cfg";
+    for backend in [AUTO_COLD, "interp", "jit"] {
+        let dot = dir.path().join(format!("voting-{backend}.dot"));
+        let out = run(&[
+            "check",
+            sym_spec,
+            sym_cfg,
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            "1",
+            "--dump-dot",
+            dot.to_str().unwrap(),
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{backend} dot: {v}");
+        assert_eq!(counts(&v), (77, 451, 11), "{backend} dot: {v}");
+        assert_eq!(v["dump_dot"]["nodes"], 77, "{backend} dot: {v}");
+        assert_eq!(v["dump_dot"]["edges"], 450, "{backend} dot: {v}");
+        assert!(
+            std::fs::read_to_string(&dot)
+                .expect("read dot")
+                .starts_with("strict digraph DiskGraph {"),
+            "{backend} dot header"
+        );
+
+        let states = dir.path().join(format!("voting-{backend}.states"));
+        let out = run(&[
+            "check",
+            sym_spec,
+            sym_cfg,
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            "1",
+            "--dump-states",
+            states.to_str().unwrap(),
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{backend} states: {v}");
+        assert_eq!(counts(&v), (77, 451, 11), "{backend} states: {v}");
+        assert_eq!(v["dump_states"]["states"], 77, "{backend} states: {v}");
+        let body = std::fs::read_to_string(&states).expect("read states");
+        assert!(body.contains("State 77:\n"), "{backend} states 77");
+        assert!(!body.contains("State 78:\n"), "{backend} states 78");
+        if backend == "jit" {
+            assert_eq!(v["cpu_backend"], "jit", "{v}");
+        }
+    }
+    assert_eq!(
+        std::fs::read(dir.path().join("voting-interp.dot")).expect("interp dot"),
+        std::fs::read(dir.path().join("voting-jit.dot")).expect("jit dot"),
+        "MCVoting DOT dumps must match between interp and jit"
+    );
+    assert_eq!(
+        std::fs::read(dir.path().join("voting-interp.states")).expect("interp states"),
+        std::fs::read(dir.path().join("voting-jit.states")).expect("jit states"),
+        "MCVoting states dumps must match between interp and jit"
+    );
+}
+
+/// A violated temporal property under `--coverage` still reports per-action coverage rows, as
+/// TLC 2026.12.27 prints them with `-coverage 1`: 2:2 and 2:3
+#[test]
+fn liveness_violation_reports_coverage_rows() {
+    let spec = "tests/specs/tier0_liveness/Counter.tla";
+    let cfg = "tests/specs/tier0_liveness/CounterUnfair.cfg";
+    for backend in [AUTO_COLD, "interp", "jit"] {
+        let out = run(&[
+            "check",
+            spec,
+            cfg,
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            "1",
+            "--coverage",
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(13), "{backend}: {v}");
+        assert_eq!(v["result"], "violation", "{backend}: {v}");
+        assert_eq!(v["violation"]["kind"], "temporal", "{backend}: {v}");
+        assert_eq!(v["violation"]["property"], "Done", "{backend}: {v}");
+        assert_eq!(v["stats"]["distinct"], 3, "{backend}: {v}");
+        assert_eq!(v["stats"]["generated"], 3, "{backend}: {v}");
+        let rows: Vec<Value> = v["coverage"]
+            .as_array()
+            .expect("coverage rows")
+            .iter()
+            .map(|a| serde_json::json!([a["action"], a["distinct"], a["generated"]]))
+            .collect();
+        assert_eq!(
+            Value::Array(rows),
+            // TLC counts the steps it takes again to print the lasso
+            serde_json::json!([["Init", 2, 2], ["Next", 2, 3]]),
+            "{backend}: {v}"
+        );
+        if backend == "jit" {
+            assert_eq!(v["cpu_backend"], "jit", "{v}");
+        }
+    }
+}
+
+/// Config substitutions (`C <- x`, `x <- Two`, cyclic `C <- Back`, `C <- Pass` with `Pass = 0`,
+/// and `C <- GuardShown`), `VIEW` refusals (`VIEW x`, `VIEW ViewOf`, `--skip-liveness`),
+/// `VIEW` errors during Init beside a temporal `PROPERTY`, and module-scoped `ViewOp <-[Sub] Rep`
+/// follow TLC's rules across backends
+#[test]
+fn cfg_substitutions_and_view_rules_follow_tlc() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let d = dir.path();
+
+    let subst_tla = d.join("Subst.tla");
+    std::fs::write(
+        &subst_tla,
+        "---- MODULE Subst ----
+EXTENDS Naturals, TLC
+CONSTANT C
+VARIABLE x
+Init == x \\in 0..2
+Next == x < 3 /\\ x' = x + 1
+Pass == x
+Two == 1 + 1
+Uses == C >= 0
+GuardShown == IF TRUE THEN PrintT(1) ELSE x
+Back == C
+====
+",
+    )
+    .unwrap();
+    let run_cfg = |spec: &Path, cfg_name: &str, cfg_body: &str, backend: &str, extra: &[&str]| {
+        let cfg = d.join(cfg_name);
+        std::fs::write(&cfg, cfg_body).unwrap();
+        let mut args = vec![
+            "check",
+            spec.to_str().unwrap(),
+            cfg.to_str().unwrap(),
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            "1",
+            "--json",
+        ];
+        args.extend_from_slice(extra);
+        let out = run(&args);
+        (out.status.code(), json(&out))
+    };
+
+    for backend in [AUTO_COLD, "interp", "jit"] {
+        let (code, v) = run_cfg(
+            &subst_tla,
+            "SubstCx.cfg",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTANT C <- x\nINVARIANT Uses\n",
+            backend,
+            &[],
+        );
+        assert_eq!(code, Some(151), "C<-x {backend}: {v}");
+        assert_eq!(v["result"], "stopped", "C<-x {backend}: {v}");
+        assert_eq!(v["error"]["kind"], "config", "C<-x {backend}: {v}");
+        assert_eq!(
+            v["error"]["message"],
+            "The configuration file substitutes for C with the undefined identifier x.",
+            "C<-x {backend}: {v}"
+        );
+
+        let (code, v) = run_cfg(
+            &subst_tla,
+            "SubstXTwo.cfg",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTANT C = 1\nCONSTANT x <- Two\n",
+            backend,
+            &[],
+        );
+        assert_eq!(code, Some(151), "x<-Two {backend}: {v}");
+        assert_eq!(v["result"], "stopped", "x<-Two {backend}: {v}");
+        assert_eq!(v["error"]["kind"], "config", "x<-Two {backend}: {v}");
+        assert_eq!(
+            v["error"]["message"],
+            "In the configuration file, the identifier x does not appear in the specification.",
+            "x<-Two {backend}: {v}"
+        );
+
+        let (code, v) = run_cfg(
+            &subst_tla,
+            "SubstBack.cfg",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTANT C <- Back\n",
+            backend,
+            &[],
+        );
+        assert_eq!(code, Some(1), "C<-Back {backend}: {v}");
+        assert_eq!(v["result"], "stopped", "C<-Back {backend}: {v}");
+        assert_eq!(
+            v["error"]["reason"], "unsupported",
+            "C<-Back {backend}: {v}"
+        );
+
+        let (code, v) = run_cfg(
+            &subst_tla,
+            "SubstPassZero.cfg",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTANT C <- Pass\nCONSTANT Pass = 0\nINVARIANT Uses\n",
+            backend,
+            &[],
+        );
+        assert_eq!(code, Some(0), "C<-Pass=0 {backend}: {v}");
+        assert_eq!(counts(&v), (4, 6, 2), "C<-Pass=0 {backend}: {v}");
+        assert_eq!(printed(&v), Vec::<&str>::new(), "C<-Pass=0 {backend}: {v}");
+        if backend == "jit" {
+            assert_eq!(v["cpu_backend"], "jit", "C<-Pass=0: {v}");
+        }
+
+        let (code, v) = run_cfg(
+            &subst_tla,
+            "SubstGuardShown.cfg",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTANT C <- GuardShown\nINVARIANT Uses\n",
+            backend,
+            &[],
+        );
+        if backend == "jit" {
+            assert_eq!(code, Some(1), "GuardShown jit: {v}");
+            assert_eq!(v["result"], "stopped", "GuardShown jit: {v}");
+            assert_eq!(v["error"]["reason"], "unsupported", "GuardShown jit: {v}");
+            assert_eq!(printed(&v), ["1"], "GuardShown jit: {v}");
+        } else {
+            assert_eq!(code, Some(75), "GuardShown {backend}: {v}");
+            assert_eq!(v["result"], "error", "GuardShown {backend}: {v}");
+            assert_eq!(
+                v["error"]["kind"], "evaluation",
+                "GuardShown {backend}: {v}"
+            );
+            assert_eq!(v["error"]["invariant"], "Uses", "GuardShown {backend}: {v}");
+            assert_eq!(printed(&v), ["1", "1"], "GuardShown {backend}: {v}");
+        }
+    }
+
+    let view_init_live_tla = d.join("ViewInitLive.tla");
+    std::fs::write(
+        &view_init_live_tla,
+        "---- MODULE ViewInitLive ----
+EXTENDS Naturals, Sequences
+VARIABLES x, tag, hist
+Init == x \\in {1, 2, 3, 0} /\\ tag \\in {\"a\", \"b\"} /\\ hist = <<>>
+Next == x < 3 /\\ x' = x + 1 /\\ UNCHANGED tag /\\ hist' = Append(hist, x)
+W == [i \\in 0..2 |-> i * 10]
+Picky == W[x]
+Live == <>(x = 2)
+====
+",
+    )
+    .unwrap();
+    for backend in [AUTO_COLD, "interp", "jit"] {
+        let (code, v) = run_cfg(
+            &view_init_live_tla,
+            "ViewInitLive.cfg",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nVIEW Picky\nPROPERTY Live\n",
+            backend,
+            &[],
+        );
+        assert_eq!(code, Some(75), "ViewInitLive {backend}: {v}");
+        assert_eq!(v["result"], "error", "ViewInitLive {backend}: {v}");
+        assert_eq!(
+            v["error"]["kind"], "init_evaluation",
+            "ViewInitLive {backend}: {v}"
+        );
+        let totals = closing(&v);
+        assert_eq!(totals["generated"], 7, "ViewInitLive {backend}: {v}");
+        assert_eq!(totals["distinct"], 3, "ViewInitLive {backend}: {v}");
+        assert_eq!(totals["depth"], 1, "ViewInitLive {backend}: {v}");
+        if backend == "jit" {
+            assert_eq!(v["cpu_backend"], "jit", "ViewInitLive: {v}");
+        }
+    }
+
+    let view_refuse_tla = d.join("ViewRefuse.tla");
+    std::fs::write(
+        &view_refuse_tla,
+        "---- MODULE ViewRefuse ----
+EXTENDS Naturals, TLC
+CONSTANT P
+VARIABLES x, n, p
+Init == x = 0 /\\ n = 0 /\\ p \\in P
+Next == x' = 1 - x /\\ n' = (n + 1) % 3 /\\ p' = p
+View == x
+ViewOf(a) == a
+Spec == Init /\\ [][Next]_<<x, n, p>> /\\ WF_<<x, n, p>>(Next)
+Live == []<>(x = 1)
+====
+",
+    )
+    .unwrap();
+    for backend in [AUTO_COLD, "interp", "jit"] {
+        let (code, v) = run_cfg(
+            &view_refuse_tla,
+            "ViewRefuseX.cfg",
+            "INIT Init\nNEXT Next\nCONSTANT P = {p1, p2}\nVIEW x\n",
+            backend,
+            &[],
+        );
+        assert_eq!(code, Some(151), "VIEW x {backend}: {v}");
+        assert_eq!(v["error"]["kind"], "config", "VIEW x {backend}: {v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("The view function x specified in the configuration file"),
+            "VIEW x {backend}: {v}"
+        );
+
+        let (code, v) = run_cfg(
+            &view_refuse_tla,
+            "ViewRefuseArgs.cfg",
+            "INIT Init\nNEXT Next\nCONSTANT P = {p1, p2}\nVIEW ViewOf\n",
+            backend,
+            &[],
+        );
+        assert_eq!(code, Some(151), "VIEW ViewOf {backend}: {v}");
+        assert_eq!(v["error"]["kind"], "config", "VIEW ViewOf {backend}: {v}");
+        assert_eq!(
+            v["error"]["message"],
+            "TLC requires view function not to take any argument, but one was given: ViewOf",
+            "VIEW ViewOf {backend}: {v}"
+        );
+
+        let (code, v) = run_cfg(
+            &view_refuse_tla,
+            "ViewSkipLive.cfg",
+            "SPECIFICATION Spec\nCONSTANT P = {p1, p2}\nVIEW View\nPROPERTY Live\n",
+            backend,
+            &["--skip-liveness"],
+        );
+        assert_eq!(code, Some(0), "skip-liveness {backend}: {v}");
+        assert_eq!(counts(&v), (2, 4, 2), "skip-liveness {backend}: {v}");
+        if backend == "jit" {
+            assert_eq!(v["cpu_backend"], "jit", "skip-liveness: {v}");
+        }
+    }
+
+    std::fs::write(
+        d.join("Sub.tla"),
+        "---- MODULE Sub ----
+EXTENDS Naturals
+VARIABLE x
+ViewOp == x
+Rep == x \\div 2
+====
+",
+    )
+    .unwrap();
+    let scoped_tla = d.join("ScopedView.tla");
+    std::fs::write(
+        &scoped_tla,
+        "---- MODULE ScopedView ----
+EXTENDS Sub
+Init == x \\in 0..2
+Next == x < 3 /\\ x' = x + 1
+====
+",
+    )
+    .unwrap();
+    for backend in [AUTO_COLD, "interp", "jit"] {
+        let (code, v) = run_cfg(
+            &scoped_tla,
+            "ScopedSub.cfg",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nVIEW ViewOp\nCONSTANT ViewOp <-[Sub] Rep\n",
+            backend,
+            &[],
+        );
+        assert_eq!(code, Some(0), "ViewOp<-[Sub] {backend}: {v}");
+        assert_eq!(counts(&v), (4, 6, 2), "ViewOp<-[Sub] {backend}: {v}");
+        assert_eq!(v["stats"]["init"], 3, "ViewOp<-[Sub] {backend}: {v}");
+        if backend == "jit" {
+            assert_eq!(v["cpu_backend"], "jit", "ViewOp<-[Sub]: {v}");
+        }
+
+        let (code, v) = run_cfg(
+            &scoped_tla,
+            "ScopedGlobal.cfg",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nVIEW ViewOp\nCONSTANT ViewOp <- Rep\n",
+            backend,
+            &[],
+        );
+        assert_eq!(code, Some(0), "ViewOp<-Rep {backend}: {v}");
+        assert_eq!(counts(&v), (2, 5, 1), "ViewOp<-Rep {backend}: {v}");
+        assert_eq!(v["stats"]["init"], 2, "ViewOp<-Rep {backend}: {v}");
+
+        let (code, v) = run_cfg(
+            &scoped_tla,
+            "ScopedConst.cfg",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nVIEW ViewOp\nCONSTANT ViewOp <-[Sub] Rep\nCONSTANT ViewOp = 0\n",
+            backend,
+            &[],
+        );
+        assert_eq!(code, Some(151), "ViewOp=0 {backend}: {v}");
+        assert_eq!(v["error"]["kind"], "config", "ViewOp=0 {backend}: {v}");
+        assert_eq!(
+            v["error"]["message"], "The view function ViewOp cannot be a constant.",
+            "ViewOp=0 {backend}: {v}"
+        );
+    }
+}
+
+#[test]
+fn startup_prints_and_unseeded_random_element_bypass_warm_cache() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let cfg = dir.path().join("Main.cfg");
+    std::fs::write(&cfg, "INIT Init\nNEXT Next\n").expect("write cfg");
+    let walks = [
+        "--simulate",
+        "--traces",
+        "2",
+        "--depth",
+        "4",
+        "--seed",
+        "42",
+    ];
+
+    for (name, assume, flags, want_prints, want_hit_second) in [
+        (
+            "printt",
+            r#"ASSUME PrintT("hi")"#,
+            &[][..],
+            &["\"hi\""][..],
+            true,
+        ),
+        (
+            "print2",
+            r#"ASSUME Print("a", 1) = 1"#,
+            &[],
+            &["\"a\"  1"],
+            true,
+        ),
+        (
+            "unseeded",
+            r"ASSUME RandomElement({1, 2}) \in {1, 2}",
+            &[],
+            &[],
+            true,
+        ),
+        (
+            "seeded",
+            r"ASSUME RandomElement({1, 2}) \in {1, 2}",
+            &walks,
+            &[],
+            true,
+        ),
+    ] {
+        let spec = dir.path().join(format!("{name}.tla"));
+        std::fs::write(
+            &spec,
+            format!(
+                "---- MODULE {name} ----\nEXTENDS Naturals, TLC\nVARIABLE x\n{assume}\n\
+                 Init == x = 0\nNext == x' = x\n====\n"
+            ),
+        )
+        .expect("write spec");
+        let cache = dir.path().join(format!("cache_{name}"));
+        let warm_entries = || std::fs::read_dir(cache.join("v1/warm")).map_or(0, |d| d.count());
+        let mut keys = Vec::new();
+        for pass in 0..2 {
+            let out = warpspec(&["check", spec.to_str().unwrap(), cfg.to_str().unwrap()])
+                .args(["--cpu", "--cpu-backend", "auto", "--threads", "1", "--json"])
+                .arg("--cache-dir")
+                .arg(&cache)
+                .args(flags)
+                .env("WARPSPEC_TIER0", "off")
+                .output()
+                .expect("run warpspec");
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(0), "{name} pass {pass}: {v}");
+            assert_eq!(v["result"], "ok", "{name} pass {pass}: {v}");
+            assert_eq!(printed(&v), want_prints, "{name} pass {pass}: {v}");
+            assert_eq!(warm_entries(), 0, "{name} pass {pass}: {v}");
+            let key = v["cache"]["key"].as_str().expect("cache key").to_string();
+            assert_eq!(
+                v["cache"]["hit"],
+                pass == 1 && want_hit_second,
+                "{name} pass {pass}: {v}"
+            );
+            keys.push(key);
+        }
+        assert_eq!(keys[0], keys[1], "{name}: code key");
+
+        if flags.is_empty() {
+            for backend in ["interp", harness::AUTO_COLD, "jit"] {
+                let out = run(&[
+                    "check",
+                    spec.to_str().unwrap(),
+                    cfg.to_str().unwrap(),
+                    "--cpu",
+                    "--cpu-backend",
+                    backend,
+                    "--threads",
+                    "1",
+                    "--no-cache",
+                    "--json",
+                ]);
+                let v = json(&out);
+                assert_eq!(out.status.code(), Some(0), "{name} on {backend}: {v}");
+                assert_eq!(counts(&v), (1, 2, 1), "{name} on {backend}: {v}");
+                assert_eq!(printed(&v), want_prints, "{name} on {backend}: {v}");
+            }
+        }
+    }
+
+    let draw_spec = dir.path().join("DrawInit.tla");
+    std::fs::write(
+        &draw_spec,
+        "---- MODULE DrawInit ----\nEXTENDS Naturals, TLC\nVARIABLE x\n\
+         C == RandomElement(1..1000000)\nInit == x = C\nNext == x' = x\n====\n",
+    )
+    .expect("write DrawInit");
+    let draw_cache = dir.path().join("cache_draw");
+    let mut draw_keys = Vec::new();
+    for pass in 0..2 {
+        let out = warpspec(&["check", draw_spec.to_str().unwrap(), cfg.to_str().unwrap()])
+            .args(["--cpu", "--cpu-backend", "auto", "--threads", "1", "--json"])
+            .arg("--cache-dir")
+            .arg(&draw_cache)
+            .env("WARPSPEC_TIER0", "off")
+            .output()
+            .expect("run DrawInit");
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "DrawInit pass {pass}: {v}");
+        assert_eq!(counts(&v), (1, 2, 1), "DrawInit pass {pass}: {v}");
+        assert_eq!(v["cache"]["hit"], false, "DrawInit pass {pass}: {v}");
+        assert_eq!(
+            std::fs::read_dir(draw_cache.join("v1/warm")).map_or(0, |d| d.count()),
+            0,
+            "DrawInit warm entries: {v}"
+        );
+        draw_keys.push(
+            v["cache"]["key"]
+                .as_str()
+                .expect("DrawInit cache key")
+                .to_string(),
+        );
+    }
+    assert_ne!(
+        draw_keys[0], draw_keys[1],
+        "unseeded RandomElement in Init must redraw a distinct code cache key"
+    );
+}
+
+#[test]
+fn sparse_var_widens_existing_rec_field_from_rec_source() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spec = dir.path().join("SparseWiden.tla");
+    let cfg = dir.path().join("SparseWiden.cfg");
+    std::fs::write(
+        &spec,
+        "---- MODULE SparseWiden ----\nEXTENDS Naturals\nVARIABLES dst, src\n\
+         Init ==\n    /\\ dst \\in {{[a |-> 0], [b |-> x]} : x \\in 0..300}\n\
+             /\\ src \\in {{[a |-> x]} : x \\in 0..300}\n\
+         Next ==\n    /\\ dst' = dst \\cup src\n    /\\ src' = src\n====\n",
+    )
+    .expect("write spec");
+    std::fs::write(&cfg, "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n").expect("write cfg");
+
+    for backend in ["interp", AUTO_COLD, "jit"] {
+        let out = run(&[
+            "check",
+            spec.to_str().unwrap(),
+            cfg.to_str().unwrap(),
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            "1",
+            "--no-cache",
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+        assert_eq!(v["result"], "ok", "{backend}: {v}");
+        assert_eq!(counts(&v), (180901, 271502, 2), "{backend}: {v}");
     }
 }

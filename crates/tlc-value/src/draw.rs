@@ -190,6 +190,7 @@ impl Key {
                 out.sort_unstable();
                 Self::Function(out)
             }
+            Value::Misread(m) => key(m.look())?,
             Value::LazyFun(_) => {
                 return Err(Fault::unsupported("opaque function in a startup draw"));
             }

@@ -289,7 +289,7 @@ The default suite runs `warpspec check SPEC CFG --json --cpu --cpu-backend jit -
 | Peak memory | The largest resident size the kernel recorded for the process |
 | Cold compile time | `timings.total_s` minus `run_s`, with an empty cache |
 
-`timings.search_s` is not compared. In v0.4.0 it starts with the compiled search, but from v0.5 it starts before the model is compiled. Simulations compare the behaviors walked and their depth, not `states_generated`: v0.4.0 counts every successor it evaluates, and later versions count the states walked. On Linux, peak memory is read from the child's post-exec `/proc/<pid>/status` `VmHWM` at exit rather than `wait4`'s `ru_maxrss`, so the benchmark tool's own memory never raises small models' peaks.
+`timings.search_s` is not compared. It leaves out the trace and the checks after the search, which `run_s` includes. Simulations compare the behaviors walked and their depth, not `states_generated`: v0.4.0 counts every successor it evaluates, and later versions count the states walked. On Linux, peak memory is read from the child's post-exec `/proc/<pid>/status` `VmHWM` at exit rather than `wait4`'s `ru_maxrss`, so the benchmark tool's own memory never raises small models' peaks.
 
 The cases and their expected answers are in `specs/bench/cases.toml`. Missing files in the selected suite are an error.
 
@@ -376,7 +376,7 @@ cargo xtask bench jit-coverage --baseline v0.4.0/warpspec \
 
 Each check uses one CPU thread. Use `--jobs 1` to run one model at a time. For matching JIT answers, the table shows search times (`timings.run_s`, excluding compilation) in seconds, largest slowdown first. This example fails if the baseline took at least 0.5 seconds (the default minimum) and the candidate took **more than** 1.5 times as long. Without `--max-slowdown`, the table lists all increases above the minimum baseline time, but timing cannot fail the check. Without `--gate`, the command only reports regressions.
 
-The [CLI benchmark workflow](../.github/workflows/cli-benchmark.yml) builds the pull request head and merge base on the same runner for changes to the paths listed in the workflow. It pins the base binary by version and SHA-256 and runs `--quick --threads 1,4 --confirm-rounds 3 --timeout 60 --idle-wait 600 --gate`.
+The [CLI benchmark workflow](../.github/workflows/cli-benchmark.yml) compares the pull request head with its merge base for changes to the paths listed in the workflow. It builds the head, and takes the merge base binary from a cache or builds it on the same runner. The cache key is the hash of everything that decides the binary: the runner image, `rustc -vV`, the Cargo and C compiler versions, build variables, command, directory, commit, lockfile and release profile (`scripts/bench_baseline.sh identity`). The job recomputes that identity and checks the binary's SHA-256 before use. Only [a workflow that runs on master](../.github/workflows/cli-benchmark-baseline.yml) writes the cache. The job then runs `--quick --threads 1,4 --confirm-rounds 3 --timeout 60 --idle-wait 600 --gate`.
 
 A manual run compares the full default suite against v0.4.0 with `--threads 1,4 --rounds 3 --max-search-ratio 1.5 --timeout 60 --idle-wait 600 --gate`. It also reports JIT coverage without enforcing it.
 

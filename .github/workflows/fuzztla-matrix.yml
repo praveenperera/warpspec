@@ -26,7 +26,7 @@ on:
         default: "1600"
         required: true
       shards:
-        description: Number of parallel matrix shards
+        description: Number of parallel matrix shards; each has its own seed, so this changes the cases
         default: "8"
         required: true
       fuzztla_ref:
@@ -83,6 +83,7 @@ jobs:
             . -> target
             xtask -> target
           shared-key: fuzztla-matrix
+          save-if: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/master' }}
 
       - name: Set up Temurin JDK 25 for FuzzTLA
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0

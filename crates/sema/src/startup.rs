@@ -4,6 +4,7 @@
 //! interner, evaluation cache, or TLC object-model type
 
 use std::collections::HashMap;
+use std::fmt;
 use std::ops::Deref;
 
 use warpspec_abi::wire::claim::{ArtifactId, StartupId};
@@ -11,6 +12,7 @@ use warpspec_value::canon::{AdmissionError, CanonValue, Tree};
 
 use crate::hir::{ConstId, Expr, ExprId, LetGroup};
 use crate::plan::{CheckPlan, ResolvedProgram};
+use crate::symmetry::SymmetryGroup;
 
 /// A register's key as it crosses from startup to a worker or compiler, its name apart from
 /// any interner
@@ -309,6 +311,30 @@ impl<'s> CompilerInput<'s> {
     }
 }
 
+/// A definition as a message names it
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Definition {
+    /// Its name, with the instances it is reached through
+    pub name: String,
+    /// `FILE:LINE:COLUMN`, none where the spec's own files do not write it
+    pub place: Option<String>,
+}
+
+impl fmt::Display for Definition {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.place {
+            Some(place) => write!(f, "{} ({place})", self.name),
+            None => f.write_str(&self.name),
+        }
+    }
+}
+
+/// Names a spec's definitions
+pub trait Definitions: Sync {
+    /// The definition whose body is `body`, global or in a LET
+    fn definition(&self, body: ExprId) -> Option<Definition>;
+}
+
 /// What a compiler reads of a run's startup. A view alone is not a compiler input
 pub struct CompilerView<'s> {
     /// JVM properties in effect for this check.
@@ -335,8 +361,10 @@ pub struct CompilerView<'s> {
     pub actions: Vec<StartupAction<'s>>,
     /// LET groups indexed by the first definition's body id, for resolving captured definitions
     pub let_groups: HashMap<ExprId, &'s LetGroup>,
-    /// The evaluated symmetry group, without the identity
-    pub permutations: Vec<Permutation>,
+    /// What a message calls each definition
+    pub definitions: &'s dyn Definitions,
+    /// The evaluated symmetry group, decomposed into independent direct-product factors
+    pub symmetry: SymmetryGroup<CanonValue>,
     /// The properties checked under symmetry, when both symmetry and liveness are active
     pub under_symmetry: Option<&'s UnderSymmetry>,
     /// The prepared temporal checks, absent only when startup prepared none
@@ -574,13 +602,6 @@ pub struct StartupAction<'s> {
     pub expr: &'s Expr,
     /// The scope the predicate was resolved in
     pub scope: CapturedScope,
-}
-
-/// A non-identity member of the evaluated group, in the same tree as startup's constants
-#[derive(Debug, PartialEq, Eq)]
-pub struct Permutation {
-    /// Moved model values and their images in source rank order; all other values stay fixed
-    pub moves: Vec<(CanonValue, CanonValue)>,
 }
 
 /// The report's liveness annotation when a SYMMETRY is in force

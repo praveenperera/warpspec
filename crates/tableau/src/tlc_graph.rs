@@ -70,10 +70,45 @@ pub trait Expand {
     fn begin_pair(&mut self, _pair: u32, _s: &Self::State) {}
     /// Ends the recursive expansion of one pair
     fn end_pair(&mut self, _pair: u32) {}
+    /// The step starts again, in another order of its successors
+    fn reorder(&mut self) {}
     /// An earlier expansion already reached this pair
     fn reached(&mut self, _pair: u32, _s: &Self::State, _root: bool) -> Result<(), Self::Err> {
         Ok(())
     }
+}
+
+/// A step that failed
+pub struct Failed<E> {
+    /// The failure met in the order the successors were given in
+    pub met: E,
+    /// Whether the step fails alike in every order TLC may take it in
+    pub every_order: bool,
+}
+
+/// The order of a step: the state's pairs, each with every successor in turn
+struct Order {
+    pairs: Vec<u32>,
+    succs: Vec<usize>,
+}
+
+/// How many orders of a failed step are tried before the answer is that they may differ
+const ORDERS: usize = 720;
+
+/// Every permutation of `items`, as given first
+fn permutations<T: Copy>(items: &[T]) -> Vec<Vec<T>> {
+    if items.is_empty() {
+        return vec![Vec::new()];
+    }
+    let mut all = Vec::new();
+    for (i, &first) in items.iter().enumerate() {
+        let rest: Vec<T> = [&items[..i], &items[i + 1..]].concat();
+        for mut tail in permutations(&rest) {
+            tail.insert(0, first);
+            all.push(tail);
+        }
+    }
+    all
 }
 
 /// Whether this transition discovered its target pair
@@ -345,18 +380,122 @@ impl TlcGraph {
         succs: &[(u32, X::State)],
         consistent: impl Fn(usize, u32) -> bool,
     ) -> Result<Option<Vec<u32>>, X::Err> {
+        let order = Order {
+            pairs: self.recorded(state),
+            succs: (0..succs.len()).collect(),
+        };
+        self.add_next_in(x, state, succs, &consistent, &order)
+    }
+
+    /// [`Self::add_next`], which tells whether a failure is TLC's in every order its fingerprints
+    /// may give the successors and the state's pairs: another order meets one `alike`. A failed
+    /// step leaves the graph as it was before it
+    pub fn add_next_any_order<X: Expand>(
+        &mut self,
+        x: &mut X,
+        state: u32,
+        succs: &[(u32, X::State)],
+        consistent: impl Fn(usize, u32) -> bool,
+        alike: impl Fn(&X::Err, &X::Err) -> bool,
+    ) -> Result<Option<Vec<u32>>, Failed<X::Err>> {
+        let before = self.len();
+        let met = match self.add_next(x, state, succs, &consistent) {
+            Ok(trace) => return Ok(trace),
+            Err(met) => met,
+        };
+        self.rewind(state, before);
+        // only a successor that is expanded again tells one order from another
+        let own = self.recorded(state);
+        let again = |i: &usize| {
+            let i = *i;
+            let at = succs[i].0;
+            self.done(at)
+                && own.iter().any(|&from| {
+                    let t0 = self.pairs[from as usize].particle as usize;
+                    let next = &self.particles[t0].next;
+                    (next.iter()).any(|&t1| consistent(i, t1) && self.pair(at, t1).is_none())
+                })
+        };
+        let (moved, still): (Vec<usize>, Vec<usize>) = (0..succs.len()).partition(again);
+        let orders = [moved.len(), own.len()]
+            .iter()
+            .flat_map(|&n| 1..=n)
+            .try_fold(1usize, |all, n| all.checked_mul(n))
+            .filter(|&all| all <= ORDERS);
+        if orders.is_none() {
+            return Err(Failed {
+                met,
+                every_order: false,
+            });
+        }
+        let successors = permutations(&moved);
+        let orders = permutations(&own).into_iter().flat_map(|pairs| {
+            successors.iter().map(move |moved| Order {
+                pairs: pairs.clone(),
+                succs: moved.clone(),
+            })
+        });
+        // the first order is the one that failed
+        for mut order in orders.skip(1) {
+            order.succs.extend(&still);
+            x.reorder();
+            let ended = self.add_next_in(x, state, succs, &consistent, &order);
+            self.rewind(state, before);
+            if !matches!(&ended, Err(other) if alike(&met, other)) {
+                return Err(Failed {
+                    met,
+                    every_order: false,
+                });
+            }
+        }
+        Err(Failed {
+            met,
+            every_order: true,
+        })
+    }
+
+    /// The pairs of `state` in the order TLC recorded them, as `getNodesByLoc` gives them
+    fn recorded(&self, state: u32) -> Vec<u32> {
+        let mut pairs: Vec<u32> = self.latest_first(state).collect();
+        pairs.reverse();
+        pairs
+    }
+
+    /// Drops what a step from `state` added to the first `before` pairs
+    fn rewind(&mut self, state: u32, before: usize) {
+        for pair in self.pairs.drain(before..).rev() {
+            self.latest[pair.state as usize] = pair.earlier;
+        }
+        let own = self.recorded(state);
+        if let Some(safety) = &mut self.safety {
+            safety.error = None;
+            safety.steps.truncate(before);
+            for from in own {
+                if let Some(steps) = safety.steps.get_mut(from as usize) {
+                    steps.clear();
+                }
+            }
+        }
+    }
+
+    fn add_next_in<X: Expand>(
+        &mut self,
+        x: &mut X,
+        state: u32,
+        succs: &[(u32, X::State)],
+        consistent: &impl Fn(usize, u32) -> bool,
+        order: &Order,
+    ) -> Result<Option<Vec<u32>>, X::Err> {
         let s0 = state as usize;
         if self.done.len() <= s0 {
             self.done.resize(s0 + 1, false);
         }
         self.done[s0] = true;
-        // `getNodesByLoc` gives a state's pairs in the order TLC recorded them
-        let mut own: Vec<u32> = self.latest_first(state).collect();
-        own.reverse();
         let first = self.len();
-        for from in own {
+        for &from in &order.pairs {
             let t0 = self.pairs[from as usize].particle;
-            for (i, (s1, succ)) in succs.iter().enumerate() {
+            for &i in &order.succs {
+                let (s1, succ) = &succs[i];
                 let done = self.done(*s1);
                 for k in 0..self.particles[t0 as usize].next.len() {
                     let t1 = self.particles[t0 as usize].next[k];
@@ -572,6 +711,8 @@ mod tests {
         atom: &'a [bool],
         succ: &'a [&'a [u32]],
         particles: Vec<Particle>,
+        /// The error each state's checks raise
+        raises: [Option<&'static str>; 4],
         /// What the expansions evaluated, in order
         log: Vec<String>,
     }
@@ -599,7 +740,7 @@ mod tests {
 
         fn check_state(&mut self, _: u32, s: &u32) -> Result<(), String> {
             self.log.push(format!("state@{s}"));
-            Ok(())
+            self.raises[*s as usize].map_or(Ok(()), |error| Err(error.into()))
         }
 
         fn check_action(&mut self, _: u32, _: u32, s: &u32, t: &u32) -> Result<(), String> {
@@ -673,6 +814,7 @@ mod tests {
             atom: &[true],
             succ: &[&[0]],
             particles: g.particles().to_vec(),
+            raises: [None; 4],
             log: Vec::new(),
         };
         let max = u32::MAX as usize;
@@ -696,6 +838,7 @@ mod tests {
             atom: &[true, false, false],
             succ: &succ,
             particles: Vec::new(),
+            raises: [None; 4],
             log: Vec::new(),
         };
         assert_eq!(search(&mut g, &mut model), None);
@@ -720,6 +863,7 @@ mod tests {
             atom: &[true, false, false],
             succ: &succ,
             particles: Vec::new(),
+            raises: [None; 4],
             log: Vec::new(),
         };
         assert_eq!(search(&mut g, &mut model), Some(vec![0, 1]));
@@ -740,9 +884,67 @@ mod tests {
             atom: &[false, true],
             succ: &succ,
             particles: Vec::new(),
+            raises: [None; 4],
             log: Vec::new(),
         };
         assert_eq!(search(&mut g, &mut model), Some(vec![0, 1, 0, 1]));
+    }
+
+    #[test]
+    fn a_failed_step_tells_whether_every_order_of_its_successors_fails_alike() {
+        // [](P => <>[]P) over 0 -> {1, 2} -> 3 -> {1, 2} with P on 3 only, so expanding 3 expands
+        // 1 and 2 again for the particles that follow P
+        let p = Tf::State(0, true);
+        let prop = Tf::always(Tf::or(vec![p.neg(), Tf::eventually(Tf::always(p.clone()))]));
+        let succ: [&[u32]; 4] = [&[1, 2], &[3], &[3], &[1, 2]];
+        for (raises, want) in [
+            ([None, Some("one"), Some("one"), None], Some(("one", true))),
+            ([None, Some("one"), Some("two"), None], Some(("one", false))),
+            ([None, Some("one"), None, None], Some(("one", true))),
+            ([None; 4], None),
+        ] {
+            let mut g = graph(prop.clone());
+            let mut model = Model {
+                atom: &[false, false, false, true],
+                succ: &succ,
+                particles: g.particles().to_vec(),
+                raises: [None; 4],
+                log: Vec::new(),
+            };
+            g.add_init(&mut model, 0, &0).unwrap();
+            let mut last = None;
+            for s in 0..4u32 {
+                let succs: Vec<(u32, u32)> = (succ[s as usize].iter().chain([&s]))
+                    .map(|&t| (t, t))
+                    .collect();
+                let holds = |i: usize, p: u32| {
+                    let particle = &model.particles[p as usize];
+                    let atom = model.atom[succs[i].0 as usize];
+                    particle.lits.iter().all(|&l| atom == (l & 1 != 0)) && !particle.blocked
+                };
+                let bits: Vec<Vec<bool>> = (0..succs.len())
+                    .map(|i| {
+                        (0..g.particles().len() as u32)
+                            .map(|p| holds(i, p))
+                            .collect()
+                    })
+                    .collect();
+                if s == 3 {
+                    model.raises = raises;
+                }
+                let held = |i: usize, p: u32| bits[i][p as usize];
+                let (before, same) = (g.len(), |a: &String, b: &String| a == b);
+                last = match g.add_next_any_order(&mut model, s, &succs, held, same) {
+                    Ok(trace) => trace.map(|_| panic!("a violation")),
+                    Err(failed) => {
+                        assert_eq!(g.len(), before, "a failed step leaves the graph as it was");
+                        Some((failed.met, failed.every_order))
+                    }
+                };
+            }
+            let want = want.map(|(met, every_order)| (met.to_owned(), every_order));
+            assert_eq!(last, want, "{raises:?}");
+        }
     }
 
     #[test]

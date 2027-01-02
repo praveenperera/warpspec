@@ -500,32 +500,21 @@ fn cfg_names_keep_their_written_bodies_past_scoped_overrides() {
     check_non_boolean_invariant(tla, cfg, &[("Helper", helper)], "K");
 }
 
-// the packed invariant bit cannot represent the non-boolean replay error
+// TLC evaluates the definition on the initial state and finds no Boolean
 fn check_non_boolean_invariant(tla: &str, cfg: &str, others: &[(&str, &str)], name: &str) {
     for b in EVERY_BACKEND {
         for (at, (code, v)) in check_modes(tla, cfg, others, b) {
-            if forced(b) {
-                audit::assert_declined(
-                    &at,
-                    code,
-                    &v,
-                    Stop::Generation(
-                        "unsupported feature: an invariant that evaluates to a non-boolean value",
-                    ),
-                );
-            } else {
-                audit::assert_answer(
-                    &at,
-                    code,
-                    &v,
-                    &audit::Answer::invariant_error(
-                        75,
-                        name,
-                        (1, 1, 1),
-                        &[serde_json::json!({"x":"0"})],
-                    ),
-                );
-            }
+            audit::assert_answer(
+                &at,
+                code,
+                &v,
+                &audit::Answer::invariant_error(
+                    75,
+                    name,
+                    (1, 1, 1),
+                    &[serde_json::json!({"x":"0"})],
+                ),
+            );
         }
     }
 }

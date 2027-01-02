@@ -118,6 +118,9 @@ fn assert_case(c: &Case, counts: Option<(u64, u64)>) {
     let (tla, cfg) = spec(c);
     let (p, f) = write_spec(dir.path(), c.name, &tla, &cfg);
     for (run, want) in RUNS.into_iter().zip(c.runs.0.bytes()) {
+        if run == "rustc" && !crate::harness::test_rustc_enabled() {
+            continue;
+        }
         let at = format!("{} on {run}", c.name);
         let (backend, extra) = run_args(run, dir.path());
         let (code, v) = check(&p, &f, backend, &extra);
@@ -142,6 +145,9 @@ fn assert_case(c: &Case, counts: Option<(u64, u64)>) {
         }
     }
     for (backend, want) in CONTINUE.into_iter().zip(c.runs.1.bytes()) {
+        if backend == "rustc" && !crate::harness::test_rustc_enabled() {
+            continue;
+        }
         let (code, text) = tlc(dir.path(), backend, &["-continue", c.name]);
         let at = format!("{} -continue on {backend}", c.name);
         match want {
@@ -268,7 +274,7 @@ fn continue_reports_a_violation_its_replay_passes_over() {
         let dir = tempfile::tempdir().expect("temp dir");
         let (tla, cfg) = spec(c);
         write_spec(dir.path(), c.name, &tla, &cfg);
-        for backend in CONTINUE {
+        for backend in crate::harness::active_backends(&CONTINUE) {
             let (code, text) = tlc(dir.path(), backend, &["-continue", c.name]);
             let at = format!("{} -continue on {backend}", c.name);
             assert_eq!(code, Some(14), "{at}: {text}");
@@ -324,7 +330,7 @@ V == IF x = 3 THEN {expr} ELSE x
             &tla,
             "INIT Init\nNEXT Next\nVIEW V\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
         );
-        for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["interp", AUTO_COLD, "jit", "rustc"]) {
             let (code, v) = check(&p, &f, backend, &[]);
             if matches!(backend, "jit" | "rustc") {
                 assert_eq!(code, Some(1), "{backend}: {v}");
@@ -378,7 +384,7 @@ fn continue_stops_at_a_pruned_successors_error_with_its_class() {
             let (code, v) = check(&p, &f, backend, &["--continue".to_string()]);
             assert_eq!(code, Some(want), "{name} --continue on {backend}: {v}");
         }
-        for backend in CONTINUE {
+        for backend in crate::harness::active_backends(&CONTINUE) {
             let (code, text) = tlc(dir.path(), backend, &["-continue", c.name]);
             assert_eq!(code, Some(want), "{name} -continue on {backend}: {text}");
         }
@@ -414,10 +420,21 @@ fn continue_keeps_the_violations_before_a_pruned_successors_error() {
                 serde_json::json!(["Inv"]),
                 "{at}"
             );
+            let found: Vec<_> = v["violations"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{at}"))
+                .iter()
+                .map(|f| (f["kind"].as_str().unwrap_or_default(), xs(f)))
+                .collect();
+            assert_eq!(
+                found,
+                [("invariant", vec![0, 1]), ("evaluation", vec![0, 1, 2])],
+                "{at}"
+            );
             let s = stopped(&v);
             assert_eq!([&s["generated"], &s["distinct"]], [3, 2], "{at}");
         }
-        for backend in CONTINUE {
+        for backend in crate::harness::active_backends(&CONTINUE) {
             let (code, text) = tlc(dir.path(), backend, &["-continue", c.name]);
             let at = format!("{name} -continue on {backend}: {text}");
             assert_eq!(code, Some(want), "{at}");
@@ -431,6 +448,47 @@ fn continue_keeps_the_violations_before_a_pruned_successors_error() {
                 "{at}"
             );
         }
+    }
+}
+
+/// One state's first successor fails InvA and its second makes InvB raise. TLC `-continue`
+/// reports the violation with its trace, then the error with its own, and stops with exit 255
+/// at 3 generated, 3 distinct and 1 on the queue
+#[test]
+fn continue_keeps_a_violation_before_its_siblings_error() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (p, f) = write_spec(
+        dir.path(),
+        "KeptThenRaise",
+        "---- MODULE KeptThenRaise ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x = 0 /\\ (x' = 1 \\/ x' = 2)
+InvA == x # 1
+InvB == x = 2 => <<1>>[2] = 1
+====
+",
+        "INIT Init\nNEXT Next\nINVARIANTS InvA InvB\nCHECK_DEADLOCK FALSE\n",
+    );
+    for backend in ["interp", AUTO_COLD, "jit"] {
+        let (code, v) = check(&p, &f, backend, &["--continue".to_string()]);
+        let at = format!("{backend}: {v}");
+        assert_eq!(code, Some(255), "{at}");
+        assert_eq!(v["error"]["invariant"], "InvB", "{at}");
+        let found: Vec<_> = v["violations"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{at}"))
+            .iter()
+            .map(|f| (f["name"].as_str().unwrap_or_default(), xs(f)))
+            .collect();
+        assert_eq!(found, [("InvA", vec![0, 1]), ("InvB", vec![0, 2])], "{at}");
+        let s = stopped(&v);
+        assert_eq!(
+            [&s["generated"], &s["distinct"], &s["queue"]],
+            [3, 3, 1],
+            "{at}"
+        );
     }
 }
 
@@ -539,8 +597,8 @@ fn an_error_computing_a_later_successor_raises_in_the_replay() {
 
 /// With nothing else in the replay, breadth-first search exits 76 for an invariant's error
 /// on a later state, and `-continue` with the error's own class: 14 for a false `Assert`, 255
-/// for any other. A forced compiled search declines the cardinality of an infinite set and an
-/// invariant that is not a Boolean, which the default backend answers on the interpreter
+/// for any other. A forced compiled search declines the cardinality of an infinite set, which
+/// the default backend answers on the interpreter
 #[test]
 fn continue_exits_with_the_errors_own_class() {
     let errors = [
@@ -564,10 +622,68 @@ fn continue_exits_with_the_errors_own_class() {
     ];
     for (name, e, tlc) in errors {
         let mut own = case(name, "x' = 1", &[e], tlc);
-        if matches!(name, "OwnInfinite" | "OwnNotBoolean") {
+        if name == "OwnInfinite" {
             own.runs = ("TTRRRR", "TTRR");
         }
         assert_case(&own, Some((2, 2)));
+    }
+}
+
+/// An invariant that is no Boolean is an error of TLC's `Assert.fail` like any other, on a
+/// successor a constraint prunes too, where TLC's replay evaluates the invariant again. TLC
+/// tests the value once its evaluation has returned, so no expression is left on its call stack
+#[test]
+fn an_invariant_that_is_no_boolean_is_placed_in_the_replay() {
+    let pruned = |name, defs, cfg| Case {
+        defs,
+        cfg,
+        ..case(name, TWO, &["TRUE", "5"], (75, 75))
+    };
+    // 0 and 1 are kept, and 2, which raises, is generated but pruned
+    for c in [
+        pruned("PrunedNotBoolean", "Keep == x # 2", "CONSTRAINT Keep\n"),
+        pruned(
+            "ActionPrunedNotBoolean",
+            "Keep == x' # 2",
+            "ACTION_CONSTRAINT Keep\n",
+        ),
+    ] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (tla, cfg) = spec(&c);
+        let (p, f) = write_spec(dir.path(), c.name, &tla, &cfg);
+        for run in RUNS {
+            let at = format!("{} on {run}", c.name);
+            let (backend, extra) = run_args(run, dir.path());
+            let (code, v) = check(&p, &f, backend, &extra);
+            assert_eq!(code, Some(75), "{at}: {v}");
+            assert_eq!(v["error"]["kind"], "evaluation", "{at}: {v}");
+            assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
+            assert_eq!(xs(&v), [0, 2], "{at}: {v}");
+            let s = stopped(&v);
+            let counts = ["generated", "distinct", "depth"].map(|k| s[k].as_u64());
+            assert_eq!(counts, [3, 2, 2].map(Some), "{at}: {v}");
+        }
+        for backend in CONTINUE {
+            for (extra, reports) in [(None, 1), (Some("-continue"), 2)] {
+                let args: Vec<_> = extra.into_iter().chain([c.name]).collect();
+                let (code, text) = tlc(dir.path(), backend, &args);
+                let at = format!("{} {extra:?} on {backend}", c.name);
+                assert_eq!(code, Some(75), "{at}: {text}");
+                assert!(
+                    text.contains("    The error call stack is empty."),
+                    "{at}: {text}"
+                );
+                let named = text.matches("Evaluating invariant Inv failed.").count();
+                assert_eq!(named, reports, "{at}: {text}");
+            }
+        }
+    }
+    // of two siblings, the one TLC's replay meets gives the exit, whichever is no Boolean
+    for c in [
+        case("RaiseModuleThenNotBoolean", TWO, &[MODULE, "5"], (75, 75)),
+        case("RaiseNotBooleanThenModule", TWO, &["5", MODULE], (255, 255)),
+    ] {
+        assert_case(&c, Some((2, 3)));
     }
 }
 
@@ -585,7 +701,7 @@ fn assert_dfid(name: &str, tla: &str, cfg: &str, depth: u32, want: DfidStop) {
     let dir = tempfile::tempdir().expect("temp dir");
     let (p, f) = write_spec(dir.path(), name, tla, cfg);
     let extra = ["--dfid".to_string(), depth.to_string()];
-    for backend in DFID {
+    for backend in crate::harness::active_backends(&DFID) {
         let at = format!("{name} --dfid {depth} on {backend}");
         let (code, v) = check(&p, &f, backend, &extra);
         match want {
@@ -754,7 +870,7 @@ fn dfid_checks_a_successor_before_a_later_constraint_raises() {
     let (p, f) = write_spec(dir.path(), c.name, &tla, &cfg);
     for depth in [2, 3] {
         let extra = ["--dfid".to_string(), depth.to_string()];
-        for backend in DFID {
+        for backend in crate::harness::active_backends(&DFID) {
             let at = format!("{} --dfid {depth} on {backend}", c.name);
             let (code, v) = check(&p, &f, backend, &extra);
             // compiled DFID declines an action whose constraint raises before the vector finishes
@@ -868,7 +984,7 @@ fn dfid_splits_next_as_tlc_does() {
         let (p, f) = write_spec(dir.path(), c.name, &tla, &cfg);
         for depth in [2, 3] {
             let extra = ["--dfid".to_string(), depth.to_string()];
-            for backend in DFID {
+            for backend in crate::harness::active_backends(&DFID) {
                 let at = format!("{name} --dfid {depth} on {backend}");
                 let (code, v) = check(&p, &f, backend, &extra);
                 if want == 255 {
@@ -912,7 +1028,7 @@ fn dfid_meets_an_error_later_in_the_same_action_first() {
     let (p, f) = write_spec(dir.path(), c.name, &tla, &cfg);
     for depth in [2, 3] {
         let extra = ["--dfid".to_string(), depth.to_string()];
-        for backend in DFID {
+        for backend in crate::harness::active_backends(&DFID) {
             let at = format!("{} --dfid {depth} on {backend}", c.name);
             let (code, v) = check(&p, &f, backend, &extra);
             // compiled DFID declines an action that raises mid-slot before the vector finishes
@@ -989,7 +1105,7 @@ Inv == x # 1
     let (p_bfs, f_bfs) = write_spec(dir.path(), "NestedLetInstBfs", bfs_tla, cfg);
 
     let dfid_extra = ["--dfid".to_string(), "3".to_string()];
-    for backend in DFID {
+    for backend in crate::harness::active_backends(&DFID) {
         let at = format!("NestedLetInst --dfid 3 on {backend}");
         let (code, v) = check(&p_dfid, &f_dfid, backend, &dfid_extra);
         if matches!(backend, "jit" | "rustc") {
@@ -1005,7 +1121,7 @@ Inv == x # 1
         }
     }
 
-    for backend in DFID {
+    for backend in crate::harness::active_backends(&DFID) {
         let at = format!("NestedLetInstBfs on {backend}");
         let (code, v) = check(&p_bfs, &f_bfs, backend, &[]);
         assert_eq!(code, Some(12), "{at}: {v}");

@@ -8,7 +8,7 @@
 use std::marker::PhantomData;
 use std::ops::Index;
 
-use warpspec_sema::hir::{Expr, ExprKind};
+use warpspec_sema::hir::{Expr, ExprKind, OpDef};
 use warpspec_sema::liveness::{self, Property, PropertyScope};
 use warpspec_sema::plan::{ConfigError, ConfigFault, ConfigSource};
 use warpspec_tableau::frontend::TableauError;
@@ -473,16 +473,33 @@ fn held_property(name: &str, v: &Value) -> Result<(), StartupFail> {
         other => {
             let mut shown = String::new();
             other.write_tla(&mut shown);
-            ConfigError::new(
-                ConfigFault::NotBoolean,
-                format!("The operator {name}, which equals {shown},\ncannot be used as a property"),
-            )
+            return Err(not_boolean(name, &format!("equals {shown}")).into());
         }
     };
     Err(Stop::Config(error).into())
 }
 
+fn not_boolean(name: &str, which: &str) -> Stop {
+    Stop::Config(ConfigError::new(
+        ConfigFault::NotBoolean,
+        format!("The operator {name}, which {which},\ncannot be used as a property"),
+    ))
+}
+
 impl<'p> Split<'_, '_, 'p> {
+    /// Whether TLC unfolds the definition of `op` applied to `args` arguments. It finds a method
+    /// rather than a definition for an operator it computes in Java, and checks its application
+    /// as written. One without arguments is no property at all
+    fn enters(&self, op: &OpDef, args: usize) -> Result<bool, StartupFail> {
+        if op.recursive || op.params.len() != args {
+            return Ok(false);
+        }
+        if op.java && args == 0 {
+            return Err(not_boolean(&op.name, "TLC computes in Java").into());
+        }
+        Ok(!op.java)
+    }
+
     /// Splits `e`, which TLC names `name`, into the checks it makes of it, unfolding the
     /// definitions TLC does
     fn part(
@@ -553,13 +570,7 @@ impl<'p> Split<'_, '_, 'p> {
             }
             ExprKind::Call(id, args) if scope.unfolds(args.len()) => {
                 let op = &prog.hir.ops[*id];
-                if !op.recursive && op.params.len() == args.len() {
-                    if op.library {
-                        return Err(Stop::Unsupported(format!(
-                        "the PROPERTY {property} unfolds library operator {}, which TLC may compute in Java",
-                        op.name
-                    )).into());
-                    }
+                if self.enters(op, args.len())? {
                     if args.is_empty() {
                         // pure startup values can still be pending when the cfg first reads them
                         match m.folded(*id) {
@@ -617,13 +628,7 @@ impl<'p> Split<'_, '_, 'p> {
                         match c.clone() {
                             Closure::Global(id) => {
                                 let op = &prog.hir.ops[id];
-                                if op.params.is_empty() && !op.recursive {
-                                    if op.library {
-                                        return Err(Stop::Unsupported(format!(
-                                        "the PROPERTY {property} unfolds library operator {}, which TLC may compute in Java",
-                                        op.name
-                                    )).into());
-                                    }
+                                if self.enters(op, 0)? {
                                     return self.part(
                                         by,
                                         &op.body,
@@ -670,13 +675,7 @@ impl<'p> Split<'_, '_, 'p> {
                         match c.clone() {
                             Closure::Global(id) => {
                                 let op = &prog.hir.ops[id];
-                                if !op.recursive && op.params.len() == args.len() {
-                                    if op.library {
-                                        return Err(Stop::Unsupported(format!(
-                                        "the PROPERTY {property} unfolds library operator {}, which TLC may compute in Java",
-                                        op.name
-                                    )).into());
-                                    }
+                                if self.enters(op, args.len())? {
                                     let call_env = if op.params.is_empty() {
                                         None
                                     } else {

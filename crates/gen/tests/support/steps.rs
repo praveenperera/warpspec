@@ -12,6 +12,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::ops::{AddAssign, ControlFlow};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use warpspec_abi::{
     DecodedPrunedCode, FaultCause, FaultKind, FaultStage, InvFailureKind, RaisedKind, SiteRef,
@@ -19,7 +21,7 @@ use warpspec_abi::{
 };
 use warpspec_cranelift::{CompiledModel, Hosts, StateBuf, TracedModel};
 use warpspec_interp::{
-    Limits, NextCause, Options, PrintPhase, Pruner, Report, Verdict, check as interpret,
+    Limits, NextCause, Options, PrintPhase, Pruner, Report, Stop, Verdict, check as interpret,
 };
 use warpspec_lir::VerifiedModule;
 use warpspec_lir::interp::{Error, Interp, Sink, Value};
@@ -231,7 +233,7 @@ pub enum At {
 
 #[derive(Clone, Debug)]
 pub struct Divergence {
-    pub model: &'static str,
+    pub model: String,
     pub engine: Engine,
     pub optimized: bool,
     pub at: At,
@@ -367,6 +369,26 @@ impl Model {
         options
     }
 
+    fn probe<'a>(&'a self, variables: &'a [String]) -> Probe<'a> {
+        Probe {
+            name: self.name,
+            module: self.name,
+            init_op: "Init",
+            next_op: "Next",
+            variables,
+            invariants: self.invariants.iter().map(|s| (*s).to_string()).collect(),
+            constraints: self.constraints.iter().map(|s| (*s).to_string()).collect(),
+            action_constraints: self
+                .action_constraints
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            view: self.view,
+            extra_cfg: "",
+            options: self.options(),
+        }
+    }
+
     /// Walks every state on the interpreter
     pub fn reference(&self) -> Reference {
         let dir = tempfile::tempdir().expect("a spec directory");
@@ -377,23 +399,184 @@ impl Model {
         std::fs::write(&cfg_path, cfg).expect("write the cfg");
         let whole = interpret(&spec, &cfg_path, &self.options(), Limits::default())
             .unwrap_or_else(|stop| panic!("{}: {stop:?}", self.name));
+        let variables: Vec<String> = self.variables.iter().map(|v| (*v).to_string()).collect();
+        let probe = self.probe(&variables);
+        probe
+            .walk(dir.path(), whole, STATE_LIMIT)
+            .unwrap_or_else(|why| panic!("{}: {why:?}", self.name))
+    }
+}
 
-        let init = self.ask(dir.path(), &Ask::Init);
-        assert_eq!(init.report.verdict, Verdict::Passed, "{}", self.name);
+/// An on-disk specification and configuration for step-by-step comparison against the interpreter
+#[derive(Clone, Debug)]
+pub struct DiskSpec {
+    pub name: String,
+    pub module: String,
+    pub spec: PathBuf,
+    pub cfg: PathBuf,
+    pub init_op: String,
+    pub next_op: String,
+    pub variables: Vec<String>,
+    pub invariants: Vec<String>,
+    pub constraints: Vec<String>,
+    pub action_constraints: Vec<String>,
+    pub view: Option<String>,
+    /// Preserved cfg directives (such as CONSTANT/CONSTANTS) copied into probe configs
+    pub extra_cfg: String,
+    pub max_set_size: Option<u64>,
+    pub int_bits: Option<u32>,
+}
+
+impl DiskSpec {
+    pub fn options(&self) -> Options {
+        let mut options = Options {
+            no_deadlock: true,
+            ..Options::default()
+        };
+        if let Some(parent) = self.spec.parent() {
+            options.libs.push(parent.to_path_buf());
+        }
+        if let Some(n) = self.max_set_size {
+            options.max_set_size = n;
+        }
+        options
+    }
+
+    /// Walks the states of the whole check on the interpreter, if it stays within both limits
+    pub fn try_reference(
+        &self,
+        state_limit: usize,
+        max_generated: u64,
+    ) -> Result<Reference, Unwalked> {
+        let options = self.options();
+        let started = Instant::now();
+        let limits = Limits {
+            max_distinct: Some(state_limit as u64),
+            max_elapsed: Some(HUNG_AFTER),
+            ..Limits::default()
+        };
+        let whole = match interpret(&self.spec, &self.cfg, &options, limits) {
+            Ok(whole) => whole,
+            Err(Stop::Limit(_)) if started.elapsed() < HUNG_AFTER => {
+                return Err(Unwalked::Outside(Outside::TooLarge));
+            }
+            Err(stop) => return Err(Unwalked::stopped(&stop, started)),
+        };
+        if !matches!(
+            whole.verdict,
+            Verdict::Passed
+                | Verdict::Violated { .. }
+                | Verdict::InvariantError { .. }
+                | Verdict::NextError { .. }
+        ) {
+            return Err(Unwalked::Outside(Outside::Verdict));
+        }
+        if whole.stats.distinct == 0 {
+            return Err(Unwalked::Outside(Outside::NoStates));
+        }
+        if whole.stats.generated > max_generated {
+            return Err(Unwalked::Outside(Outside::TooLarge));
+        }
+        let dir = tempfile::tempdir().expect("a spec directory");
+        let probe = Probe {
+            name: &self.name,
+            module: &self.module,
+            init_op: &self.init_op,
+            next_op: &self.next_op,
+            variables: &self.variables,
+            invariants: self.invariants.clone(),
+            constraints: self.constraints.clone(),
+            action_constraints: self.action_constraints.clone(),
+            view: self.view.as_deref(),
+            extra_cfg: &self.extra_cfg,
+            options,
+        };
+        probe.walk(dir.path(), whole, state_limit)
+    }
+}
+
+/// How long one run of the interpreter may take before the walk reports that it hangs
+const HUNG_AFTER: Duration = Duration::from_secs(120);
+
+/// Why there is no reference to compare a spec with
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unwalked {
+    Outside(Outside),
+    /// The probes and the whole check disagree, or a run hung
+    Broken(String),
+}
+
+/// What puts a check outside those the walk follows
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outside {
+    /// The check passes a limit of the walk
+    TooLarge,
+    /// The check ends in a way the walk does not model, such as an error in Init
+    Verdict,
+    /// Init has no state
+    NoStates,
+    /// The interpreter stopped without an answer on the check or on a probe of one state
+    Stopped(String),
+}
+
+impl Unwalked {
+    fn stopped(stop: &Stop, started: Instant) -> Self {
+        if started.elapsed() < HUNG_AFTER {
+            Self::Outside(Outside::Stopped(stop.message().into_owned()))
+        } else {
+            Self::Broken(format!("the interpreter ran for over {HUNG_AFTER:?}"))
+        }
+    }
+}
+
+struct Probe<'a> {
+    name: &'a str,
+    module: &'a str,
+    init_op: &'a str,
+    next_op: &'a str,
+    variables: &'a [String],
+    invariants: Vec<String>,
+    constraints: Vec<String>,
+    action_constraints: Vec<String>,
+    view: Option<&'a str>,
+    extra_cfg: &'a str,
+    options: Options,
+}
+
+impl Probe<'_> {
+    fn walk(&self, dir: &Path, whole: Report, state_limit: usize) -> Result<Reference, Unwalked> {
+        let init = self.ask(dir, &Ask::Init)?;
+        if init.report.verdict != Verdict::Passed {
+            return Err(Unwalked::Broken(format!(
+                "Init alone gives {:?}",
+                init.report.verdict
+            )));
+        }
         let mut queue: VecDeque<Concrete> = init.kept.iter().cloned().collect();
         let mut seen = HashSet::new();
         let mut steps = Vec::new();
         while let Some(state) = queue.pop_front() {
-            let checked = self.checked(dir.path(), &state);
+            let checked = self.checked(dir, &state)?;
             if !seen.insert(checked.key.clone()) {
                 continue;
             }
-            assert!(steps.len() < STATE_LIMIT, "{}: too many states", self.name);
-            let expansion = (checked.check == Check::Holds).then(|| {
-                let expansion = self.expanded(dir.path(), &state);
+            if steps.len() >= state_limit {
+                return Err(match whole.verdict {
+                    Verdict::Passed => Unwalked::Broken(format!(
+                        "the probes pass the {} states of the whole check",
+                        whole.stats.distinct
+                    )),
+                    // the whole check stopped at its failure, and the probes go on past it
+                    _ => Unwalked::Outside(Outside::TooLarge),
+                });
+            }
+            let expansion = if checked.check == Check::Holds {
+                let expansion = self.expanded(dir, &state)?;
                 queue.extend(kept(&expansion.successors).cloned());
-                expansion
-            });
+                Some(expansion)
+            } else {
+                None
+            };
             steps.push(Step {
                 state,
                 key: checked.key,
@@ -422,36 +605,48 @@ impl Model {
                     .filter_map(|s| s.expansion.as_ref())
                     .map(|e| e.successors.len() as u64)
                     .sum::<u64>();
-            assert_eq!(
-                (reference.steps.len() as u64, generated),
-                (reference.counts.0, reference.counts.1),
-                "{}: the probes reach the states the whole check does",
-                self.name
-            );
+            let probed = (reference.steps.len() as u64, generated);
+            let whole = (reference.counts.0, reference.counts.1);
+            if probed != whole {
+                return Err(Unwalked::Broken(format!(
+                    "the probes count {probed:?} distinct and generated states, and the whole \
+                     check {whole:?}"
+                )));
+            }
         }
-        reference
+        Ok(reference)
     }
 
-    fn checked(&self, dir: &std::path::Path, state: &Concrete) -> Checked {
-        let told = self.ask(dir, &Ask::Check(state));
+    fn checked(&self, dir: &Path, state: &Concrete) -> Result<Checked, Unwalked> {
+        let told = self.ask(dir, &Ask::Check(state))?;
         let check = match told.report.verdict {
             Verdict::Passed => Check::Holds,
             Verdict::Violated { invariant } => Check::Violated(invariant),
             Verdict::InvariantError { invariant, .. } => Check::Raised(invariant),
-            other => panic!("{}: checking {state:?} gives {other:?}", self.name),
+            other => {
+                return Err(Unwalked::Broken(format!(
+                    "checking {state:?} gives {other:?}"
+                )));
+            }
         };
-        Checked {
+        Ok(Checked {
             check,
             key: told.key.unwrap_or_else(|| format!("{:?}", state.0)),
             prints: told.prints,
-        }
+        })
     }
 
-    fn expanded(&self, dir: &std::path::Path, state: &Concrete) -> Expansion {
-        let told = self.ask(dir, &Ask::Successors(state));
+    fn expanded(&self, dir: &Path, state: &Concrete) -> Result<Expansion, Unwalked> {
+        let told = self.ask(dir, &Ask::Successors(state))?;
+        let broken = |why: &str| Unwalked::Broken(format!("expanding {state:?}: {why}"));
         // the probe's own initial state passes the CONSTRAINTs first, under the same tag
-        let (from, generated) = told.generated.split_first().expect("the probe's own state");
-        assert_eq!(from, state, "{}: the probe starts elsewhere", self.name);
+        let (from, generated) = told
+            .generated
+            .split_first()
+            .ok_or_else(|| broken("the probe's own state is missing"))?;
+        if from != state {
+            return Err(broken(&format!("the probe starts at {from:?}")));
+        }
         let mut kept = told.kept.into_iter().peekable();
         let mut successors: Vec<Successor> = Vec::with_capacity(generated.len());
         let mut rejected_failing = false;
@@ -461,7 +656,7 @@ impl Model {
                 Some(_) => Fate::Kept,
                 // an error in a constraint ends the expansion on the successor it met
                 None if last && constraint_raised(&told.report.verdict) => break,
-                None => Fate::Rejected(self.checked(dir, state).check),
+                None => Fate::Rejected(self.checked(dir, state)?.check),
             };
             rejected_failing = matches!(&fate, Fate::Rejected(check) if *check != Check::Holds);
             successors.push(Successor {
@@ -473,28 +668,32 @@ impl Model {
             }
         }
         if rejected_failing {
-            assert!(told.prints.is_empty(), "{}: prints past its end", self.name);
-            return Expansion {
+            if !told.prints.is_empty() {
+                return Err(broken("the probe prints past a rejected state"));
+            }
+            return Ok(Expansion {
                 successors,
                 ending: Ending::RejectedFailing,
                 prints: Vec::new(),
-            };
+            });
         }
-        assert_eq!(kept.next(), None, "{}: kept but not generated", self.name);
+        if kept.next().is_some() {
+            return Err(broken("the probe keeps a state it did not generate"));
+        }
         let ending = match told.report.verdict {
             Verdict::Passed => Ending::Complete,
             Verdict::NextError { action, cause, .. } => Ending::Raised(Fault::of(action, cause)),
-            other => panic!("{}: expanding {state:?} gives {other:?}", self.name),
+            other => return Err(broken(&format!("{other:?}"))),
         };
-        Expansion {
+        Ok(Expansion {
             successors,
             ending,
             prints: told.prints,
-        }
+        })
     }
 
     /// Runs one probe module on the interpreter
-    fn ask(&self, dir: &std::path::Path, ask: &Ask<'_>) -> Told {
+    fn ask(&self, dir: &Path, ask: &Ask<'_>) -> Result<Told, Unwalked> {
         let say = |tag: &str| {
             let each = self.variables.iter().enumerate();
             each.map(|(i, v)| format!("PrintT(<<\"{tag}\", {i}, {v}>>)"))
@@ -502,7 +701,7 @@ impl Model {
                 .join(" /\\ ")
         };
         let start = match ask {
-            Ask::Init => "Init".to_string(),
+            Ask::Init => self.init_op.to_string(),
             Ask::Successors(state) | Ask::Check(state) => {
                 let each = self.variables.iter().zip(&state.0);
                 each.map(|(v, value)| format!("{v} = {value}"))
@@ -522,40 +721,54 @@ impl Model {
              ProbeKeptInitial == {} /\\ FALSE\n\
              ProbeKept == ({})' /\\ FALSE\n\
              ProbeKey == {key}\n====\n",
-            self.name,
+            self.module,
             say(GENERATED),
             say(KEPT),
             say(KEPT),
         );
-        let mut cfg = "INIT ProbeInit\nCHECK_DEADLOCK FALSE\n".to_string();
-        let mut constraints = vec![];
+        let mut cfg = String::new();
+        if !self.extra_cfg.is_empty() {
+            cfg.push_str(self.extra_cfg);
+            if !cfg.ends_with('\n') {
+                cfg.push('\n');
+            }
+        }
+        cfg.push_str("INIT ProbeInit\nCHECK_DEADLOCK FALSE\n");
+        let mut constraints: Vec<&str> = vec![];
         match ask {
             Ask::Init => {
                 cfg.push_str("NEXT ProbeStay\n");
                 constraints.push("ProbeGenerated");
-                constraints.extend(self.constraints);
+                constraints.extend(self.constraints.iter().map(String::as_str));
                 constraints.push("ProbeKeptInitial");
             }
             Ask::Successors(_) => {
-                cfg.push_str("NEXT Next\n");
+                cfg.push_str(&format!("NEXT {}\n", self.next_op));
                 constraints.push("ProbeGenerated");
-                constraints.extend(self.constraints);
-                let mut actions = self.action_constraints.to_vec();
+                constraints.extend(self.constraints.iter().map(String::as_str));
+                let mut actions: Vec<&str> =
+                    self.action_constraints.iter().map(String::as_str).collect();
                 actions.push("ProbeKept");
                 push_names(&mut cfg, "ACTION_CONSTRAINTS", &actions);
             }
             Ask::Check(_) => {
                 cfg.push_str("NEXT ProbeStay\n");
                 constraints.push("ProbeKey");
-                push_names(&mut cfg, "INVARIANTS", self.invariants);
+                let invs: Vec<&str> = self.invariants.iter().map(String::as_str).collect();
+                push_names(&mut cfg, "INVARIANTS", &invs);
             }
         }
         push_names(&mut cfg, "CONSTRAINTS", &constraints);
         let (spec, cfg_path) = (dir.join("Probe.tla"), dir.join("Probe.cfg"));
         std::fs::write(&spec, &module).expect("write the probe");
         std::fs::write(&cfg_path, &cfg).expect("write the probe's cfg");
-        let report = interpret(&spec, &cfg_path, &self.options(), Limits::default())
-            .unwrap_or_else(|stop| panic!("{}: {stop:?}\n{module}\n{cfg}", self.name));
+        let started = Instant::now();
+        let limits = Limits {
+            max_elapsed: Some(HUNG_AFTER),
+            ..Limits::default()
+        };
+        let report = interpret(&spec, &cfg_path, &self.options, limits)
+            .map_err(|stop| Unwalked::stopped(&stop, started))?;
 
         let mut told = Told {
             generated: Vec::new(),
@@ -584,7 +797,7 @@ impl Model {
                 None => told.prints.push(entry.values.clone()),
             }
         }
-        told
+        Ok(told)
     }
 }
 
@@ -886,7 +1099,7 @@ pub enum Stops {
 
 /// One comparison as it goes
 struct Comparison<'a> {
-    model: &'a Model,
+    variables: &'a [String],
     decode: Decoder<'a>,
     tally: Tally,
 }
@@ -903,14 +1116,47 @@ pub fn compare(
     engine: Engine,
     stops: Stops,
 ) -> Result<Tally, Box<Divergence>> {
+    let variables: Vec<String> = model.variables.iter().map(|v| (*v).to_string()).collect();
+    compare_with(model.name, &variables, reference, m, layout, engine, stops)
+}
+
+/// Walks `m` on `engine` beside `reference` for an on-disk specification
+pub fn compare_spec(
+    spec: &DiskSpec,
+    reference: &Reference,
+    m: &VerifiedModule,
+    layout: &Layout,
+    engine: Engine,
+    stops: Stops,
+) -> Result<Tally, Box<Divergence>> {
+    compare_with(
+        &spec.name,
+        &spec.variables,
+        reference,
+        m,
+        layout,
+        engine,
+        stops,
+    )
+}
+
+fn compare_with(
+    name: &str,
+    variables: &[String],
+    reference: &Reference,
+    m: &VerifiedModule,
+    layout: &Layout,
+    engine: Engine,
+    stops: Stops,
+) -> Result<Tally, Box<Divergence>> {
     let mut comparison = Comparison {
-        model,
+        variables,
         decode: Decoder { m, layout },
         tally: Tally::default(),
     };
     let differs = |at: At, (action, diff): Differs| {
         Box::new(Divergence {
-            model: model.name,
+            model: name.to_string(),
             engine,
             optimized: m.meta.optimized,
             at,
@@ -1006,6 +1252,10 @@ impl Comparison<'_> {
     ) -> Result<Vec<Vec<u64>>, Differs> {
         let plain = |diff| (None, diff);
         let check = self.decode.check(runner.check(hosts, s));
+        if matches!(check, Check::Withheld(_)) && stops == Stops::Allowed {
+            self.tally.withheld += 1;
+            return Ok(Vec::new());
+        }
         if check != step.check {
             return Err(plain(StepDiff::InvariantMismatch {
                 expected: step.check.clone(),
@@ -1129,14 +1379,14 @@ impl Comparison<'_> {
                 found: b.clone(),
             });
         }
-        let values = self.model.variables.iter().zip(a.0.iter().zip(&b.0));
+        let values = self.variables.iter().zip(a.0.iter().zip(&b.0));
         let (variable, (expected, found)) = values
             .into_iter()
             .find(|(_, (a, b))| a != b)
             .expect("states that differ differ in a variable");
         Err(StepDiff::StateValueMismatch {
             ordinal,
-            variable: (*variable).into(),
+            variable: variable.clone(),
             expected: expected.clone(),
             found: found.clone(),
         })

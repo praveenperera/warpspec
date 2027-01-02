@@ -10,7 +10,10 @@ use serde_json::{Value, json};
 
 use harness::{AUTO_COLD, counts, json, run, stdout};
 
-const ENGINES: [&str; 4] = ["interp", AUTO_COLD, "jit", "rustc"];
+const ENGINES: crate::harness::BackendList = crate::harness::BackendList {
+    all: &["interp", AUTO_COLD, "jit", "rustc"],
+    fast: &["interp", AUTO_COLD, "jit"],
+};
 
 const CFG: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
 

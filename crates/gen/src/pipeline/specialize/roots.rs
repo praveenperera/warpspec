@@ -1,5 +1,6 @@
 //! The expressions a check walks: Init, Next, the invariants, the properties and the VIEW
 
+use crate::pipeline::DeclineRule;
 use std::collections::HashMap;
 
 use env::Env;
@@ -47,11 +48,11 @@ impl<'a> InitTest<'a> {
             let statements = s.close();
             let answer = answer?;
             if !statements.is_empty() {
-                return unsupported("a residual initial predicate");
+                return unsupported(DeclineRule::RuntimeOperand, "a residual initial predicate");
             }
             match static_bool(&answer) {
                 Some(b) => Ok((b, reads)),
-                None => unsupported("a dynamic initial predicate"),
+                None => unsupported(DeclineRule::RuntimeOperand, "a dynamic initial predicate"),
             }
         });
         std::mem::swap(&mut s.budget, &mut s.init_trials.work);
@@ -67,7 +68,10 @@ impl<'a> InitTest<'a> {
         } else {
             // Bound the cost of looking up a short circuit with many paths.
             if self.tables.len() >= 16 {
-                return unsupported("too many initial predicate projections");
+                return unsupported(
+                    DeclineRule::LoweringCapacityLimit,
+                    "too many initial predicate projections",
+                );
             }
             s.charge(slots.len())?;
             self.tables.push((slots, HashMap::from([(index, answer)])));
@@ -145,7 +149,9 @@ impl<'a> Spec<'a> {
         for (index, check) in search.invariants.iter().enumerate() {
             let c = check.root;
             let env = self.environment(&check.frames);
-            let body = self.atom(Mode::State, |s, st| s.invariant_truth(c.expr, &env, st))?;
+            let body = self.atom(Mode::State, |s, st| {
+                s.truth(c.expr, &env, st, "an invariant")
+            })?;
             out.push(Invariant {
                 index,
                 name: c.source.name.clone(),
@@ -294,12 +300,19 @@ impl<'a> Spec<'a> {
         })
     }
 
-    /// The block of an invariant or atom `f` evaluates in `mode`
+    /// The block of an invariant or atom `f` evaluates in `mode`, TRUE where the search has no
+    /// state to evaluate it on
     pub(super) fn atom(
         &mut self,
         mode: Mode,
         f: impl FnOnce(&mut Self, &St<'a>) -> R<CoreVal>,
     ) -> Result<Block, ControlledError> {
+        if !self.reaches_states {
+            return Ok(Block {
+                stmts: Vec::new(),
+                end: End::Yield(self.bool(true)),
+            });
+        }
         let st = St {
             mode,
             primed: vec![None; self.vars()],

@@ -1,0 +1,229 @@
+{
+  "case": {
+    "id": "TLCGetUndefinedRevision",
+    "spec": "tests/specs/tlc/TLCGetUndefined.tla",
+    "cfg": "TLCGetUndefinedRevision"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "TLCGetUndefined.tla": "39ff7486cd3c6da7a2ad8d270316a8c1af9b660c36d0373a339368c4923e62f5",
+    "TLCGetUndefinedRevision.cfg": "ae4dcdc679ebbe171ad82cc9437e223637c4e427b04ab8e14c7ca1d10e9f31e2"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 0,
+        "counts": null,
+        "failure": null,
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 255,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 255,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported by the interpreter: the cfg substitutes revision, which reads the state or TLC's registers, for the constant A, which TLC computes before its checker exists"
+      }
+    },
+    "auto_cold": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes revision for the constant A, which TLC computes before its checker exists: TLCGet(\"revision\") is not supported"
+      }
+    },
+    "auto_warm": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes revision for the constant A, which TLC computes before its checker exists: TLCGet(\"revision\") is not supported"
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes revision for the constant A, which TLC computes before its checker exists: TLCGet(\"revision\") is not supported"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes revision for the constant A, which TLC computes before its checker exists: TLCGet(\"revision\") is not supported"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes revision for the constant A, which TLC computes before its checker exists: TLCGet(\"revision\") is not supported"
+      }
+    },
+    "auto_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes revision for the constant A, which TLC computes before its checker exists: TLCGet(\"revision\") is not supported"
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes revision for the constant A, which TLC computes before its checker exists: TLCGet(\"revision\") is not supported"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes revision for the constant A, which TLC computes before its checker exists: TLCGet(\"revision\") is not supported"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes revision for the constant A, which TLC computes before its checker exists: TLCGet(\"revision\") is not supported"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes revision for the constant A, which TLC computes before its checker exists: TLCGet(\"revision\") is not supported"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes revision for the constant A, which TLC computes before its checker exists: TLCGet(\"revision\") is not supported"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes revision for the constant A, which TLC computes before its checker exists: TLCGet(\"revision\") is not supported"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes revision for the constant A, which TLC computes before its checker exists: TLCGet(\"revision\") is not supported"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes revision for the constant A, which TLC computes before its checker exists: TLCGet(\"revision\") is not supported"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes revision for the constant A, which TLC computes before its checker exists: TLCGet(\"revision\") is not supported"
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes revision for the constant A, which TLC computes before its checker exists: TLCGet(\"revision\") is not supported"
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes revision for the constant A, which TLC computes before its checker exists: TLCGet(\"revision\") is not supported"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes revision for the constant A, which TLC computes before its checker exists: TLCGet(\"revision\") is not supported"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes revision for the constant A, which TLC computes before its checker exists: TLCGet(\"revision\") is not supported"
+      }
+    },
+    "auto_simulate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes revision for the constant A, which TLC computes before its checker exists: TLCGet(\"revision\") is not supported"
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes revision for the constant A, which TLC computes before its checker exists: TLCGet(\"revision\") is not supported"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes revision for the constant A, which TLC computes before its checker exists: TLCGet(\"revision\") is not supported"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes revision for the constant A, which TLC computes before its checker exists: TLCGet(\"revision\") is not supported"
+      }
+    }
+  }
+}

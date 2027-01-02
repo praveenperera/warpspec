@@ -2,8 +2,7 @@
 //! check's one interpreter machine runs startup live, once, as TLC does: a compiled search
 //! after it starts from the values startup left, and the ALIAS and POSTCONDITIONs read them, so
 //! no write, process or print of startup happens twice whichever engine searches. The Java
-//! fixtures reach TLC's exit code, or every CPU backend refuses with the same named reason
-//! where the interpreter cannot reproduce TLC's Java
+//! fixtures reach TLC's exit code
 //!
 //! Each check runs in a directory of its own, as the specs write and read files relative to
 //! it. The counts and files are TLC 1.8.0's with CommunityModules (2026.12.04)
@@ -76,12 +75,46 @@ Inv == /\ JsonDeserialize("single") = [a |-> "x", b |-> 1]
     std::fs::write(d.join("Lenient.cfg"), "INIT Init NEXT Next INVARIANT Inv").unwrap();
     std::fs::write(d.join("single"), "{a: 'x', b: 1}").unwrap();
     std::fs::write(d.join("many"), "{a: 'x', b: 1}\r\n\r\n'a\\'\"b'\n").unwrap();
-    for backend in ["auto", "interp", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["auto", "interp", "jit", "rustc"]) {
         let out = check(d, "Lenient", &[], &["--cpu-backend", backend, "--json"]);
         let v = json(&out);
         assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
         assert_eq!(v["stats"]["generated"], 2, "{backend}: {v}");
         assert_eq!(v["stats"]["distinct"], 1, "{backend}: {v}");
+    }
+}
+
+#[test]
+fn a_record_read_from_json_sizes_init_and_is_written_back() {
+    let spec = r#"---- MODULE ReadWrite ----
+EXTENDS Naturals, Json, CSV
+VARIABLE x
+In == JsonDeserialize("in.json")
+ASSUME In = [n |-> 2, xs |-> <<1, 2>>]
+ASSUME /\ JsonSerialize("out.json", <<In.n, In.xs>>)
+       /\ JsonDeserialize("out.json") = <<2, <<1, 2>>>>
+ASSUME CSVWrite("%1$s#%2$s", <<In.n, {3}>>, "out.csv")
+Init == x \in 1 .. In.n
+Next == x' = x
+Inv == TRUE
+====
+"#;
+    for backend in crate::harness::active_backends(&["auto", "interp", "jit", "rustc"]) {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        std::fs::write(d.join("ReadWrite.tla"), spec).unwrap();
+        std::fs::write(
+            d.join("ReadWrite.cfg"),
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        )
+        .unwrap();
+        std::fs::write(d.join("in.json"), r#"{"n": 2, "xs": [1, 2]}"#).unwrap();
+        let out = check(d, "ReadWrite", &[], &["--cpu-backend", backend, "--json"]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+        assert_eq!(counts(&v), (2, 4, 1), "{backend}: {v}");
+        assert_eq!(read(d, "out.json"), "[2,[1,2]]", "{backend}");
+        assert_eq!(read(d, "out.csv"), "2#{3}\n", "{backend}");
     }
 }
 
@@ -177,11 +210,14 @@ ASSUME CSVWriteRecord([k |-> ([zz_second |-> 1, aa_first |-> 2] :> 0)], ";", FAL
 
 #[test]
 fn a_compiled_check_starts_from_startup_s_one_run_of_its_effects() {
-    for (more, engine) in [
-        (&["--json"][..], "jit"),
-        (&["--json", "--cpu-backend", "jit"], "jit"),
-        (&["--json", "--cpu-backend", "rustc"], "rustc"),
-    ] {
+    for (more, engine) in crate::harness::active_rows(
+        [
+            (&["--json"][..], "jit"),
+            (&["--json", "--cpu-backend", "jit"], "jit"),
+            (&["--json", "--cpu-backend", "rustc"], "rustc"),
+        ],
+        |row| row.1,
+    ) {
         let d = workdir(TIER0, "IoWrites", |_| {});
         let out = check(d.path(), "IoWrites", &[], more);
         let v = json(&out);
@@ -284,76 +320,32 @@ fn the_interpreter_computes_each_startup_definition_once_as_tlc_does() {
     assert_eq!(read(d.path(), "out.csv"), "2\n1\n2\n");
 }
 
-/// What `--cpu-backend interp` gives for a fixture: TLC's exit code, or a refusal naming why
-#[derive(Clone, Copy, Debug)]
-enum Interp {
-    Exits(i32),
-    Refuses(&'static str),
-}
-
-/// The fixtures of the generator's Java operators, each with TLC's exit code and what the
-/// interpreter gives
-const FIXTURES: &[(&str, &str, i32, Interp)] = &[
-    // CSVRead of multiple rows whose columns are out of TLC's name order shares one mutable
-    // names array in TLC's Java, so normalizing one row swaps the other rows' fields
-    (
-        "tests/specs",
-        "CommunityIO",
-        0,
-        Interp::Refuses("CSVRead of 3 lines whose columns are not in TLC's order of their names"),
-    ),
-    ("tests/specs", "CommunityViz", 0, Interp::Exits(0)),
-    ("tests/specs", "CommunityCBOR", 0, Interp::Exits(0)),
-    ("tests/specs", "CommunityIOEdges", 0, Interp::Exits(0)),
-    ("tests/specs/review", "AnyPrints", 10, Interp::Exits(10)),
-    ("tests/specs/review", "CborDeep", 0, Interp::Exits(0)),
-    (
-        "tests/specs/review",
-        "CborSetUnordered",
-        10,
-        Interp::Exits(10),
-    ),
-    ("tests/specs/review", "CborSetOrdered", 0, Interp::Exits(0)),
-    ("tests/specs/review", "ChiSquareZero", 10, Interp::Exits(10)),
+/// The fixtures of the generator's Java operators, each with TLC's exit code
+const FIXTURES: &[(&str, &str, i32)] = &[
+    // CSVRead's rows printed with their columns out of TLC's order of the names
+    ("tests/specs", "CommunityIO", 0),
+    ("tests/specs", "CommunityViz", 0),
+    ("tests/specs", "CommunityCBOR", 0),
+    ("tests/specs", "CommunityIOEdges", 0),
+    ("tests/specs/review", "AnyPrints", 10),
+    ("tests/specs/review", "CborDeep", 0),
+    ("tests/specs/review", "CborSetUnordered", 10),
+    ("tests/specs/review", "CborSetOrdered", 0),
+    ("tests/specs/review", "ChiSquareZero", 10),
     // IOExec's record printed whole by ToString, in the Java's order of its fields
-    (
-        "tests/specs/review",
-        "ExecShapeBuilt",
-        0,
-        Interp::Refuses("result record taken whole"),
-    ),
+    ("tests/specs/review", "ExecShapeBuilt", 0),
     // a record literal keeps its written order, so ToString prints it as TLC does
-    (
-        "tests/specs/review",
-        "ExecShapeLiteral",
-        10,
-        Interp::Exits(10),
-    ),
-    (
-        "tests/specs/review",
-        "CounterExampleLiteral",
-        10,
-        Interp::Exits(10),
-    ),
+    ("tests/specs/review", "ExecShapeLiteral", 10),
+    ("tests/specs/review", "CounterExampleLiteral", 10),
     // {1, "a"}, which TLC sorts only once SetToSeq compares its members
-    ("tests/specs/review", "SetToSeqMixed", 10, Interp::Exits(10)),
-    (
-        "tests/specs/review",
-        "SetToSeqInterned",
-        0,
-        Interp::Exits(0),
-    ),
-    ("tests/specs/review", "SetToSeqSparse", 0, Interp::Exits(0)),
-    (
-        "tests/specs/review",
-        "SvgComputedNames",
-        0,
-        Interp::Exits(0),
-    ),
-    ("tests/specs/review", "TextErrors", 0, Interp::Exits(0)),
-    ("tests/specs/review", "JavaParity", 0, Interp::Exits(0)),
-    ("tests/specs/review", "StartupEffects", 0, Interp::Exits(0)),
-    ("tests/specs/review", "TextLinks", 0, Interp::Exits(0)),
+    ("tests/specs/review", "SetToSeqMixed", 10),
+    ("tests/specs/review", "SetToSeqInterned", 0),
+    ("tests/specs/review", "SetToSeqSparse", 0),
+    ("tests/specs/review", "SvgComputedNames", 0),
+    ("tests/specs/review", "TextErrors", 0),
+    ("tests/specs/review", "JavaParity", 0),
+    ("tests/specs/review", "StartupEffects", 0),
+    ("tests/specs/review", "TextLinks", 0),
 ];
 
 /// The files `spec`'s check reads, as `tests/check.rs` makes them; false where this
@@ -442,58 +434,35 @@ fn files_as_tlc_leaves_them(spec: &str, d: &Path) {
     }
 }
 
-#[test]
-fn java_fixtures_reach_tlcs_exit_code_or_the_interpreter_s_refusal_under_auto() {
-    for &(dir, spec, tlc, interp) in FIXTURES {
+fn java_fixtures_reach_tlcs_exit_code(flags: &[&str]) {
+    for &(dir, spec, tlc) in FIXTURES {
         let mut writable = true;
         let d = workdir(dir, spec, |p| writable = setup(spec, p));
         if !writable {
             continue;
         }
-        let out = check(d.path(), spec, &[], &["--json"]);
-        let v = json(&out);
-        match interp {
-            Interp::Exits(_) => {
-                assert_eq!(out.status.code(), Some(tlc), "{spec}: {v}");
-                if tlc == 0 {
-                    files_as_tlc_leaves_them(spec, d.path());
-                }
-            }
-            // startup runs on the interpreter machine whatever searches after it, so a
-            // refusal there is every backend's
-            Interp::Refuses(why) => {
-                assert_eq!(out.status.code(), Some(1), "{spec}: {v}");
-                let message = v["error"]["message"].as_str().unwrap_or("");
-                assert!(message.contains(why), "{spec}: {v}");
-            }
+        let out = check(d.path(), spec, &[], flags);
+        let text = format!("{}{}", stdout(&out), String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.status.code(), Some(tlc), "{spec}: {text}");
+        if tlc == 0 {
+            files_as_tlc_leaves_them(spec, d.path());
+        }
+        // TLC's own print of the rows CSVRead gives
+        if spec == "CommunityIO" {
+            let rows = r#"<<[b |-> "\"x\"", a |-> "1"], [b |-> "a", a |-> "b"], [b |-> "7", a |-> "{1, 2}"]>>"#;
+            assert!(text.contains(rows), "{text}");
         }
     }
 }
 
 #[test]
-fn java_fixtures_reach_tlcs_exit_code_or_a_named_refusal_under_interp() {
-    for &(dir, spec, tlc, interp) in FIXTURES {
-        let mut writable = true;
-        let d = workdir(dir, spec, |p| writable = setup(spec, p));
-        if !writable {
-            continue;
-        }
-        let out = check(d.path(), spec, &[], &["--cpu-backend", "interp"]);
-        let text = format!("{}{}", stdout(&out), String::from_utf8_lossy(&out.stderr));
-        match interp {
-            Interp::Exits(code) => {
-                assert_eq!(code, tlc, "{spec}: the table holds TLC's code");
-                assert_eq!(out.status.code(), Some(code), "{spec}: {text}");
-                if code == 0 {
-                    files_as_tlc_leaves_them(spec, d.path());
-                }
-            }
-            Interp::Refuses(why) => {
-                assert_eq!(out.status.code(), Some(1), "{spec}: {text}");
-                assert!(text.contains(why), "{spec}: {text}");
-            }
-        }
-    }
+fn java_fixtures_reach_tlcs_exit_code_under_auto() {
+    java_fixtures_reach_tlcs_exit_code(&[]);
+}
+
+#[test]
+fn java_fixtures_reach_tlcs_exit_code_under_interp() {
+    java_fixtures_reach_tlcs_exit_code(&["--cpu-backend", "interp"]);
 }
 
 /// `name \in DOMAIN IOEnv` asks whether one variable is set, without the whole record TLC
@@ -707,7 +676,7 @@ Inv == (x = 0 /\ TLCGet(1) = 0) \/ (x = 1 /\ TLCGet(1) = 5)
             ),
         )
         .unwrap();
-        for backend in ["interp", "jit", "rustc", "auto"] {
+        for backend in crate::harness::active_backends(&["interp", "jit", "rustc", "auto"]) {
             let out = check(d, "Main", &[], &["--cpu-backend", backend, "--json"]);
             let v = json(&out);
             assert_eq!(out.status.code(), Some(75), "{backend} {seed}: {v}");
@@ -777,7 +746,7 @@ Inv == (x = 0 /\ TLCGet(1) = 4) \/ (x = 1 /\ TLCGet(1) = 5)
 "#,
     )
     .unwrap();
-    for backend in ["auto", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["auto", "jit", "rustc"]) {
         let out = check(d, "Main", &[], &["--cpu-backend", backend, "--json"]);
         let v = json(&out);
         if backend == "auto" {

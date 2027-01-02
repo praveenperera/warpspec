@@ -14,14 +14,17 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use warpspec_abi::wire::claim::{
-    Admission, BfsExit, Candidate, Emission, Encoding, ExecutionId, ExitClaim, Expansion, History,
-    Occurrence, Request, Search, SearchExit, StartupId, Visit,
+    Admission, Candidate, ContinueExit, Emission, Encoding, ExecutionId, ExitClaim, Expansion,
+    FinishedCounts, History, Occurrence, Request, Search, SearchExit, StartupId, Visit,
 };
 use warpspec_host::{HostExit, Registers, SeenStates};
 
 /// `auto` skips tier 0 here, so it answers with a compiled backend; [`AUTO_COLD`] starts with
 /// the interpreter
-const BACKENDS: [&str; 5] = ["interp", AUTO_COLD, "auto", "jit", "rustc"];
+const BACKENDS: crate::harness::BackendList = crate::harness::BackendList {
+    all: &["interp", AUTO_COLD, "auto", "jit", "rustc"],
+    fast: &["interp", AUTO_COLD, "auto", "jit"],
+};
 
 /// The state `x`, `y`
 type State = (i64, i64);
@@ -38,8 +41,8 @@ struct Case {
     /// Generated, distinct, depth and queue
     counts: [u64; 4],
     trace: &'static [State],
-    /// Generated and distinct states of `Init`, `A` and `B`. TLC's own table adds what
-    /// its diagnostic passes after an error generate, for any check that raises
+    /// Generated and distinct states of `Init`, `A` and `B`, with what TLC's passes after an
+    /// error generate again
     coverage: [(u64, u64); 3],
     /// The states in the order TLC writes them
     states: &'static [State],
@@ -59,7 +62,7 @@ V == <<x, y, 6 \div (2 - x)>>",
         message: r"The second argument of \div is 0.",
         counts: [4, 3, 2, 1],
         trace: &[(0, 0), (1, 1)],
-        coverage: [(1, 1), (1, 1), (1, 1)],
+        coverage: [(2, 2), (5, 1), (1, 1)],
         states: &[(0, 0), (1, 1), (1, 0)],
         edges: &[((0, 0), "A", (1, 1)), ((0, 0), "B", (1, 0))],
         ranks: &[&[(0, 0)]],
@@ -78,7 +81,7 @@ Keep == ~(x = 1 /\ y = 1)",
         message: "Attempted to access index 3 of tuple\n<<10, 20>>\nwhich is out of bounds.",
         counts: [5, 3, 3, 1],
         trace: &[(0, 0), (1, 0)],
-        coverage: [(1, 1), (2, 2), (1, 0)],
+        coverage: [(2, 2), (5, 2), (4, 0)],
         states: &[(0, 0), (1, 0), (2, 0)],
         edges: &[((0, 0), "A", (1, 0)), ((1, 0), "A", (2, 0))],
         ranks: &[&[(0, 0)], &[(1, 0)]],
@@ -93,7 +96,7 @@ C == 6 \div (2 - x) > 0",
         message: r"The second argument of \div is 0.",
         counts: [4, 3, 2, 1],
         trace: &[(0, 0), (1, 1), (2, 0)],
-        coverage: [(1, 1), (1, 1), (1, 1)],
+        coverage: [(2, 2), (5, 1), (1, 1)],
         states: &[(0, 0), (1, 1), (1, 0)],
         edges: &[((0, 0), "A", (1, 1)), ((0, 0), "B", (1, 0))],
         ranks: &[&[(0, 0)]],
@@ -423,7 +426,7 @@ fn recorded() -> HostExit {
         deadlock: false,
         liveness: false,
         seen_states: true,
-        search: Search::Bfs,
+        search: Search::Continue,
     };
     let state = |n: u64| vec![n, n % 7];
     let new = |n| Candidate {
@@ -451,7 +454,10 @@ fn recorded() -> HostExit {
         })
         .collect();
     let roots = vec![new(0)];
-    let outcome = SearchExit::Bfs(BfsExit::Recorded(History { roots, rows }));
+    let outcome = SearchExit::Continue(ContinueExit::Finished {
+        violations: vec![],
+        counts: FinishedCounts::Recorded(History { roots, rows }),
+    });
     HostExit::admit(
         ExitClaim::new(request, outcome).unwrap(),
         Registers::Unchanged {},
@@ -477,7 +483,9 @@ fn a_recorded_search_crosses_the_runner_protocol_in_bounded_memory() {
         let claim = serde_json::from_slice::<Value>(&bytes).unwrap()["claim"].take();
         serde_json::from_str::<Value>(claim.as_str().unwrap()).unwrap()
     });
-    let rows = tree["outcome"]["data"]["data"]["rows"].as_array().unwrap();
+    let rows = tree["outcome"]["data"]["data"]["counts"]["data"]["rows"]
+        .as_array()
+        .unwrap();
     assert_eq!(rows.len() as u64, STATES);
     println!(
         "message {}, encode {}, receive {}, one tree {} bytes a state",

@@ -87,7 +87,8 @@ impl Value {
             | Value::Int(_)
             | Value::Str(_)
             | Value::Model(_)
-            | Value::LazyFun(_) => fault,
+            | Value::LazyFun(_)
+            | Value::Misread(_) => fault,
         })
     }
 }

@@ -130,7 +130,7 @@ impl Product<'_, '_> {
     /// to it
     fn edge_ok(&self, s: u32, e: usize, t: u32, q2: usize) -> bool {
         let g = self.g;
-        !g.view
+        !g.view()
             || Parallel::view(self.tableau, s, t).keeps(
                 &g.dst,
                 g.edges(s).start,
@@ -313,7 +313,7 @@ fn build<'a, 'p>(g: &'a Recorder<'p>, nodes: &'a [TNode], clock: &mut Clock) -> 
             let t = g.dst[e];
             for &q2 in &nodes[q].succ {
                 if !Pairs::row(&p.mask, kw, t as usize).contains(q2)
-                    && (if g.view {
+                    && (if g.view() {
                         p.edge_ok(s, e, t, q2)
                     } else {
                         p.state_ok(q2, t)
@@ -748,11 +748,11 @@ fn search(p: &Product, rules: &Rules, inits: &[u32], order: Order, clock: &mut C
     // order components complete in is TLC's under a VIEW; each later one, a component strong
     // fairness pruned: its nodes, then their count, on `work`
     let mut work: BudgetedVec<u32> = BudgetedVec::new();
-    let roots_cap = if p.g.view { inits.len() + n } else { n };
+    let roots_cap = if p.g.view() { inits.len() + n } else { n };
     let mut roots: BudgetedVec<u32> = BudgetedVec::with_capacity(roots_cap, Some(gate), || {
         format!("the liveness SCC roots of {n} product nodes")
     })?;
-    if p.g.view {
+    if p.g.view() {
         for &v in inits {
             roots.push_within_capacity(v);
         }
@@ -818,7 +818,7 @@ fn search_product(
 ) -> R<Option<Outcome>> {
     let mut clock = Clock { m, ticks: 0 };
     let p = build(g, &t.nodes, &mut clock)?;
-    if g.view {
+    if g.view() {
         if p.tableau && !late_pairs_reach_their_views(&p, &mut clock)? {
             return Err(view_refusal(format!(
                 " is not supported here: a step reaches a view the search has explored at a state other than the one the view stands for: TLC expands {property}'s tableau there from that state, which the graph of views does not hold"
@@ -1171,7 +1171,7 @@ fn seek(
     if let Some(last) = past {
         hops.push(last, Some(gate), why)?;
     }
-    if p.g.view {
+    if p.g.view() {
         rules
             .check_view_hops(
                 &p.st,
@@ -1202,6 +1202,7 @@ mod tests {
 
     use super::*;
     use crate::list::List;
+    use crate::live::Nodes;
     use crate::load::{LoadMode, Options, load};
     use crate::memory::MemoryLimit;
     use crate::uses::ExecutionPlan;
@@ -1279,7 +1280,7 @@ mod tests {
         let graph = |set: u64, reached: u64| {
             let mut plan = empty_plan();
             plan.tableau_atoms = vec![0, 1];
-            let mut g = Recorder::new(plan, true, &ExecutionPlan::default());
+            let mut g = Recorder::new(plan, Nodes::Views, &ExecutionPlan::default());
             g.dw = 1;
             g.states = BudgetedVec::from_vec(vec![List::from(Vec::new()), List::from(Vec::new())]);
             g.init = BudgetedVec::from_vec(vec![0]);
@@ -1344,7 +1345,7 @@ mod tests {
         let graph = |state1: u64, state1_set: u64, reached: u64, reached_set: u64| {
             let mut plan = empty_plan();
             plan.tableau_atoms = vec![0];
-            let mut g = Recorder::new(plan, true, &ExecutionPlan::default());
+            let mut g = Recorder::new(plan, Nodes::Views, &ExecutionPlan::default());
             g.dw = 1;
             g.states = BudgetedVec::from_vec(vec![List::from(Vec::new()), List::from(Vec::new())]);
             g.init = BudgetedVec::from_vec(vec![0]);
@@ -1413,7 +1414,7 @@ mod tests {
         // under VIEW without a tableau, two parallel edges 0 -> 1 carry different fairness bits
         // (edge 0 meets atom 0; edge 1 meets atom 1); seeking atom 1 first must take edge 1
         // without crediting edge 0's atom 0, so the cycle takes two trips 0 -> 1
-        let mut g = Recorder::new(empty_plan(), true, &ExecutionPlan::default());
+        let mut g = Recorder::new(empty_plan(), Nodes::Views, &ExecutionPlan::default());
         g.states = BudgetedVec::from_vec(vec![List::from(Vec::new()), List::from(Vec::new())]);
         g.init = BudgetedVec::from_vec(vec![0]);
         g.sbits = BudgetedVec::from_vec(vec![0b11, 0b11]);
@@ -1430,7 +1431,7 @@ mod tests {
         assert_eq!(out.cycle, vec![0, 1, 0, 1]);
 
         // parallel self-loops 0 -> 0 with distinct fairness bits likewise require one hop per edge
-        let mut g_self = Recorder::new(empty_plan(), true, &ExecutionPlan::default());
+        let mut g_self = Recorder::new(empty_plan(), Nodes::Views, &ExecutionPlan::default());
         g_self.states = BudgetedVec::from_vec(vec![List::from(Vec::new())]);
         g_self.init = BudgetedVec::from_vec(vec![0]);
         g_self.sbits = BudgetedVec::from_vec(vec![0b11]);
@@ -1448,7 +1449,7 @@ mod tests {
 
         // the same graph with fairness's ENABLED atom 1 never evaluated on state 1, which the
         // weak fairness of atom 1's step reads there: refused, never read as false
-        let mut g_untested = Recorder::new(empty_plan(), true, &ExecutionPlan::default());
+        let mut g_untested = Recorder::new(empty_plan(), Nodes::Views, &ExecutionPlan::default());
         g_untested.states =
             BudgetedVec::from_vec(vec![List::from(Vec::new()), List::from(Vec::new())]);
         g_untested.init = BudgetedVec::from_vec(vec![0]);

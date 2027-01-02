@@ -234,10 +234,10 @@ fn a_startup_that_fills_tlc_cache_declines_its_snapshot_and_still_runs() {
     }
 }
 
-/// A function over an unlisted domain that two definitions share keeps its snapshot with the
-/// machine that settled it only where a check reads the sharing definition
+/// A function over an unlisted domain lives in the machine that settled it, and its definition
+/// stands for it in the snapshot wherever a check reads it
 #[test]
-fn a_shared_function_declines_its_snapshot_only_where_a_check_reads_it() {
+fn a_shared_function_leaves_its_definition_in_the_snapshot() {
     let text = r"---- MODULE Shares ----
 EXTENDS Naturals
 VARIABLE n
@@ -250,37 +250,21 @@ Applied == G[n % 2, 1, 1] = n + 1
 Shared == H[0, 0, 0] = 1
 ====
 ";
-    for (name, checks, declined) in [
-        ("unread", "", None),
-        (
-            "invariant",
-            "INVARIANT Shared\n",
-            Some(CompileDecline::OpaqueValue),
-        ),
-        (
-            "constraint",
-            "CONSTRAINT Shared\n",
-            Some(CompileDecline::OpaqueValue),
-        ),
-        (
-            "action",
-            "ACTION_CONSTRAINT Shared\n",
-            Some(CompileDecline::OpaqueValue),
-        ),
-        (
-            "property",
-            "PROPERTY Shared\n",
-            Some(CompileDecline::OpaqueValue),
-        ),
+    for (name, checks) in [
+        ("unread", ""),
+        ("invariant", "INVARIANT Shared\n"),
+        ("constraint", "CONSTRAINT Shared\n"),
+        ("action", "ACTION_CONSTRAINT Shared\n"),
+        ("property", "PROPERTY Shared\n"),
     ] {
         let cfg = format!("INIT Init\nNEXT Next\nINVARIANT Applied\n{checks}");
         let Ran::Finished {
-            snapshot, report, ..
+            compiler, report, ..
         } = run(name, "Shares", text, &cfg, Recorded::default()).expect("a run")
         else {
             panic!("{name}: startup settled the check");
         };
-        assert_eq!(snapshot.err(), declined, "{name}");
+        assert!(compiler.expect("a compiler input") > 0, "{name}");
         assert_eq!(report.report.verdict, Verdict::Passed, "{name}");
         assert_eq!(report.report.stats.distinct, 2, "{name}");
     }
@@ -769,7 +753,7 @@ Stays == <>(x \in S)"#;
             .compiler_input(CompileRequest::probe(ProbePlatform::Cpu))
             .unwrap();
         assert!(input.plan.symmetry.is_some());
-        assert_eq!(input.permutations.len(), 1);
+        assert_eq!(input.symmetry.order().as_usize(), Some(2));
         let model = |s| {
             input
                 .startup
@@ -777,10 +761,9 @@ Stays == <>(x \in S)"#;
                 .model(input.startup.tree.names().get(s).unwrap())
                 .unwrap()
         };
-        assert_eq!(
-            input.permutations[0].moves,
-            [(model("a"), model("b")), (model("b"), model("a"))]
-        );
+        let moves: Vec<_> = input.symmetry.factors()[0].moves().collect();
+        let (a, b) = (model("a"), model("b"));
+        assert_eq!(moves, [[(&a, &b), (&b, &a)]]);
         assert_eq!(input.under_symmetry.unwrap().tableau, ["Stays"]);
         let plan = input.temporal.as_ref().unwrap();
         assert_eq!(plan.schedule.tableau_props, ["Stays"]);

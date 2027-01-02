@@ -1,5 +1,6 @@
 //! Sequence operators
 
+use crate::pipeline::DeclineRule;
 use warpspec_abi::FaultCause;
 use warpspec_sema::hir::ExprId;
 use warpspec_value::canon::{Node, OpError, OpErrorClass, ops};
@@ -22,7 +23,11 @@ impl<'a> Spec<'a> {
             .iter()
             .any(|s| matches!(s, Sort::Dynamic | Sort::Symbol))
         {
-            return unsupported_builtin("IsPrefix needs known string or sequence kinds", id);
+            return unsupported_builtin(
+                DeclineRule::RuntimeOperand,
+                "IsPrefix needs known string or sequence kinds",
+                id,
+            );
         }
         match (p == Sort::Str, q == Sort::Str) {
             (true, true) => self.string_prefix(&prefix, &seq, id),
@@ -41,7 +46,10 @@ impl<'a> Spec<'a> {
         let p = self.shape(prefix);
         let q = self.shape(seq);
         let Some((ps, qs)) = self.shapes.list(p, 64).zip(self.shapes.list(q, 64)) else {
-            return unsupported("IsPrefix on strings without a finite alphabet");
+            return unsupported(
+                DeclineRule::RuntimeOperand,
+                "IsPrefix on strings without a finite alphabet",
+            );
         };
         self.charge(ps.len() * qs.len())?;
         let mut result = self.bool(false);
@@ -171,7 +179,10 @@ impl<'a> Spec<'a> {
             return self.make_seq(parts, id);
         }
         if !is_sequence(&ss) {
-            return unsupported("Head or Tail of a value whose sort is no sequence");
+            return unsupported(
+                DeclineRule::OperandSort,
+                "Head or Tail of a value whose sort is no sequence",
+            );
         }
         let len = self.bind(CoreExpr::Unary(CoreUnOp::Len, s.clone()), Sort::Int);
         let zero = CoreVal::Static(self.tree.int(0));
@@ -190,7 +201,10 @@ impl<'a> Spec<'a> {
             (CoreUnOp::Tail, Sort::Seq(Box::new(sorts::apply(&ss))))
         };
         if sorts::has_dynamic(&sort) && !self.has_arena() {
-            return unsupported("Head or Tail of a sequence of values of varying shape");
+            return unsupported(
+                DeclineRule::VaryingShape,
+                "Head or Tail of a sequence of values of varying shape",
+            );
         }
         Ok(self.bind(CoreExpr::Unary(op, s), sort))
     }
@@ -220,7 +234,10 @@ impl<'a> Spec<'a> {
             return self.on_arena(ArenaOp::SubSeq, [s, m, n], id);
         }
         if !is_sequence(&sorts::of(&s)) {
-            return unsupported("SubSeq of a value whose sort is no sequence");
+            return unsupported(
+                DeclineRule::OperandSort,
+                "SubSeq of a value whose sort is no sequence",
+            );
         }
         let shape = self.shape(&s);
         let cap = self.shapes.run(shape).1;
@@ -298,7 +315,10 @@ impl<'a> Spec<'a> {
             return self.on_arena(op, [x, y], id);
         }
         if !is_sequence(&sx) || (!append && !is_sequence(&sy)) {
-            return unsupported("Append or \\o of a value whose sort is no sequence");
+            return unsupported(
+                DeclineRule::OperandSort,
+                "Append or \\o of a value whose sort is no sequence",
+            );
         }
         // the result's length is the operands' together, so it is a sequence of the elements
         // of both
@@ -308,7 +328,10 @@ impl<'a> Spec<'a> {
             sorts::join(&sorts::apply(&sx), &sorts::apply(&sy))
         };
         if sorts::has_dynamic(&elem) && !self.has_arena() {
-            return unsupported("a sequence of values of varying shape");
+            return unsupported(
+                DeclineRule::VaryingShape,
+                "a sequence of values of varying shape",
+            );
         }
         let whole = Sort::Seq(Box::new(elem.clone()));
         let x = self.convert(x, &whole, id);

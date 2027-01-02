@@ -13,7 +13,10 @@ use serde_json::Value;
 use warpspec_gen::pipeline::{CompileRequest, CompileTarget};
 use warpspec_lir::Dialect;
 
-const BACKENDS: [&str; 4] = ["jit", "rustc", "interp", AUTO_COLD];
+const BACKENDS: crate::harness::BackendList = crate::harness::BackendList {
+    all: &["jit", "rustc", "interp", AUTO_COLD],
+    fast: &["jit", "interp", AUTO_COLD],
+};
 const CFG: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
 
 fn check(spec: &Path, backend: &str, extra: &[&str], exit: i32) -> Value {

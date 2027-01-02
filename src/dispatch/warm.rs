@@ -100,7 +100,6 @@ pub(super) fn try_run(
         layout: &jit.model.layout,
         intern: jit.model.intern.as_ref(),
         init_stop: jit.model.init_stop.as_ref(),
-        unkeyed_init: &jit.model.unkeyed_init,
         checks_liveness: jit.model.checks_liveness,
     };
     let Ok(runner) = JitRun::from_cached(jit_inputs, jit.artifact, &request, || {
@@ -134,7 +133,6 @@ pub(super) fn try_run(
     let Ok(exit) = exit else {
         return fallthrough(output);
     };
-    let elapsed = started.elapsed().as_secs_f64();
     let mut evidence = report::SearchEvidence {
         handles: jit.model.layout.uses_intern(),
         ..Default::default()
@@ -144,6 +142,7 @@ pub(super) fn try_run(
         evidence.liveness = exit.liveness().cloned();
     }
     let (claim, registers, seen_states) = exit.into_parts();
+    let seconds = claim.seconds();
     if !matches!(registers, Registers::Unchanged {}) {
         return fallthrough(output);
     }
@@ -151,14 +150,11 @@ pub(super) fn try_run(
     // stopped report without needing startup, avoiding a 2x re-run of a long search
     if let SearchExit::Stopped(stop) = claim.outcome() {
         if let ClaimStop::Capacity { limit } = &stop.reason {
-            if walk_plan.is_none() && storage.slots.is_some() {
-                output.hint = Some("Increase --slots or use a growing table");
-            }
             output.reached(report::Stage::Search);
             output.generated_cached(&jit.model);
             output.ran(path, started);
             output.cached(Some(jit.code));
-            let stop = output.capacity_stop(*limit);
+            let stop = output.capacity_stop(*limit, &storage);
             return WarmRun::Done(output.show(Err(stop), Vec::new(), effects));
         }
         return fallthrough(output);
@@ -179,14 +175,15 @@ pub(super) fn try_run(
                 widest_level: 0,
                 workers: None,
                 dispatch: claim.dispatch(),
-                seconds: elapsed,
+                seconds,
             };
             build_report(&warm, stats, None)
         }
         (Some(wp), SearchExit::Simulate(sim_exit))
             if matches!(sim_exit.end, WalkEnd::Completed)
                 && matches!(seen_states, SeenStates::NotTracked {})
-                && sim_exit.stats.initial == warm.init_generated
+                && sim_exit.stats.initial.generated == warm.init_generated
+                && sim_exit.stats.initial == jit.model.meta.walk_roots()
                 && jit.model.matches_slots(&claim) =>
         {
             let sim = &wp.options;
@@ -201,28 +198,28 @@ pub(super) fn try_run(
             } else {
                 sim_exit.stats.total_depth as f64 / sim_exit.stats.completed_walks as f64
             };
-            let states_per_s = if elapsed > 0.0 {
-                sim_exit.stats.generated as f64 / elapsed
+            let states_per_s = if seconds > 0.0 {
+                sim_exit.stats.generated as f64 / seconds
             } else {
                 0.0
             };
             let sim_stats = SimStats {
                 temporal_checks: 0,
-                initial: Some((sim_exit.stats.initial, sim_exit.stats.initial)),
+                initial: Some(sim_exit.stats.initial),
                 traces_completed: sim_exit.stats.completed_walks,
                 states_generated: sim_exit.stats.generated,
                 max_depth_reached: sim_exit.stats.max_depth_reached,
                 mean_depth,
                 failing_trace: None,
-                seconds: elapsed,
+                seconds,
                 states_per_s,
             };
             let stats = Stats {
                 init: Some(InitCount {
-                    generated: sim_exit.stats.initial,
-                    distinct: sim_exit.stats.initial,
+                    generated: sim_exit.stats.initial.generated,
+                    distinct: sim_exit.stats.initial.kept,
                 }),
-                seconds: elapsed,
+                seconds,
                 ..Default::default()
             };
             let simulation = Simulation {
@@ -252,7 +249,16 @@ pub(super) fn try_run(
 /// Whether `r` asks for nothing a warm run cannot give. The command's dumps, coverage and checks
 /// are in its options by now, and a graph dump or coverage is the plan's `graph`
 fn eligible(r: &Request, plan: &Plan, output: &report::Output) -> bool {
-    matches!(r.backend, Backend::Cpu(Cpu::Jit | Cpu::Auto))
+    let policy_allows_warm = match r.race_policy {
+        crate::dispatch::tier0::RacePolicy::FirstWins
+        | crate::dispatch::tier0::RacePolicy::Named(crate::dispatch::tier0::RaceEngine::Compiled) => {
+            true
+        }
+        crate::dispatch::tier0::RacePolicy::Named(crate::dispatch::tier0::RaceEngine::Tier0)
+        | crate::dispatch::tier0::RacePolicy::CompareBoth => false,
+    };
+    policy_allows_warm
+        && matches!(r.backend, Backend::Cpu(Cpu::Jit | Cpu::Auto))
         && matches!(r.mode, Mode::Bfs | Mode::Walk(_))
         && output.tlc.is_none()
         && plan.graph.is_none()

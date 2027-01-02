@@ -62,10 +62,11 @@ pub use warpspec_sema::startup::{
     ProbePlatform, StartupOutput, StartupRegister,
 };
 use warpspec_sema::startup::{
-    CompilerView, ConstantForm, Permutation, StartupIdentity, StartupSource, UnderSymmetry,
+    CompilerView, ConstantForm, StartupIdentity, StartupSource, UnderSymmetry,
 };
+use warpspec_sema::symmetry::SymmetryGroup;
 use warpspec_sema::{Atom, Interner};
-use warpspec_value::canon::{AdmissionError, CanonValue, Decline, NameTable, Tree};
+use warpspec_value::canon::{AdmissionError, CanonValue, Decline, LazyState, NameTable, Tree};
 
 use crate::capability::CapturedInputs;
 use crate::error::{Fault, R};
@@ -83,12 +84,15 @@ use crate::value::{self, Budget, Value, visit_lazy_values};
 pub enum CompileDecline {
     /// Startup interned strings in an order the interpreter cannot carry to another machine
     InternOrder,
-    /// A reachable startup definition or register holds a lazy function or filter that lives in
-    /// one machine's arena
+    /// A cfg value or register holds a lazy function or filter that lives in one machine's arena,
+    /// or a search worker would read a definition that does
     OpaqueValue,
     /// A register holds an unbuilt union a constant definition shares, whose sharing a copy
     /// would lose
     SharedUnionInRegister,
+    /// Startup kept a result record of IOUtils TLC has yet to normalize, whose field names stay
+    /// in one array with those of the others
+    SharedNames,
     /// Startup kept a value of `TLCExt!TLCCache` or `TLCEval` for the run, whose entries are
     /// keyed by one loaded program's expressions
     CacheFilled,
@@ -120,6 +124,10 @@ impl std::fmt::Display for CompileDecline {
             Self::SharedUnionInRegister => {
                 "a register holds a union a constant definition shares, which lives in one \
                  machine"
+            }
+            Self::SharedNames => {
+                "startup kept a result record of IOUtils, which shares its field names with the \
+                 others in one machine"
             }
             Self::CacheFilled => {
                 "startup kept a value of TLCExt!TLCCache or TLCEval, which lives in one machine"
@@ -165,6 +173,15 @@ enum FrozenRoot {
     Function,
 }
 
+/// What a store holds of a kept value
+#[derive(Clone)]
+enum Encoded {
+    /// Its place in the buffer
+    Copy(Range<usize>),
+    /// What TLC had built of a value that lives in one machine
+    Lazy(LazyState),
+}
+
 /// Everything startup left in one machine that a machine of the same run starts from, encoded
 /// in one buffer against the strings startup interned, by rank
 pub(crate) struct FrozenSemanticStore {
@@ -174,13 +191,13 @@ pub(crate) struct FrozenSemanticStore {
     /// The values the cfg gives constants, by [`warpspec_sema::hir::ConstId`]
     cfg: Vec<Range<usize>>,
     /// Each operator's kept value, by its id's index
-    memos: Vec<Fold<Range<usize>>>,
+    memos: Vec<Fold<Encoded>>,
     /// Whether startup stored each operator's value on its declaration, by its id's index
     declared: Vec<bool>,
     /// Each operator's entry in TLC's root table, by its id's index
     roots: Vec<FrozenRoot>,
     /// Each recursive function's kept domain, a set per bound, by its id's index
-    rec_doms: Vec<Fold<Vec<Range<usize>>>>,
+    rec_doms: Vec<Fold<Vec<Encoded>>>,
     shared_cups: Vec<SharedCups>,
     /// The registers, in key order so the store does not depend on hashing
     registers: Vec<(StartupRegister, Range<usize>)>,
@@ -189,6 +206,8 @@ pub(crate) struct FrozenSemanticStore {
     enumerable: EnumerableRandom,
     rereads_written: bool,
     environment_loaded: bool,
+    /// Whether TLC sorted the names its IOUtils gives every result record
+    exec_names_sorted: bool,
     /// Whether startup built a function TLC still holds unbuilt
     built_early: bool,
     /// Whether startup printed, held a write, left a register set, changed the world, loaded
@@ -212,26 +231,25 @@ fn constant_form(value: &Value) -> ConstantForm {
 fn lists_every_set(value: &Value) -> bool {
     match value {
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => true,
-        Value::Set(xs) | Value::Seq(xs, _) => xs.iter().all(lists_every_set),
-        Value::Rec(fs, _) => fs.iter().all(|(_, x)| lists_every_set(x)),
-        Value::Fun(kv, _) => kv
-            .iter()
-            .all(|(k, x)| lists_every_set(k) && lists_every_set(x)),
-        Value::Lazy(_) | Value::LazyFun(_) => false,
+        Value::Set(xs) | Value::Seq(xs, _) => xs.stored().iter().all(lists_every_set),
+        Value::Rec(fs, _) => fs.stored().iter().all(|(_, x)| lists_every_set(x)),
+        Value::Fun(kv, _) => {
+            (kv.stored().iter()).all(|(k, x)| lists_every_set(k) && lists_every_set(x))
+        }
+        Value::Lazy(_) | Value::LazyFun(_) | Value::Misread(_) => false,
     }
 }
 
-/// Which definitions must have every value kept for them in a store, which cannot be made where
-/// one holds a closure of its machine
+/// Which definitions must have every value kept for them in a store
 #[derive(Clone, Copy)]
 pub(crate) enum Holding<'a> {
-    /// Every one, for a machine that may read any
-    All,
-    /// Those the search can use, for its workers. The store marks a closure's value kept for
-    /// another as withheld, and a use of it is refused
+    /// Those the search can use, for its workers. The store cannot be made where startup kept a
+    /// closure of its machine for one of them, and marks a closure's value kept for
+    /// another as withheld, whose use is refused
     Reached(&'a Reached),
-    /// The definitions reachable from the check and its finalizers.
-    Compiled(&'a Reached),
+    /// Those the check and its finalizers can use, every one where that is unknown, for a
+    /// compiler. It compiles a closure's definition, or declines it, where the check uses it
+    Compiled(Option<&'a Reached>),
 }
 
 /// What a store does with values startup kept
@@ -241,8 +259,12 @@ enum Custody {
     Copied,
     /// Marks them absent, as no reader of the store uses their definition
     Withheld,
-    /// Cannot be made ([`CompileDecline::OpaqueValue`]): a reader uses the values, and one is a
-    /// closure of this machine ([`Machine::without_closures`])
+    /// Names the definition alone, as its value is a closure of this machine. Even a converted
+    /// lambda stays one, as a graph alone loses the distinction between its stored keys and the
+    /// domain in the compiler's definition
+    Opaque,
+    /// Cannot be made ([`CompileDecline::OpaqueValue`]): a machine reads the values, and one is
+    /// a closure of this one ([`Machine::without_closures`])
     Declined,
 }
 
@@ -262,10 +284,14 @@ impl Holding<'_> {
         match self {
             Self::Reached(reached) if !reached.holds(op) => match Custody::read(m, values) {
                 Custody::Copied => Custody::Copied,
-                Custody::Withheld | Custody::Declined => Custody::Withheld,
+                Custody::Withheld | Custody::Opaque | Custody::Declined => Custody::Withheld,
             },
-            Self::Compiled(reached) if !reached.holds(op) => Custody::Withheld,
-            Self::All | Self::Reached(_) | Self::Compiled(_) => Custody::read(m, values),
+            Self::Compiled(Some(reached)) if !reached.holds(op) => Custody::Withheld,
+            Self::Compiled(_) => match values.iter().any(Value::has_opaque_lazy) {
+                true => Custody::Opaque,
+                false => Custody::Copied,
+            },
+            Self::Reached(_) => Custody::read(m, values),
         }
     }
 
@@ -277,6 +303,7 @@ impl Holding<'_> {
         kept: &Fold<T>,
         values: impl FnOnce(&T) -> &[Value],
         copy: impl FnOnce(&T) -> U,
+        opaque: impl FnOnce(&T) -> U,
     ) -> Result<Fold<U>, CompileDecline> {
         Ok(match kept {
             Fold::Pending => Fold::Pending,
@@ -285,6 +312,7 @@ impl Holding<'_> {
             Fold::Folded(kept) => match self.custody(m, op, values(kept)) {
                 Custody::Copied => Fold::Folded(copy(kept)),
                 Custody::Withheld => Fold::Withheld,
+                Custody::Opaque => Fold::Folded(opaque(kept)),
                 Custody::Declined => return Err(CompileDecline::OpaqueValue),
             },
         })
@@ -330,7 +358,9 @@ impl FrozenSemanticStore {
         // every reader of the store may read a cfg value or a register
         let transferable = |v: &Value| match Custody::read(m, [v]) {
             Custody::Copied => Ok(()),
-            Custody::Withheld | Custody::Declined => Err(CompileDecline::OpaqueValue),
+            Custody::Withheld | Custody::Opaque | Custody::Declined => {
+                Err(CompileDecline::OpaqueValue)
+            }
         };
         let cfg = prog
             .consts
@@ -342,12 +372,12 @@ impl FrozenSemanticStore {
         let mut roots = Vec::with_capacity(prog.caches.len());
         let mut rec_doms = Vec::with_capacity(prog.caches.len());
         for (idx, op) in prog.caches.iter().enumerate() {
-            // a thawed machine makes the function again from its domain
-            let memo = match m.holds_lambda_alone(idx) {
-                true => Fold::Pending,
-                false => op.memo.borrow().clone(),
+            // a worker makes the function again from its domain
+            let memo = match holding {
+                Holding::Reached(_) if m.holds_lambda_alone(idx) => Fold::Pending,
+                Holding::Reached(_) | Holding::Compiled(_) => op.memo.borrow().clone(),
             };
-            memos.push(holding.store(m, idx, &memo, std::slice::from_ref, |v| {
+            let copy = |v: &Value| {
                 let hits = shared_in(v);
                 if !hits.is_empty() {
                     shared_cups.push(SharedCups {
@@ -355,19 +385,23 @@ impl FrozenSemanticStore {
                         hits,
                     });
                 }
-                encode(&mut buf, v)
-            })?);
+                Encoded::Copy(encode(&mut buf, v))
+            };
+            let lazy = |v: &Value| Encoded::Lazy(m.lazy_state(v));
+            memos.push(holding.store(m, idx, &memo, std::slice::from_ref, copy, lazy)?);
             roots.push(match &*op.root.borrow() {
                 RootEntry::Withheld => FrozenRoot::Withheld,
                 RootEntry::Definition => FrozenRoot::Definition,
                 RootEntry::Function => FrozenRoot::Function,
                 RootEntry::Value(v) => match holding.custody(m, idx, std::slice::from_ref(v)) {
-                    Custody::Withheld => FrozenRoot::Withheld,
+                    Custody::Withheld | Custody::Opaque => FrozenRoot::Withheld,
                     Custody::Declined => return Err(CompileDecline::OpaqueValue),
                     Custody::Copied => {
                         let range = encode(&mut buf, v);
                         match memos.last() {
-                            Some(Fold::Folded(memo)) if buf[memo.clone()] == buf[range.clone()] => {
+                            Some(Fold::Folded(Encoded::Copy(memo)))
+                                if buf[memo.clone()] == buf[range.clone()] =>
+                            {
                                 buf.truncate(range.start);
                                 FrozenRoot::Declared
                             }
@@ -386,7 +420,7 @@ impl FrozenSemanticStore {
                 },
             });
             let rec_dom = op.rec_dom.borrow();
-            rec_doms.push(holding.store(m, idx, &rec_dom, Vec::as_slice, |sets| {
+            let copy = |sets: &Vec<Value>| {
                 let mut ranges = Vec::with_capacity(sets.len());
                 for (bound, v) in sets.iter().enumerate() {
                     let hits = shared_in(v);
@@ -396,10 +430,13 @@ impl FrozenSemanticStore {
                             hits,
                         });
                     }
-                    ranges.push(encode(&mut buf, v));
+                    ranges.push(Encoded::Copy(encode(&mut buf, v)));
                 }
                 ranges
-            })?);
+            };
+            let lazy =
+                |sets: &Vec<Value>| (sets.iter().map(|v| Encoded::Lazy(m.lazy_state(v)))).collect();
+            rec_doms.push(holding.store(m, idx, &rec_dom, Vec::as_slice, copy, lazy)?);
         }
         let regs = m.registers.values.borrow();
         let mut keyed: Vec<(StartupRegister, &Value)> = regs
@@ -420,6 +457,16 @@ impl FrozenSemanticStore {
             }
             transferable(v)?;
             registers.push((k, encode(&mut buf, v)));
+        }
+        match holding {
+            // startup interned every string and no value kept here is a closure, so what stays
+            // bound to this machine is a record whose names others hold, which a worker would
+            // read apart from them
+            Holding::Reached(_) if fresh => {
+                return Err(CompileDecline::SharedNames);
+            }
+            // a compiler admits no list TLC has yet to normalize, so only its use declines
+            Holding::Reached(_) | Holding::Compiled(_) => {}
         }
         let had_effects = m.output.prints.len() != 0
             || !m.output.pending_writes.borrow().is_empty()
@@ -443,6 +490,7 @@ impl FrozenSemanticStore {
             enumerable: m.random.enumerable.get(),
             rereads_written: m.startup.rereads_written.get(),
             environment_loaded: m.io_utils_initialized(),
+            exec_names_sorted: m.prog.exec_names.sorted(),
             built_early,
             had_effects,
         })
@@ -487,12 +535,18 @@ impl FrozenSemanticStore {
             value::clear_inline_sources(&v);
             Ok(v)
         };
+        let kept = |kept: &Encoded| match kept {
+            Encoded::Copy(range) => decode(range),
+            Encoded::Lazy(_) => Err(Fault::Internal(
+                "a machine started from a store made for a compiler".into(),
+            )),
+        };
         m.startup.rereads_written.set(self.rereads_written);
         for (op, declared) in prog.caches.iter().zip(&self.declared) {
             op.declared.set(*declared);
         }
         for (op, range) in prog.caches.iter().zip(&self.memos) {
-            *op.memo.borrow_mut() = range.try_map(decode)?;
+            *op.memo.borrow_mut() = range.try_map(kept)?;
         }
         for (op, root) in prog.caches.iter().zip(&self.roots) {
             *op.root.borrow_mut() = match root {
@@ -512,7 +566,7 @@ impl FrozenSemanticStore {
         }
         for (op, ranges) in prog.caches.iter().zip(&self.rec_doms) {
             *op.rec_dom.borrow_mut() =
-                ranges.try_map(|ranges| ranges.iter().map(decode).collect::<R<Vec<_>>>())?;
+                ranges.try_map(|ranges| ranges.iter().map(kept).collect::<R<Vec<_>>>())?;
         }
         for SharedCups { root, hits } in &self.shared_cups {
             let share = |v: &Value| {
@@ -565,6 +619,7 @@ impl FrozenSemanticStore {
         m.set_rng_state(self.rng);
         m.random.enumerable.set(self.enumerable);
         m.thaw_io_utils(self.environment_loaded);
+        m.prog.exec_names.set_sorted(self.exec_names_sorted);
         m.lazy.built_early.set(self.built_early);
         Ok(())
     }
@@ -588,6 +643,10 @@ impl FrozenSemanticStore {
         let canon = |v: &Value| v.to_canon(&interner, &tree, Budget::outside_eval(integers));
         let admit_bytes = |bytes: &[u8]| canon(&decode(bytes)?);
         let admit = |range: &Range<usize>| admit_bytes(&self.buf[range.clone()]);
+        let admit_kept = |kept: &Encoded| match kept {
+            Encoded::Copy(range) => admit(range),
+            Encoded::Lazy(state) => Err(AdmissionError::Decline(Decline::Lazy(*state))),
+        };
         let cfg = self
             .cfg
             .iter()
@@ -597,11 +656,15 @@ impl FrozenSemanticStore {
                 Ok((canon(&value)?, form))
             })
             .collect();
-        let memos = self.memos.iter().map(|r| r.value().map(admit)).collect();
+        let memos = self
+            .memos
+            .iter()
+            .map(|r| r.value().map(admit_kept))
+            .collect();
         let rec_doms = self
             .rec_doms
             .iter()
-            .map(|rs| rs.value().map(|sets| sets.iter().map(admit).collect()))
+            .map(|rs| rs.value().map(|sets| sets.iter().map(admit_kept).collect()))
             .collect();
         let registers = self
             .registers
@@ -635,54 +698,31 @@ pub struct StartupSnapshot {
     inputs: CapturedInputs,
     draw_position: EffectCount,
     runtime_grant: EffectGrant,
-    permutations: Vec<FrozenPermutation>,
+    symmetry: SymmetryGroup<usize>,
     under_symmetry: Option<UnderSymmetry>,
 }
 
-/// The model names a group member moves, by rank in the frozen store
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct FrozenPermutation(Vec<(usize, usize)>);
+/// Freezes a symmetry group by atom rank in `names`
+pub(crate) fn freeze_symmetry(
+    group: &SymmetryGroup<Atom>,
+    names: &[String],
+) -> Result<SymmetryGroup<usize>, CompileDecline> {
+    group.try_map_atoms(|a| {
+        if names.get(a.rank()).map(String::as_str) != Some(a.as_str()) {
+            return Err(CompileDecline::InternOrder);
+        }
+        Ok(a.rank())
+    })
+}
 
-impl FrozenPermutation {
-    pub(crate) fn freeze(
-        moves: &[(&Atom, &Atom)],
-        names: &[String],
-    ) -> Result<Self, CompileDecline> {
-        let rank = |a: &Atom| {
-            if names.get(a.rank()).map(String::as_str) != Some(a.as_str()) {
-                return Err(CompileDecline::InternOrder);
-            }
-            Ok(a.rank())
-        };
-        let ranks = |&(from, to): &(&Atom, &Atom)| Ok((rank(from)?, rank(to)?));
-        let mut pairs = moves.iter().map(ranks).collect::<Result<Vec<_>, _>>()?;
-        pairs.sort_unstable();
-        Ok(Self(pairs))
-    }
-
-    /// The moves over `atoms`, a thawed machine's atoms by their rank in the frozen store, or
-    /// none where it has no such rank
-    pub(crate) fn thaw(&self, atoms: &[Atom]) -> Option<Vec<(Atom, Atom)>> {
-        let atom = |rank: usize| atoms.get(rank).cloned();
-        let moves = self.0.iter();
-        moves
-            .map(|&(from, to)| Some((atom(from)?, atom(to)?)))
-            .collect()
-    }
-
-    fn project(&self, tree: &Tree, names: &[String]) -> Result<Permutation, CompileDecline> {
-        let model = |rank: usize| {
-            let name = names.get(rank).ok_or(CompileDecline::InternOrder)?;
-            tree.model(tree.names().name(name))
-                .map_err(CompileDecline::Permutation)
-        };
-        let moves = self
-            .0
-            .iter()
-            .map(|&(a, b)| Ok((model(a)?, model(b)?)))
-            .collect::<Result<_, CompileDecline>>()?;
-        Ok(Permutation { moves })
-    }
+/// Thaws a frozen symmetry group against `atoms` indexed by rank
+pub(crate) fn thaw_symmetry(
+    group: &SymmetryGroup<usize>,
+    atoms: &[Atom],
+) -> Option<SymmetryGroup<Atom>> {
+    group
+        .try_map_atoms(|&rank| atoms.get(rank).cloned().ok_or(()))
+        .ok()
 }
 
 // a snapshot crosses to other threads, so nothing of one machine may enter it
@@ -719,14 +759,10 @@ impl StartupSnapshot {
             return Err(CompileDecline::DetachedEval);
         }
         let reached = Reached::by_check(m);
-        let holding = reached.as_ref().map_or(Holding::All, Holding::Compiled);
+        let holding = Holding::Compiled(reached.as_ref());
         let store = FrozenSemanticStore::freeze(m, holding)?;
         let checks = FrozenChecks::freeze(m, started, store.names.len())?;
-        let permutations = started
-            .perms
-            .moves()
-            .map(|p| FrozenPermutation::freeze(&p, store.names()))
-            .collect::<Result<_, _>>()?;
+        let symmetry = freeze_symmetry(started.perms.group(), store.names())?;
         Ok(StartupSnapshot {
             identity: StartupIdentity {
                 id: warpspec_abi::wire::claim::StartupId::fresh(),
@@ -736,7 +772,7 @@ impl StartupSnapshot {
             store,
             checks,
             config: CheckerOptions {
-                admission: if prog.simulate_mode {
+                admission: if prog.walk.is_some() {
                     warpspec_sema::startup::StateAdmission::RandomWalk
                 } else {
                     warpspec_sema::startup::StateAdmission::Fingerprint
@@ -758,7 +794,7 @@ impl StartupSnapshot {
             inputs: m.authority.captured_inputs(),
             draw_position: m.draw_position(),
             runtime_grant: m.authority.runtime_grant(),
-            permutations,
+            symmetry,
             under_symmetry: started.under_symmetry.clone(),
         })
     }
@@ -815,11 +851,17 @@ unsafe impl StartupSource for StartupSnapshot {
             self.checks.project(&self.program, &exprs, admit)
         });
         let (checks, actions, temporal) = thawed?;
-        let permutations = self
-            .permutations
-            .iter()
-            .map(|p| p.project(&startup.tree, self.store.names()))
-            .collect::<Result<_, _>>()?;
+        let symmetry = self.symmetry.try_map_atoms(|&rank| {
+            let name = self
+                .store
+                .names()
+                .get(rank)
+                .ok_or(CompileDecline::InternOrder)?;
+            startup
+                .tree
+                .model(startup.tree.names().name(name))
+                .map_err(CompileDecline::Permutation)
+        })?;
         Ok(CompilerView {
             jvm: &self.program.jvm,
             identity: &self.identity,
@@ -832,10 +874,11 @@ unsafe impl StartupSource for StartupSnapshot {
             output: &self.output,
             checks,
             actions,
-            permutations,
+            symmetry,
             under_symmetry: self.under_symmetry.as_ref(),
             temporal,
             let_groups,
+            definitions: &self.program.locations,
             request,
         })
     }
@@ -845,7 +888,7 @@ unsafe impl StartupSource for StartupSnapshot {
 mod tests {
     use std::sync::Arc;
 
-    use super::{CompileDecline, FrozenSemanticStore, Holding};
+    use super::{FrozenSemanticStore, Holding};
     use crate::error::{Fault, R};
     use crate::eval::{Ctx, Machine, RootEntry, St, stack_for};
     use crate::load::{LoadMode, Options, Program, load};
@@ -925,7 +968,7 @@ mod tests {
         let prog = program("root", &[("Z.tla", z), ("M.tla", m), ("M.cfg", cfg)], &opts);
         let m = machine(&prog);
         run_startup(&m, StartupMode::Search, &mut Vec::new()).expect("startup");
-        let store = FrozenSemanticStore::freeze(&m, Holding::All).expect("a snapshot");
+        let store = FrozenSemanticStore::freeze(&m, Holding::Compiled(None)).expect("a snapshot");
         let thawed = Program::instance(Arc::clone(prog.frozen()), &store).expect("a program");
         let t = machine(&thawed);
         store.thaw(&t).expect("a thawed machine");
@@ -958,9 +1001,11 @@ mod tests {
         );
         let m = machine(&prog);
         run_startup(&m, StartupMode::Search, &mut Vec::new()).expect("startup");
+        let compiled = FrozenSemanticStore::freeze(&m, Holding::Compiled(None)).expect("a store");
+        let instance = Program::instance(Arc::clone(prog.frozen()), &compiled).expect("a program");
         assert!(matches!(
-            FrozenSemanticStore::freeze(&m, Holding::All),
-            Err(CompileDecline::OpaqueValue)
+            compiled.thaw(&machine(&instance)),
+            Err(Fault::Internal(_))
         ));
         let store = FrozenSemanticStore::freeze(&m, Holding::Reached(&Reached::by_search(&m)))
             .expect("a store");

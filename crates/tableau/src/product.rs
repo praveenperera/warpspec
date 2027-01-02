@@ -574,8 +574,19 @@ pub struct ViewWitness<S, L> {
     pub back: Option<L>,
 }
 
+/// A walk of views whose trips met no two states every later trip goes alike from
+pub struct OpenWalk<S, L, E> {
+    /// Concrete states in order through the last whole trip, which the last of them ends
+    pub path: Vec<(S, Option<L>)>,
+    /// Index of the state the first trip starts from, past the path where no trip was whole
+    pub first: usize,
+    /// Why no further trip was taken
+    pub why: E,
+}
+
 /// Lift a normalized view walk to a concrete cycle at the same product position.
-/// A first trip may be transient, so only a repeated concrete cycle entry closes it
+/// A first trip may be transient, so only a repeated concrete cycle entry closes it: two states
+/// `same` says every later trip goes alike from
 pub fn replay_view<S, L, E>(
     stem: &[u32],
     cycle: &[u32],
@@ -584,8 +595,37 @@ pub fn replay_view<S, L, E>(
     step: impl Fn(&S, u32) -> Result<(L, S), E>,
     validate: impl Fn(u32, u32, &S, &S) -> Result<(), E>,
     exhausted: impl FnOnce() -> E,
-) -> Result<ViewWitness<S, L>, E> {
+) -> Result<ViewWitness<S, L>, OpenWalk<S, L, E>> {
     let mut path = vec![(initial, None)];
+    let mut whole = 0;
+    match close_view(
+        stem, cycle, &mut path, &mut whole, same, step, validate, exhausted,
+    ) {
+        Ok((first, back)) => Ok(ViewWitness { path, first, back }),
+        Err(why) => {
+            path.truncate(whole);
+            Err(OpenWalk {
+                path,
+                first: stem.len(),
+                why,
+            })
+        }
+    }
+}
+
+/// Extends `path` until the cycle closes, and gives the state it closes at and the closing
+/// action. `whole` is the length of the path as the last trip ended
+#[allow(clippy::too_many_arguments)]
+fn close_view<S, L, E>(
+    stem: &[u32],
+    cycle: &[u32],
+    path: &mut Vec<(S, Option<L>)>,
+    whole: &mut usize,
+    same: impl Fn(&S, &S) -> bool,
+    step: impl Fn(&S, u32) -> Result<(L, S), E>,
+    validate: impl Fn(u32, u32, &S, &S) -> Result<(), E>,
+    exhausted: impl FnOnce() -> E,
+) -> Result<(usize, Option<L>), E> {
     let mut from = stem.first().copied().unwrap_or(cycle[0]);
     for &to in stem.iter().chain(cycle).skip(1).take(stem.len()) {
         let s = &path.last().unwrap().0;
@@ -597,11 +637,7 @@ pub fn replay_view<S, L, E>(
     if cycle.len() == 1 {
         let s = &path.last().unwrap().0;
         validate(from, from, s, s)?;
-        return Ok(ViewWitness {
-            path,
-            first: stem.len(),
-            back: None,
-        });
+        return Ok((stem.len(), None));
     }
     // a lossy view may hide an unbounded counter
     for _ in 0..64 {
@@ -619,23 +655,21 @@ pub fn replay_view<S, L, E>(
                     .step_by(cycle.len())
                     .find(|&i| same(&path[i].0, &t))
             {
-                return Ok(ViewWitness {
-                    path,
-                    first,
-                    back: Some(label),
-                });
+                return Ok((first, Some(label)));
             }
             path.push((t, Some(label)));
             from = to;
         }
+        *whole = path.len();
     }
     Err(exhausted())
 }
 
-/// Remove consecutive repeated views without changing the cycle entry
-pub fn normalize_walk(stem: &mut Vec<u32>, cycle: &mut Vec<u32>) {
+/// Remove consecutive repeated states, or views, without changing the cycle entry. The last step
+/// of the cycle reaches `back`
+pub fn normalize_walk(stem: &mut Vec<u32>, cycle: &mut Vec<u32>, back: u32) {
     cycle.dedup();
-    while cycle.len() > 1 && cycle[0] == cycle[cycle.len() - 1] {
+    while cycle.len() > 1 && cycle[cycle.len() - 1] == back {
         cycle.pop();
     }
     stem.dedup();
@@ -741,7 +775,7 @@ mod decisions {
     }
 
     impl Component {
-        fn rules(&self, promises: usize, clauses: usize) -> Rules {
+        pub fn rules(&self, promises: usize, clauses: usize) -> Rules {
             let sets = self.promises[..promises]
                 .iter()
                 .map(|mask| (0..3).filter(move |q| mask & (1 << q) != 0));
@@ -754,8 +788,12 @@ mod decisions {
         }
 
         /// Promises decide only whether the edge sweep starts, never what it owes
+        #[cfg(kani)]
         pub fn gate(&self, nodes: u8, promises: usize, clauses: usize) -> bool {
-            let rules = self.rules(promises, clauses);
+            self.gate_with(&self.rules(promises, clauses), nodes, promises, clauses)
+        }
+
+        pub fn gate_with(&self, rules: &Rules, nodes: u8, promises: usize, clauses: usize) -> bool {
             let mut states = rules.component(nodes.count_ones() as usize, true).unwrap();
             for q in 0..3 {
                 if nodes & (1 << q) != 0 {
@@ -785,7 +823,16 @@ mod decisions {
         }
 
         pub fn check(&self, nodes: u8, promises: usize, clauses: usize) -> Judgment {
-            let rules = self.rules(promises, clauses);
+            self.check_with(&self.rules(promises, clauses), nodes, promises, clauses)
+        }
+
+        pub fn check_with(
+            &self,
+            rules: &Rules,
+            nodes: u8,
+            promises: usize,
+            clauses: usize,
+        ) -> Judgment {
             let internal = |ends: u8| ends != 0 && ends & !nodes == 0;
             let looped = self
                 .edges
@@ -988,39 +1035,84 @@ mod tests {
         }
     }
 
-    #[test]
-    fn induced_subsets_match_promise_and_fairness_quantifiers() {
-        for nodes in 1..8 {
-            for a in 0..8 {
-                for b in 0..8 {
-                    let mut c = decisions::Component {
-                        promises: [a, b],
-                        enabled: [a, b],
-                        strong: 0,
-                        edges: [(1, 0), (2, 0), (4, 0), (0, 0)],
-                    };
-                    for promises in 0..=2 {
-                        c.check(nodes, promises, 0);
+    /// `gate` reads no edge, so it runs once for all sixteen choices of taken steps
+    fn check_induced_subset(nodes: u8) {
+        let fairness_rules: [[Rules; 2]; 4] = std::array::from_fn(|strong| {
+            let base = decisions::Component {
+                promises: [7, 7],
+                enabled: [0, 0],
+                strong: strong as u8,
+                edges: [(0, 0); 4],
+            };
+            [base.rules(2, 1), base.rules(2, 2)]
+        });
+        for a in 0..8 {
+            for b in 0..8 {
+                let mut c = decisions::Component {
+                    promises: [a, b],
+                    enabled: [a, b],
+                    strong: 0,
+                    edges: [(1, 0), (2, 0), (4, 0), (0, 0)],
+                };
+                for promises in 0..=2 {
+                    c.check(nodes, promises, 0);
+                }
+                c.promises = [7, 7];
+                for strong in 0..4 {
+                    c.strong = strong;
+                    for clauses in 1..=2 {
+                        c.gate_with(
+                            &fairness_rules[strong as usize][clauses - 1],
+                            nodes,
+                            2,
+                            clauses,
+                        );
                     }
-                    c.promises = [7, 7];
-                    for strong in 0..4 {
-                        c.strong = strong;
-                        for taken in 0..16 {
-                            c.edges = [
-                                (1, taken & 3),
-                                (3, taken >> 2),
-                                (6, taken & 3),
-                                (5, taken >> 2),
-                            ];
-                            for clauses in 1..=2 {
-                                c.check(nodes, 2, clauses);
-                                c.gate(nodes, 2, clauses);
-                            }
+                    for taken in 0..16 {
+                        c.edges = [
+                            (1, taken & 3),
+                            (3, taken >> 2),
+                            (6, taken & 3),
+                            (5, taken >> 2),
+                        ];
+                        for clauses in 1..=2 {
+                            c.check_with(
+                                &fairness_rules[strong as usize][clauses - 1],
+                                nodes,
+                                2,
+                                clauses,
+                            );
                         }
                     }
                 }
             }
         }
+    }
+
+    macro_rules! induced_subsets {
+        ($($name:ident: $nodes:literal,)*) => {
+            mod induced_subsets_match_promise_and_fairness_quantifiers {
+                $(#[test]
+                fn $name() {
+                    super::check_induced_subset($nodes);
+                })*
+
+                #[test]
+                fn every_nonempty_subset_has_a_test() {
+                    assert!((1..8).eq([$($nodes),*]));
+                }
+            }
+        };
+    }
+
+    induced_subsets! {
+        node_a: 0b001,
+        node_b: 0b010,
+        nodes_ab: 0b011,
+        node_c: 0b100,
+        nodes_ac: 0b101,
+        nodes_bc: 0b110,
+        nodes_abc: 0b111,
     }
 
     #[test]

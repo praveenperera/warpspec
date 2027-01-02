@@ -16,6 +16,7 @@ use std::str::FromStr;
 use color_eyre::eyre::{Context, Result, bail, eyre};
 
 use crate::util::{self, say};
+use crate::verify::release_record::SuiteEngines;
 
 /// A comma-separated list of thread counts, each at least 1
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,6 +101,7 @@ pub fn plan(root: &Path, opts: &StressOpts) -> Vec<Step> {
         .arg(root.join("Cargo.toml"))
         .args(["-p", "warpspec", "--test", "metamorphic"]);
     env(&mut cli);
+    SuiteEngines::EVERY.require(&mut cli);
     vec![
         Step {
             label: "host chaos sizing and forced spill",
@@ -207,6 +209,11 @@ mod tests {
                 "--test",
                 "metamorphic"
             ]
+        );
+        // without it the metamorphic suite leaves out the rustc runner
+        assert_eq!(
+            env(&steps[1].cmd, "WARPSPEC_TEST_RUSTC").as_deref(),
+            Some("1")
         );
         for s in &steps {
             assert_eq!(env(&s.cmd, "WARPSPEC_STRESS_DEEP").as_deref(), Some("1"));

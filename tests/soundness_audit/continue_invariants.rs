@@ -179,6 +179,53 @@ fn continue_reports_what_tlc_continue_reports() {
     }
 }
 
+/// Two of three initial states are one state under SYMMETRY, and both fail the invariant.
+/// TLC `-continue` counts the second copy as generated, keeps the first alone and reports it
+/// once: 3 generated, 2 distinct
+#[test]
+fn a_symmetric_copy_of_an_initial_state_is_not_reported_again() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (spec, conf) = write_spec(
+        dir.path(),
+        "SymInitCont",
+        "---- MODULE SymInitCont ----
+EXTENDS TLC
+CONSTANTS a, b
+VARIABLE x
+S == Permutations({a, b})
+Init == x \\in {{a}, {b}, {}}
+Next == FALSE /\\ UNCHANGED x
+Inv == x = {}
+====
+",
+        "INIT Init\nNEXT Next\nCONSTANTS a = a b = b\nSYMMETRY S\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    );
+    for b in BACKENDS.into_iter().chain(["interp"]) {
+        let out = run(&[
+            "check",
+            arg(&spec),
+            arg(&conf),
+            "--cpu",
+            "--cpu-backend",
+            b,
+            "--json",
+            "--continue",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(12), "{b}: {v}");
+        assert_eq!(counts(&v), (2, 3, 1), "{b}: {v}");
+        let found = v["violations"].as_array().expect("the violations");
+        assert_eq!(found.len(), 1, "{b}: {v}");
+        assert_eq!(found[0]["name"], "Inv", "{b}: {v}");
+        assert_eq!(found[0]["states"], 1, "{b}: {v}");
+        assert_eq!(
+            found[0]["trace"][0]["vars"],
+            serde_json::json!({"x": ["a"]}),
+            "{b}: {v}"
+        );
+    }
+}
+
 /// An evaluation error in an initial state's invariant — whether the CONSTRAINT prunes or
 /// keeps that initial state — stops TLC `-continue` inside Init with exit 75, without
 /// checking later invariants or initial states or expanding Next, without printing an
@@ -766,7 +813,7 @@ Inv == x # 9
 ",
         "INIT Init NEXT Next INVARIANT Inv CHECK_DEADLOCK FALSE",
     );
-    for b in ["interp", "jit", "rustc"] {
+    for b in crate::harness::active_backends(&["interp", "jit", "rustc"]) {
         let check = |cap| {
             run(&[
                 "check",

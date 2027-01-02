@@ -37,7 +37,6 @@
 //! build and launch or a compiled CPU search starts
 
 use std::cell::RefCell;
-use std::ffi::OsString;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
@@ -49,25 +48,16 @@ use warpspec_interp::{
     Cancel, Limits, MemoryLimit, NoEffects, ProbeAnswer, ProbeFailure, RunConfig, SourceDeps, Stop,
 };
 
-use crate::dispatch::plan::MayInterpret;
+use crate::dispatch::plan::{MayInterpret, NeedsCompiled, Unprobed};
 use crate::dispatch::{CheckEffects, Path};
-use crate::report::{self, CompileDeadline, Completion, Fallback, Outrun};
-use crate::request::{Backend, Cpu, Request};
+use crate::report::{
+    self, CompareCounts, CompareMismatch, CompareReport, CompareStatus, CompileDeadline,
+    CompiledCompareOutcome, CompiledCompareSide, Completion, Fallback, Outrun, Tier0CompareOutcome,
+    Tier0CompareSide,
+};
+use crate::request::settings::{Setting, Tier0};
+use crate::request::{Asked, Backend, Cpu, Request};
 use crate::runner::runtime::Probe;
-
-/// The variable that turns tier 0 off (`off`, `0`, `false` or `no`)
-pub(crate) const ENV: &str = "WARPSPEC_TIER0";
-/// The most distinct states a bounded probe keeps
-pub(crate) const ENV_MAX_STATES: &str = "WARPSPEC_TIER0_MAX_STATES";
-/// The probe's head start in milliseconds, and how long a bounded probe searches
-pub(crate) const ENV_MAX_MS: &str = "WARPSPEC_TIER0_MAX_MS";
-/// Whether an automatic probe races the native build with no limit: `on` or `off`. Unset, it
-/// races unless [`ENV_MAX_STATES`] or [`ENV_MAX_MS`] asks for a bounded cold check
-pub(crate) const ENV_RACE: &str = "WARPSPEC_TIER0_RACE";
-/// Optional opt-in compile-time ceiling in milliseconds for automatic model compilation while
-/// the probe is still running; unset, `0`, `off`, `none`, `false`, `no` or `unlimited` leaves
-/// compilation unbounded
-pub(crate) const ENV_COMPILE_MAX_MS: &str = "WARPSPEC_COMPILE_MAX_MS";
 
 /// A cold Cranelift check spends roughly 25 to 270 ms compiling before it searches, so a
 /// 25 ms head start lets small specs finish on tier 0 while bounding the wait on fast JIT
@@ -76,22 +66,125 @@ pub(crate) const ENV_COMPILE_MAX_MS: &str = "WARPSPEC_COMPILE_MAX_MS";
 const MAX_STATES: u64 = 25_000;
 const MAX_MS: u64 = 25;
 
-/// The optional opt-in compile-time ceiling read from [`ENV_COMPILE_MAX_MS`], returning `None`
-/// (unbounded) by default or when disabled with `0`, `off`, `none`, `false`, `no` or `unlimited`
-fn compile_ceiling(env: &impl Fn(&str) -> Option<OsString>) -> Option<Duration> {
-    let raw = env(ENV_COMPILE_MAX_MS).and_then(|v| v.into_string().ok())?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || matches!(
-            trimmed.to_ascii_lowercase().as_str(),
-            "0" | "off" | "none" | "false" | "no" | "unlimited"
-        )
-    {
-        return None;
+/// The setting that names the race policy
+const ENV_POLICY: &str = Setting::Tier0Policy.name();
+
+/// The single engine selected when [`RacePolicy::Named`] disables racing
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RaceEngine {
+    /// Run the tier-0 interpreter directly without compiling
+    Tier0,
+    /// Run the compiled pipeline directly without starting a tier-0 probe
+    Compiled,
+}
+
+/// How tier 0 and the compiled pipeline coordinate for a check
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RacePolicy {
+    /// Race tier 0 beside compilation and adopt the first eligible answer
+    FirstWins,
+    /// Run only the named engine with no race
+    Named(RaceEngine),
+    /// Run both tier 0 and the compiled engine to completion and fail on any disagreement
+    CompareBoth,
+}
+
+impl RacePolicy {
+    /// Stable wire identifier recorded in JSON diagnostics
+    pub(crate) fn as_wire(self) -> &'static str {
+        match self {
+            Self::FirstWins => "first_wins",
+            Self::Named(RaceEngine::Tier0) => "tier0_only",
+            Self::Named(RaceEngine::Compiled) => "compiled_only",
+            Self::CompareBoth => "compare_both",
+        }
     }
-    match trimmed.parse::<u64>() {
-        Ok(0) | Err(_) => None,
-        Ok(ms) => Some(Duration::from_millis(ms)),
+
+    /// The race policy of the check `asked` for under an `explicit` one and `settings`, with
+    /// the backend it leaves. A policy the options cannot keep is refused here, before any engine
+    /// is chosen
+    pub(crate) fn resolve(
+        asked: &Asked<'_>,
+        explicit: Option<Self>,
+        settings: Tier0,
+    ) -> Result<(Backend, Self), String> {
+        let policy = Self::of_backend(asked.backend, explicit, settings)?;
+        match explicit {
+            Some(Self::CompareBoth) => {
+                if let Some(unprobed) = Unprobed::of(asked) {
+                    return Err(format!(
+                        "{ENV_POLICY}=compare-both cannot compare two engines here: {}",
+                        unprobed.why()
+                    ));
+                }
+            }
+            Some(Self::Named(RaceEngine::Tier0)) if asked.features.gpu_report.is_some() => {
+                return Err(format!(
+                    "{ENV_POLICY}=tier0-only conflicts with --gpu-report"
+                ));
+            }
+            Some(Self::Named(RaceEngine::Tier0 | RaceEngine::Compiled) | Self::FirstWins)
+            | None => {}
+        }
+        let backend = match policy {
+            Self::Named(RaceEngine::Tier0) => asked.backend.on_interpreter(),
+            Self::Named(RaceEngine::Compiled) | Self::FirstWins | Self::CompareBoth => {
+                asked.backend
+            }
+        };
+        Ok((backend, policy))
+    }
+
+    fn of_backend(
+        backend: Backend,
+        explicit: Option<Self>,
+        settings: Tier0,
+    ) -> Result<Self, String> {
+        match backend {
+            Backend::Cpu(Cpu::Auto) | Backend::Automatic { cpu: Cpu::Auto, .. } => {
+                Ok(match explicit {
+                    Some(policy) => policy,
+                    None if settings.enabled == Some(false) => Self::Named(RaceEngine::Compiled),
+                    None => Self::FirstWins,
+                })
+            }
+            Backend::Cpu(Cpu::Interp)
+            | Backend::Automatic {
+                cpu: Cpu::Interp, ..
+            } => match explicit {
+                None | Some(Self::FirstWins | Self::Named(RaceEngine::Tier0)) => {
+                    Ok(Self::Named(RaceEngine::Tier0))
+                }
+                Some(Self::Named(RaceEngine::Compiled)) => Err(format!(
+                    "{ENV_POLICY}=compiled-only conflicts with --cpu-backend interp"
+                )),
+                Some(Self::CompareBoth) => Err(format!(
+                    "{ENV_POLICY}=compare-both conflicts with --cpu-backend interp"
+                )),
+            },
+            Backend::Cpu(Cpu::Jit | Cpu::Rustc)
+            | Backend::Automatic {
+                cpu: Cpu::Jit | Cpu::Rustc,
+                ..
+            } => match explicit {
+                Some(Self::CompareBoth) => Ok(Self::CompareBoth),
+                None | Some(Self::FirstWins | Self::Named(RaceEngine::Compiled)) => {
+                    Ok(Self::Named(RaceEngine::Compiled))
+                }
+                Some(Self::Named(RaceEngine::Tier0)) => Err(format!(
+                    "{ENV_POLICY}=tier0-only conflicts with an explicit compiled CPU backend"
+                )),
+            },
+            Backend::Gpu { .. } => match explicit {
+                Some(Self::CompareBoth) => Ok(Self::CompareBoth),
+                None | Some(Self::FirstWins | Self::Named(RaceEngine::Compiled)) => {
+                    Ok(Self::Named(RaceEngine::Compiled))
+                }
+                Some(Self::Named(RaceEngine::Tier0)) => {
+                    Err(format!("{ENV_POLICY}=tier0-only conflicts with --gpu"))
+                }
+            },
+        }
     }
 }
 
@@ -104,7 +197,7 @@ enum Reach {
     Bounded { states: u64, elapsed: Duration },
 }
 
-/// What tier 0 does for a check, read once from its backend and the environment
+/// What tier 0 does for a check, as its race policy and settings say
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Plan {
     head_start: Duration,
@@ -112,45 +205,35 @@ struct Plan {
 }
 
 impl Plan {
-    /// The plan for `backend` under the variables `env` reads, none where no probe runs
-    fn of(backend: Backend, env: &impl Fn(&str) -> Option<OsString>) -> Option<Self> {
-        let text = |key| env(key).and_then(|v| v.into_string().ok());
-        let off = text(ENV).is_some_and(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "off" | "0" | "false" | "no"
-            )
-        });
-        // only an automatic choice of CPU engine may hand the check to tier 0
-        match backend {
-            Backend::Cpu(Cpu::Auto) | Backend::Automatic { cpu: Cpu::Auto, .. } => {}
-            Backend::Cpu(Cpu::Jit | Cpu::Rustc | Cpu::Interp)
-            | Backend::Automatic {
-                cpu: Cpu::Jit | Cpu::Rustc | Cpu::Interp,
-                ..
+    /// The probe plan for `policy` under `settings`, none where no probe runs
+    fn of(policy: RacePolicy, settings: Tier0) -> Option<Self> {
+        match policy {
+            RacePolicy::Named(_) => None,
+            RacePolicy::CompareBoth => Some(Self {
+                head_start: Duration::ZERO,
+                reach: Reach::Race,
+            }),
+            RacePolicy::FirstWins => {
+                let Tier0 {
+                    // the policy says whether a probe runs
+                    enabled: _,
+                    race,
+                    max_states: states,
+                    max_ms: ms,
+                } = settings;
+                let race = race.unwrap_or(states.is_none() && ms.is_none());
+                let head_start = Duration::from_millis(ms.unwrap_or(MAX_MS));
+                let reach = if race {
+                    Reach::Race
+                } else {
+                    Reach::Bounded {
+                        states: states.unwrap_or(MAX_STATES),
+                        elapsed: head_start,
+                    }
+                };
+                Some(Self { head_start, reach })
             }
-            | Backend::Gpu { .. } => return None,
         }
-        if off {
-            return None;
-        }
-        let number = |key| text(key).and_then(|v| v.trim().parse::<u64>().ok());
-        let (states, ms) = (number(ENV_MAX_STATES), number(ENV_MAX_MS));
-        let race = match text(ENV_RACE).as_deref().map(str::trim) {
-            Some("on") => true,
-            Some("off") => false,
-            _ => states.is_none() && ms.is_none(),
-        };
-        let head_start = Duration::from_millis(ms.unwrap_or(MAX_MS));
-        let reach = if race {
-            Reach::Race
-        } else {
-            Reach::Bounded {
-                states: states.unwrap_or(MAX_STATES),
-                elapsed: head_start,
-            }
-        };
-        Some(Self { head_start, reach })
     }
 }
 
@@ -238,12 +321,18 @@ impl Found {
             // past a limit of its own, or short of what the interpreter evaluates, the probe
             // knows nothing of TLC's answer, which the compiled pipeline or the check's own
             // run gives; a full `--slots` table fills the compiled checker's at the same state
-            Stop::Limit(_) | Stop::Memory(_) | Stop::Unsupported(_) | Stop::TableFull(_) => None,
+            Stop::Limit(_)
+            | Stop::Memory(_)
+            | Stop::Unsupported(_)
+            | Stop::UncountedPossible(_)
+            | Stop::TableFull(_) => None,
             // a probe that broke found nothing; an answer the compiled pipeline gives is
             // verified apart from it, and the check's own run meets the same fault itself
             Stop::Fault(_) => None,
             // the check's own startup, which ran on the same input, reports these
             Stop::InvariantLevel { .. }
+            | Stop::NoBehavior
+            | Stop::Output(_)
             | Stop::Tautology
             | Stop::Spec(_)
             | Stop::NumberTooBig { .. }
@@ -263,8 +352,11 @@ fn outrun(why: &ProbeFailure) -> Outrun {
             Stop::Limit(_) | Stop::Memory(_) | Stop::TableFull(_) => true,
             Stop::Startup { stop, .. } => limit(stop),
             Stop::Unsupported(_)
+            | Stop::NoBehavior
+            | Stop::UncountedPossible(_)
             | Stop::MaybeEval(_)
             | Stop::Fault(_)
+            | Stop::Output(_)
             | Stop::InvariantLevel { .. }
             | Stop::Tautology
             | Stop::Spec(_)
@@ -328,8 +420,11 @@ struct Contender {
 /// Tier 0's probe for one check while the check's own run starts up. No answer can be taken
 /// until that run has loaded its sources ([`Starting::beside`])
 pub(crate) struct Starting {
+    policy: RacePolicy,
     effects: Arc<CheckEffects>,
     probe: Option<Box<Running>>,
+    /// How long automatic compilation may run while the probe does
+    ceiling: Option<Duration>,
 }
 
 impl Starting {
@@ -337,13 +432,17 @@ impl Starting {
     /// not search leaves none, and its probe is given up
     pub(crate) fn beside(self, sources: &Arc<SourceDeps>, may: Option<MayInterpret>) -> Race {
         let mut race = Race::without_probe(&self.effects);
+        race.policy = self.policy;
+        let deadline = match self.policy {
+            RacePolicy::FirstWins => self.ceiling.map(|ceiling| Instant::now() + ceiling),
+            RacePolicy::Named(_) | RacePolicy::CompareBoth => None,
+        };
         if let (Some(probe), Some(may)) = (self.probe, may) {
             race.contender = Some(Contender {
                 probe,
                 sources: Arc::clone(sources),
                 may,
-                deadline: compile_ceiling(&|key| std::env::var_os(key))
-                    .map(|ceiling| Instant::now() + ceiling),
+                deadline,
             });
         }
         race
@@ -354,10 +453,46 @@ impl Starting {
 /// its answer through the check's one effect gate or gives it up. Dropping the race gives the
 /// probe up
 pub(crate) struct Race {
+    policy: RacePolicy,
     effects: Arc<CheckEffects>,
     /// None where no probe runs beside the check, or once it ended or was given up. Nothing puts
     /// one back, so a race settles at most once
     contender: Option<Contender>,
+}
+
+/// Who would answer a check alone, where [`RacePolicy::CompareBoth`] needs two answers
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Alone {
+    /// Startup settled the check before either engine searched
+    Startup,
+    /// The check's own interpreter run searches with no compiled attempt
+    Interpreter,
+    /// The spec needs what only the compiled search has
+    Compiled(NeedsCompiled),
+    /// Only the compiled search keeps the budget the options give the temporal graph
+    GraphBudget,
+}
+
+impl RacePolicy {
+    /// Stops a check that `alone` would answer where the policy compares two answers
+    pub(crate) fn admits(self, alone: Alone) -> Result<(), Stop> {
+        match self {
+            Self::FirstWins | Self::Named(_) => Ok(()),
+            Self::CompareBoth => {
+                let why = match alone {
+                    Alone::Startup => "startup settled the check before either engine searched",
+                    Alone::Interpreter => "only the interpreter searches this spec",
+                    Alone::Compiled(barred) => barred.why(),
+                    Alone::GraphBudget => {
+                        "only a compiled search keeps the budget of a temporal check's state graph"
+                    }
+                };
+                Err(Stop::Unsupported(format!(
+                    "{ENV_POLICY}=compare-both cannot compare two engines here: {why}"
+                )))
+            }
+        }
+    }
 }
 
 /// What a check does after automatic compilation stopped on an explicit
@@ -375,24 +510,27 @@ pub(crate) enum DeadlineOutcome {
 
 impl Race {
     /// The probe of `r` where its options `admit` one, as the dispatch plan decides, and its
-    /// backend and the environment let tier 0 run. It starts after the check's options are final
+    /// race policy and settings let tier 0 run. It starts after the check's options are final
     /// and before the check's own run, which performs its effects through `effects`, loads the
     /// spec
     pub(crate) fn begin(r: &Request, admit: bool, effects: &Arc<CheckEffects>) -> Starting {
         let probe = admit
-            .then(|| Plan::of(r.backend, &|key| std::env::var_os(key)))
+            .then(|| Plan::of(r.race_policy, r.settings.tier0))
             .flatten()
             .and_then(|plan| Running::start(effects.probe_ledger(), r, plan))
             .map(Box::new);
         Starting {
+            policy: r.race_policy,
             effects: Arc::clone(effects),
             probe,
+            ceiling: r.settings.compile_ceiling,
         }
     }
 
     /// The race of a check no probe runs beside, which every step leaves to the check
     pub(crate) fn without_probe(effects: &Arc<CheckEffects>) -> Self {
         Self {
+            policy: RacePolicy::Named(RaceEngine::Compiled),
             effects: Arc::clone(effects),
             contender: None,
         }
@@ -403,10 +541,22 @@ impl Race {
         self.contender.is_some()
     }
 
+    /// Whether this check is running both tier 0 and the compiled engine for cross-engine
+    /// comparison, so the compiled path must not silently fall back to the interpreter
+    pub(crate) fn is_comparing(&self) -> bool {
+        match self.policy {
+            RacePolicy::CompareBoth => true,
+            RacePolicy::FirstWins | RacePolicy::Named(_) => false,
+        }
+    }
+
     /// What the probe found for the check if it has finished, none while it runs or where none
     /// does. Never waits
     pub(crate) fn look(&mut self, output: &mut report::Output) -> Option<Settled> {
-        self.finished(output)?.ok()
+        match self.policy {
+            RacePolicy::FirstWins => self.finished(output)?.ok(),
+            RacePolicy::Named(_) | RacePolicy::CompareBoth => None,
+        }
     }
 
     /// How the probe ended, once: what it settled, or why it left the check to another engine
@@ -431,6 +581,10 @@ impl Race {
     /// The cache holds no image: what the probe found if it ends within its head start,
     /// counted from the check's beginning
     pub(crate) fn cold(&mut self, output: &mut report::Output) -> Option<Settled> {
+        match self.policy {
+            RacePolicy::FirstWins => {}
+            RacePolicy::Named(_) | RacePolicy::CompareBoth => return None,
+        }
         let running = &self.contender.as_ref()?.probe;
         let left = running.head_start.saturating_sub(running.started.elapsed());
         let result = match running.answer.recv_timeout(left) {
@@ -447,11 +601,16 @@ impl Race {
     /// The native code is built: what the probe found if it already ended, else the probe is
     /// given up before the compiled search starts
     pub(crate) fn before_search(&mut self, output: &mut report::Output) -> Option<Settled> {
-        if let Some(settled) = self.look(output) {
-            return Some(settled);
+        match self.policy {
+            RacePolicy::FirstWins => {
+                if let Some(settled) = self.look(output) {
+                    return Some(settled);
+                }
+                self.promote(output);
+                None
+            }
+            RacePolicy::Named(_) | RacePolicy::CompareBoth => None,
         }
-        self.promote(output);
-        None
     }
 
     /// The interpreter answers in the compiled pipeline's place for `reason`: what
@@ -462,6 +621,10 @@ impl Race {
         reason: &Fallback,
         output: &mut report::Output,
     ) -> Option<Settled> {
+        match self.policy {
+            RacePolicy::FirstWins => {}
+            RacePolicy::Named(_) | RacePolicy::CompareBoth => return None,
+        }
         let contender = self.contender.take()?;
         let answer = &contender.probe.answer;
         let result = match output.first_report() {
@@ -553,15 +716,62 @@ impl Race {
 
     /// Gives the probe up as the search that answers the check starts, compiled or on a GPU
     pub(crate) fn promote(&mut self, output: &mut report::Output) {
-        if let Some(contender) = self.contender.take() {
-            let why = "still searching when the compiled model was ready".into();
-            output.outrun(Outrun::Promoted(why), contender.probe.started);
+        match self.policy {
+            RacePolicy::FirstWins => {
+                if let Some(contender) = self.contender.take() {
+                    let why = "still searching when the compiled model was ready".into();
+                    output.outrun(Outrun::Promoted(why), contender.probe.started);
+                }
+            }
+            RacePolicy::Named(_) | RacePolicy::CompareBoth => {}
+        }
+    }
+
+    /// Gives up a probe when a warm compiled image is ready, unless [`RacePolicy::CompareBoth`]
+    /// requires both engines to finish
+    pub(crate) fn give_up_for_warm_cache(&mut self) {
+        match self.policy {
+            RacePolicy::FirstWins | RacePolicy::Named(_) => self.contender = None,
+            RacePolicy::CompareBoth => {}
         }
     }
 
     /// Gives up a probe the check has no use for, whatever it would find
     pub(crate) fn give_up(&mut self) {
         self.contender = None;
+    }
+
+    /// Under [`RacePolicy::CompareBoth`], waits for the running tier-0 probe to finish and
+    /// compares its outcome against `compiled`, recording typed comparison metadata and failing
+    /// with a mismatch fault on any disagreement
+    pub(crate) fn finish_compare(
+        &mut self,
+        compiled: Result<Completion, Stop>,
+        output: &mut report::Output,
+    ) -> Result<Completion, Stop> {
+        match self.policy {
+            RacePolicy::FirstWins | RacePolicy::Named(_) => return compiled,
+            RacePolicy::CompareBoth => {}
+        }
+        let Some(contender) = self.contender.take() else {
+            return Err(Stop::Fault(format!(
+                "{ENV_POLICY}=compare-both has no tier-0 probe to compare the compiled engine with"
+            )));
+        };
+        let Contender { probe, sources, .. } = contender;
+        let started = probe.started;
+        let result = probe.answer.recv().ok();
+        let elapsed = started.elapsed();
+        let tier0 = Tier0Snapshot::of(result, &sources, elapsed);
+        let (report, mismatch) = reconcile_compare(
+            tier0,
+            CompiledSnapshot::of(&compiled, output.answered_path()),
+        );
+        output.record_comparison(report);
+        match mismatch {
+            None => compiled,
+            Some(message) => Err(Stop::Fault(message)),
+        }
     }
 }
 
@@ -592,6 +802,10 @@ impl<'a> CompileWatch<'a> {
 impl CompileControl for CompileWatch<'_> {
     fn poll(&self) -> ControlFlow<Halt> {
         let mut race = self.race.borrow_mut();
+        match race.policy {
+            RacePolicy::FirstWins => {}
+            RacePolicy::Named(_) | RacePolicy::CompareBoth => return ControlFlow::Continue(()),
+        }
         let mut ended = self.ended.borrow_mut();
         if let Some(finished) = race.finished(&mut self.output.borrow_mut()) {
             *ended = Some(finished);
@@ -604,6 +818,432 @@ impl CompileControl for CompileWatch<'_> {
         }
         ControlFlow::Continue(())
     }
+}
+
+/// Comparable verdict identity across tier 0 and compiled engines
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum VerdictKey {
+    Passed,
+    NoNextAction,
+    Violated(String),
+    InvariantError(String),
+    Deadlock,
+    PropertyViolated(warpspec_interp::PropertyKind, String),
+    NextError,
+    LivenessError(String),
+    InitError,
+    Assumption,
+    LivenessViolated(String),
+    InitPropertyError(String),
+    InitTemporalError(String),
+    ActionPropertyError(String),
+    TemporalError(String),
+    SpecError,
+    Continued,
+}
+
+impl VerdictKey {
+    fn of(verdict: &warpspec_interp::Verdict) -> Self {
+        use warpspec_interp::Verdict;
+        match verdict {
+            Verdict::Passed => Self::Passed,
+            Verdict::NoNextAction => Self::NoNextAction,
+            Verdict::Violated { invariant } => Self::Violated(invariant.clone()),
+            Verdict::InvariantError { invariant, .. } => Self::InvariantError(invariant.clone()),
+            Verdict::Deadlock => Self::Deadlock,
+            Verdict::PropertyViolated { kind, property } => {
+                Self::PropertyViolated(*kind, property.clone())
+            }
+            Verdict::NextError { .. } => Self::NextError,
+            Verdict::LivenessError { atom, .. } => Self::LivenessError(atom.clone()),
+            Verdict::InitError { .. } => Self::InitError,
+            Verdict::Assumption { .. } => Self::Assumption,
+            Verdict::LivenessViolated { property, .. } => Self::LivenessViolated(property.clone()),
+            Verdict::InitPropertyError { atom, .. } => Self::InitPropertyError(atom.clone()),
+            Verdict::InitTemporalError { atom, .. } => Self::InitTemporalError(atom.clone()),
+            Verdict::ActionPropertyError { property, .. } => {
+                Self::ActionPropertyError(property.clone())
+            }
+            Verdict::TemporalError { property, .. } => Self::TemporalError(property.clone()),
+            Verdict::SpecError { .. } => Self::SpecError,
+            Verdict::Continued(_) => Self::Continued,
+        }
+    }
+
+    fn tag(verdict: &warpspec_interp::Verdict) -> &'static str {
+        use warpspec_interp::Verdict;
+        match verdict {
+            Verdict::Passed => "passed",
+            Verdict::NoNextAction => "no_next_action",
+            Verdict::Violated { .. } => "violated",
+            Verdict::InvariantError { .. } => "invariant_error",
+            Verdict::Deadlock => "deadlock",
+            Verdict::PropertyViolated { .. } => "property_violated",
+            Verdict::NextError { .. } => "next_error",
+            Verdict::LivenessError { .. } => "liveness_error",
+            Verdict::InitError { .. } => "init_error",
+            Verdict::Assumption { .. } => "assumption",
+            Verdict::LivenessViolated { .. } => "liveness_violated",
+            Verdict::InitPropertyError { .. } => "init_property_error",
+            Verdict::InitTemporalError { .. } => "init_temporal_error",
+            Verdict::ActionPropertyError { .. } => "action_property_error",
+            Verdict::TemporalError { .. } => "temporal_error",
+            Verdict::SpecError { .. } => "spec_error",
+            Verdict::Continued(_) => "continued",
+        }
+    }
+
+    /// Whether the verdict explored the entire reachable state space, so distinct, generated,
+    /// and depth counts must match exactly between tier 0 and compiled engines
+    fn checks_full_counts(verdict: &warpspec_interp::Verdict) -> bool {
+        use warpspec_interp::Verdict;
+        match verdict {
+            Verdict::Passed | Verdict::LivenessViolated { .. } => true,
+            Verdict::NoNextAction
+            | Verdict::Violated { .. }
+            | Verdict::InvariantError { .. }
+            | Verdict::Deadlock
+            | Verdict::PropertyViolated { .. }
+            | Verdict::NextError { .. }
+            | Verdict::LivenessError { .. }
+            | Verdict::InitError { .. }
+            | Verdict::Assumption { .. }
+            | Verdict::InitPropertyError { .. }
+            | Verdict::InitTemporalError { .. }
+            | Verdict::ActionPropertyError { .. }
+            | Verdict::TemporalError { .. }
+            | Verdict::SpecError { .. }
+            | Verdict::Continued(_) => false,
+        }
+    }
+}
+
+fn counts_of(stats: Option<&warpspec_interp::Stats>) -> Option<CompareCounts> {
+    stats.map(|s| CompareCounts {
+        distinct: s.distinct,
+        generated: s.generated,
+        depth: s.depth,
+    })
+}
+
+fn is_maybe_eval(stop: &Stop) -> bool {
+    match stop {
+        Stop::MaybeEval(_) => true,
+        Stop::Startup { stop, .. } => is_maybe_eval(stop),
+        Stop::Limit(_)
+        | Stop::Memory(_)
+        | Stop::Unsupported(_)
+        | Stop::UncountedPossible(_)
+        | Stop::TableFull(_)
+        | Stop::Fault(_)
+        | Stop::InvariantLevel { .. }
+        | Stop::Tautology
+        | Stop::Spec(_)
+        | Stop::NumberTooBig { .. }
+        | Stop::OversizedCfgSet(_)
+        | Stop::Config(_)
+        | Stop::ConfigFile(..)
+        | Stop::MissingNext
+        | Stop::NoBehavior
+        | Stop::Output(_)
+        | Stop::ConstantCheck { .. } => false,
+    }
+}
+
+fn classify_tier0_stop(stop: &Stop) -> Tier0CompareOutcome {
+    match stop {
+        Stop::MaybeEval(_) => Tier0CompareOutcome::Dispute,
+        Stop::Startup { stop, .. } => classify_tier0_stop(stop),
+        Stop::Limit(_) | Stop::Memory(_) | Stop::TableFull(_) => Tier0CompareOutcome::Limit,
+        Stop::Unsupported(_) | Stop::NoBehavior | Stop::UncountedPossible(_) => {
+            Tier0CompareOutcome::Unsupported
+        }
+        Stop::Fault(_) => Tier0CompareOutcome::Fault,
+        Stop::InvariantLevel { .. }
+        | Stop::Tautology
+        | Stop::Spec(_)
+        | Stop::NumberTooBig { .. }
+        | Stop::OversizedCfgSet(_)
+        | Stop::Config(_)
+        | Stop::ConfigFile(..)
+        | Stop::MissingNext
+        | Stop::Output(_)
+        | Stop::ConstantCheck { .. } => Tier0CompareOutcome::Stopped,
+    }
+}
+
+/// Extracted comparison data for a single engine answer
+#[derive(Clone, Debug)]
+struct AnswerDigest {
+    key: VerdictKey,
+    tag: &'static str,
+    full_counts: bool,
+    counts: Option<CompareCounts>,
+    postconditions: warpspec_interp::Postconditions,
+}
+
+impl AnswerDigest {
+    fn of(
+        verdict: &warpspec_interp::Verdict,
+        stats: Option<&warpspec_interp::Stats>,
+        postconditions: &warpspec_interp::Postconditions,
+    ) -> Self {
+        Self {
+            key: VerdictKey::of(verdict),
+            tag: VerdictKey::tag(verdict),
+            full_counts: VerdictKey::checks_full_counts(verdict),
+            counts: counts_of(stats),
+            postconditions: postconditions.clone(),
+        }
+    }
+}
+
+/// What the tier-0 probe produced when waited to completion under [`RacePolicy::CompareBoth`]
+#[derive(Clone, Debug)]
+struct Tier0Snapshot {
+    outcome: Tier0CompareOutcome,
+    answer: Option<AnswerDigest>,
+    detail: Option<String>,
+    elapsed: Duration,
+}
+
+impl Tier0Snapshot {
+    fn of(
+        result: Option<Result<Probe, ProbeFailure>>,
+        expected_sources: &Arc<SourceDeps>,
+        elapsed: Duration,
+    ) -> Self {
+        match result {
+            Some(Ok(probe)) => {
+                if probe.sources() != expected_sources {
+                    return Self {
+                        outcome: Tier0CompareOutcome::SourcesChanged,
+                        answer: None,
+                        detail: Some("tier-0 probe loaded different sources than the check".into()),
+                        elapsed,
+                    };
+                }
+                let (verdict, stats, post) = probe.answer_summary();
+                let digest = AnswerDigest::of(verdict, stats, post);
+                Self {
+                    outcome: Tier0CompareOutcome::Answered,
+                    answer: Some(digest),
+                    detail: None,
+                    elapsed,
+                }
+            }
+            Some(Err(ProbeFailure::Reuse(why))) => Self {
+                outcome: Tier0CompareOutcome::EffectsBlocked,
+                answer: None,
+                detail: Some(format!("tier-0 probe blocked by effect: {why:?}")),
+                elapsed,
+            },
+            Some(Err(ProbeFailure::Cancelled)) => Self {
+                outcome: Tier0CompareOutcome::Stopped,
+                answer: None,
+                detail: Some("tier-0 probe was cancelled".into()),
+                elapsed,
+            },
+            Some(Err(ProbeFailure::Stopped { stop, sources })) => {
+                if is_maybe_eval(&stop) {
+                    if sources.as_ref() != Some(expected_sources) {
+                        return Self {
+                            outcome: Tier0CompareOutcome::SourcesChanged,
+                            answer: None,
+                            detail: Some(
+                                "tier-0 probe disputed different sources than the check".into(),
+                            ),
+                            elapsed,
+                        };
+                    }
+                    return Self {
+                        outcome: Tier0CompareOutcome::Dispute,
+                        answer: None,
+                        detail: Some(stop.message().into_owned()),
+                        elapsed,
+                    };
+                }
+                Self {
+                    outcome: classify_tier0_stop(&stop),
+                    answer: None,
+                    detail: Some(stop.message().into_owned()),
+                    elapsed,
+                }
+            }
+            None => Self {
+                outcome: Tier0CompareOutcome::Stopped,
+                answer: None,
+                detail: Some("tier-0 probe ended without a result".into()),
+                elapsed,
+            },
+        }
+    }
+}
+
+struct CompiledSnapshot {
+    outcome: CompiledCompareOutcome,
+    answer: Option<AnswerDigest>,
+    detail: Option<String>,
+}
+
+impl CompiledSnapshot {
+    /// What the compiled engine gave the check whose `result` came by `path`. An answer the
+    /// check's own interpreter run gave in its place is none of the compiled engine's
+    fn of(result: &Result<Completion, Stop>, path: Option<&Path>) -> Self {
+        match result {
+            Ok(Completion::Answer(answer, _)) => {
+                let declined = match path {
+                    Some(Path::Device(..) | Path::Compiled(_)) => None,
+                    Some(Path::InitialStates(why)) => Some(why.clone()),
+                    Some(Path::Fallback(fallback)) => Some(fallback.why.clone()),
+                    Some(Path::Interpreter) | None => Some("the interpreter answered".into()),
+                };
+                match declined {
+                    None => Self {
+                        outcome: CompiledCompareOutcome::Answered,
+                        answer: Some(AnswerDigest::of(
+                            answer.verdict(),
+                            answer.stats(),
+                            answer.post(),
+                        )),
+                        detail: None,
+                    },
+                    Some(why) => Self {
+                        outcome: CompiledCompareOutcome::Declined,
+                        answer: None,
+                        detail: Some(why),
+                    },
+                }
+            }
+            Ok(Completion::Declined(declined)) => Self {
+                outcome: CompiledCompareOutcome::Declined,
+                answer: None,
+                detail: Some(declined.why.clone()),
+            },
+            Ok(Completion::Overflow(_)) => Self {
+                outcome: CompiledCompareOutcome::EncodingOverflow,
+                answer: None,
+                detail: Some("compiled search hit an encoding overflow".into()),
+            },
+            Ok(Completion::RunnerEncoding { message, .. }) => Self {
+                outcome: CompiledCompareOutcome::EncodingOverflow,
+                answer: None,
+                detail: Some(message.clone()),
+            },
+            Ok(Completion::RunnerFault(message)) => Self {
+                outcome: CompiledCompareOutcome::Fault,
+                answer: None,
+                detail: Some(message.clone()),
+            },
+            Ok(Completion::NoCargo) => Self {
+                outcome: CompiledCompareOutcome::NoCargo,
+                answer: None,
+                detail: Some("cargo is unavailable to build the compiled runner".into()),
+            },
+            Ok(Completion::Paused(_)) => Self {
+                outcome: CompiledCompareOutcome::Paused,
+                answer: None,
+                detail: Some("compiled search paused at a checkpoint".into()),
+            },
+            Err(stop) => Self {
+                outcome: CompiledCompareOutcome::Stopped,
+                answer: None,
+                detail: Some(stop.message().into_owned()),
+            },
+        }
+    }
+}
+
+/// Compares the completed tier-0 and compiled snapshots, returning typed comparison metadata
+/// and an explicit mismatch fault message when the two engines disagree
+fn reconcile_compare(
+    tier0: Tier0Snapshot,
+    compiled: CompiledSnapshot,
+) -> (CompareReport, Option<String>) {
+    let tier0_side = Tier0CompareSide {
+        outcome: tier0.outcome,
+        verdict: tier0.answer.as_ref().map(|a| a.tag),
+        counts: tier0.answer.as_ref().and_then(|a| a.counts),
+        elapsed: tier0.elapsed,
+    };
+    let compiled_side = CompiledCompareSide {
+        outcome: compiled.outcome,
+        verdict: compiled.answer.as_ref().map(|a| a.tag),
+        counts: compiled.answer.as_ref().and_then(|a| a.counts),
+    };
+    let (status, mismatch, message) = match (&tier0.answer, &compiled.answer) {
+        (Some(t0), Some(comp)) => {
+            if t0.key != comp.key {
+                (
+                    CompareStatus::Mismatch,
+                    Some(CompareMismatch::Verdict),
+                    Some(format!(
+                        "tier-0 and compiled engines disagreed on verdict: tier0={:?}, compiled={:?}",
+                        t0.key, comp.key
+                    )),
+                )
+            } else if t0.full_counts && t0.counts != comp.counts {
+                (
+                    CompareStatus::Mismatch,
+                    Some(CompareMismatch::Counts),
+                    Some(format!(
+                        "tier-0 and compiled engines disagreed on counts: tier0={:?}, compiled={:?}",
+                        t0.counts, comp.counts
+                    )),
+                )
+            } else if t0.postconditions != comp.postconditions {
+                (
+                    CompareStatus::Mismatch,
+                    Some(CompareMismatch::Postcondition),
+                    Some("tier-0 and compiled engines disagreed on postcondition outcomes".into()),
+                )
+            } else {
+                (CompareStatus::Agreed, None, None)
+            }
+        }
+        (Some(t0), None) => {
+            let detail = compiled.detail.as_deref().unwrap_or("no compiled answer");
+            (
+                CompareStatus::Mismatch,
+                Some(CompareMismatch::CompiledUnanswered),
+                Some(format!(
+                    "tier-0 answered ({}) while compiled engine did not ({:?}: {detail})",
+                    t0.tag, compiled.outcome
+                )),
+            )
+        }
+        (None, Some(comp)) => {
+            let detail = tier0.detail.as_deref().unwrap_or("no tier-0 answer");
+            let kind = match tier0.outcome {
+                Tier0CompareOutcome::Dispute => CompareMismatch::Dispute,
+                Tier0CompareOutcome::SourcesChanged => CompareMismatch::SourcesChanged,
+                Tier0CompareOutcome::Answered
+                | Tier0CompareOutcome::EffectsBlocked
+                | Tier0CompareOutcome::Limit
+                | Tier0CompareOutcome::Unsupported
+                | Tier0CompareOutcome::Fault
+                | Tier0CompareOutcome::Stopped => CompareMismatch::Tier0Unanswered,
+            };
+            (
+                CompareStatus::Mismatch,
+                Some(kind),
+                Some(format!(
+                    "compiled engine answered ({}) while tier-0 did not ({:?}: {detail})",
+                    comp.tag, tier0.outcome
+                )),
+            )
+        }
+        (None, None) => (CompareStatus::BothStopped, None, None),
+    };
+    (
+        CompareReport {
+            status,
+            mismatch,
+            tier0: tier0_side,
+            compiled: compiled_side,
+        },
+        message,
+    )
 }
 
 /// The check's result where tier 0 decided it
@@ -657,15 +1297,39 @@ mod tests {
     use warpspec_interp::Options;
 
     use super::*;
+    use crate::dispatch::Engine;
     use crate::dispatch::plan::test_support::may_interpret;
-    use crate::request::CudaBackend;
+    use crate::request::settings::{Setting, Settings, read_race_policy, tests::env};
+    use crate::request::{Cuda, CudaBackend};
 
-    fn plan(backend: Backend, vars: &[(&str, &str)]) -> Option<Plan> {
-        Plan::of(backend, &|key| {
-            vars.iter()
-                .find(|(k, _)| *k == key)
-                .map(|(_, v)| OsString::from(v))
-        })
+    /// The policy of a plain breadth-first check on `backend` under `vars`, and the backend it
+    /// leaves
+    fn resolved(
+        backend: Backend,
+        vars: &[(Setting, &str)],
+    ) -> Result<(Backend, RacePolicy), String> {
+        let env = env(vars);
+        RacePolicy::resolve(
+            &Asked {
+                backend,
+                mode: &crate::request::Mode::Bfs,
+                storage: &crate::request::Storage {
+                    table: crate::request::Table::Growing,
+                    spill: None,
+                    live_spill_ram: Default::default(),
+                },
+                compile: &warpspec_gen::pipeline::CompileOptions::default(),
+                features: &crate::request::Features::default(),
+                dumps: &crate::request::dumps::Dumps::default(),
+            },
+            read_race_policy(&env).map_err(|e| e.to_string())?,
+            Settings::read(&env).tier0,
+        )
+    }
+
+    fn plan(backend: Backend, vars: &[(Setting, &str)]) -> Option<Plan> {
+        let (_, policy) = resolved(backend, vars).expect("valid policy");
+        Plan::of(policy, Settings::read(&env(vars)).tier0)
     }
 
     #[test]
@@ -677,14 +1341,17 @@ mod tests {
         assert_eq!(plan(Backend::Cpu(Cpu::Auto), &[]), racing);
         let automatic = Backend::Automatic {
             cpu: Cpu::Auto,
-            cuda: Some(CudaBackend::Ptx),
+            cuda: Cuda {
+                compiler: Some(CudaBackend::Ptx),
+                ..Cuda::default()
+            },
         };
         assert_eq!(plan(automatic, &[]), racing);
         assert_eq!(
             plan(
                 Backend::Automatic {
                     cpu: Cpu::Auto,
-                    cuda: None,
+                    cuda: Cuda::default(),
                 },
                 &[]
             ),
@@ -694,17 +1361,31 @@ mod tests {
             assert_eq!(plan(Backend::Cpu(explicit), &[]), None);
             let automatic = Backend::Automatic {
                 cpu: explicit,
-                cuda: None,
+                cuda: Cuda::default(),
             };
             assert_eq!(plan(automatic, &[]), None);
         }
-        assert_eq!(plan(Backend::Gpu { cuda: None }, &[]), None);
+        assert_eq!(
+            plan(
+                Backend::Gpu {
+                    cuda: Cuda::default()
+                },
+                &[]
+            ),
+            None
+        );
         for off in ["off", "0", "FALSE", " no "] {
-            assert_eq!(plan(Backend::Cpu(Cpu::Auto), &[(ENV, off)]), None);
-            assert_eq!(plan(automatic, &[(ENV, off)]), None);
+            assert_eq!(
+                plan(Backend::Cpu(Cpu::Auto), &[(Setting::Tier0, off)]),
+                None
+            );
+            assert_eq!(plan(automatic, &[(Setting::Tier0, off)]), None);
         }
-        assert_eq!(plan(Backend::Cpu(Cpu::Auto), &[(ENV, "on")]), racing);
-        assert_eq!(plan(automatic, &[(ENV, "on")]), racing);
+        assert_eq!(
+            plan(Backend::Cpu(Cpu::Auto), &[(Setting::Tier0, "on")]),
+            racing
+        );
+        assert_eq!(plan(automatic, &[(Setting::Tier0, "on")]), racing);
     }
 
     #[test]
@@ -720,48 +1401,53 @@ mod tests {
             Backend::Cpu(Cpu::Auto),
             Backend::Automatic {
                 cpu: Cpu::Auto,
-                cuda: None,
+                cuda: Cuda::default(),
             },
         ] {
             assert_eq!(
-                plan(backend, &[(ENV_MAX_STATES, "0")]),
+                plan(backend, &[(Setting::Tier0MaxStates, "0")]),
                 Some(bounded(0, MAX_MS))
             );
             assert_eq!(
-                plan(backend, &[(ENV_MAX_MS, "900")]),
+                plan(backend, &[(Setting::Tier0MaxMs, "900")]),
                 Some(bounded(MAX_STATES, 900))
             );
             assert_eq!(
-                plan(backend, &[(ENV_MAX_STATES, "1"), (ENV_RACE, "on")]),
+                plan(
+                    backend,
+                    &[(Setting::Tier0MaxStates, "1"), (Setting::Tier0Race, "on")]
+                ),
                 Some(Plan {
                     head_start: Duration::from_millis(MAX_MS),
                     reach: Reach::Race,
                 })
             );
             assert_eq!(
-                plan(backend, &[(ENV_RACE, "off")]),
+                plan(backend, &[(Setting::Tier0Race, "off")]),
                 Some(bounded(MAX_STATES, MAX_MS))
             );
         }
     }
 
     #[test]
-    fn compile_ceiling_is_opt_in_and_honors_disable_values() {
-        let ceiling = |raw: Option<&str>| {
-            compile_ceiling(&|key| {
-                (key == ENV_COMPILE_MAX_MS)
-                    .then_some(raw)
-                    .flatten()
-                    .map(OsString::from)
-            })
+    fn a_comparison_without_a_probe_is_a_fault() {
+        let effects = CheckEffects::new().unwrap();
+        let mut race = Race::without_probe(&effects);
+        let answer = || {
+            Ok(Completion::declined(
+                "the compiled engine's own answer".into(),
+            ))
         };
-        assert_eq!(ceiling(None), None);
-        assert_eq!(ceiling(Some("   ")), None);
-        assert_eq!(ceiling(Some("2500")), Some(Duration::from_millis(2500)));
-        assert_eq!(ceiling(Some("not-a-number")), None);
-        for off in ["0", "off", "OFF", "none", "false", "no", "unlimited", " 0 "] {
-            assert_eq!(ceiling(Some(off)), None, "{off:?}");
-        }
+        let mut output = report::Output::default();
+        assert!(matches!(
+            race.finish_compare(answer(), &mut output),
+            Ok(Completion::Declined(_))
+        ));
+        race.policy = RacePolicy::CompareBoth;
+        assert!(matches!(
+            race.finish_compare(answer(), &mut output),
+            Err(Stop::Fault(why)) if why.contains("no tier-0 probe")
+        ));
     }
 
     #[test]
@@ -1065,8 +1751,18 @@ mod tests {
         spec: &std::path::Path,
         cfg: &std::path::Path,
     ) -> (Race, mpsc::SyncSender<Result<Probe, ProbeFailure>>) {
+        race_with_channel_policy(RacePolicy::FirstWins, effects, spec, cfg)
+    }
+
+    fn race_with_channel_policy(
+        policy: RacePolicy,
+        effects: &Arc<CheckEffects>,
+        spec: &std::path::Path,
+        cfg: &std::path::Path,
+    ) -> (Race, mpsc::SyncSender<Result<Probe, ProbeFailure>>) {
         let (tx, answer) = mpsc::sync_channel(1);
         let starting = Starting {
+            policy,
             effects: Arc::clone(effects),
             probe: Some(Box::new(Running {
                 cancel: Cancel::default(),
@@ -1074,6 +1770,7 @@ mod tests {
                 head_start: Duration::from_millis(MAX_MS),
                 answer,
             })),
+            ceiling: None,
         };
         (
             starting.beside(&loaded(spec, cfg), Some(may_interpret())),
@@ -1460,5 +2157,384 @@ mod tests {
             DeadlineOutcome::FallbackToInterp(_)
         ));
         assert!(!race2.is_running());
+    }
+
+    #[test]
+    fn race_policy_parses_all_modes_and_rejects_invalid_values() {
+        let read = |raw: &str| {
+            read_race_policy(&env(&[(Setting::Tier0Policy, raw)])).map_err(|e| e.to_string())
+        };
+        assert_eq!(read_race_policy(&env(&[])), Ok(None));
+        assert_eq!(read("   "), Ok(None));
+        for (raw, expected) in [
+            ("first-wins", RacePolicy::FirstWins),
+            (" FIRST-WINS ", RacePolicy::FirstWins),
+            ("tier0-only", RacePolicy::Named(RaceEngine::Tier0)),
+            ("compiled-only", RacePolicy::Named(RaceEngine::Compiled)),
+            ("compare-both", RacePolicy::CompareBoth),
+            ("Compare-Both", RacePolicy::CompareBoth),
+        ] {
+            assert_eq!(read(raw), Ok(Some(expected)), "{raw:?}");
+            // exhaustive check over all 3 policy variants with no wildcard arm
+            let wire = match expected {
+                RacePolicy::FirstWins => "first_wins",
+                RacePolicy::Named(RaceEngine::Tier0) => "tier0_only",
+                RacePolicy::Named(RaceEngine::Compiled) => "compiled_only",
+                RacePolicy::CompareBoth => "compare_both",
+            };
+            assert_eq!(expected.as_wire(), wire);
+        }
+        for invalid in [
+            "both",
+            "compare_both",
+            "first",
+            "off",
+            "on",
+            "race",
+            "tier0",
+            "compiled",
+        ] {
+            let err = read(invalid).expect_err("invalid policy must fail");
+            assert!(err.contains(ENV_POLICY), "{invalid}: {err}");
+        }
+    }
+
+    #[test]
+    fn race_policy_resolution_covers_all_variants_and_rejects_conflicts() {
+        let resolve = |backend: Backend, vars: &[(Setting, &str)]| {
+            resolved(backend, vars).map(|(_, policy)| policy)
+        };
+        let auto_cpu = Backend::Cpu(Cpu::Auto);
+        assert_eq!(resolve(auto_cpu, &[]), Ok(RacePolicy::FirstWins));
+        assert_eq!(
+            resolve(auto_cpu, &[(Setting::Tier0, "off")]),
+            Ok(RacePolicy::Named(RaceEngine::Compiled))
+        );
+        assert_eq!(
+            resolve(auto_cpu, &[(Setting::Tier0Policy, "first-wins")]),
+            Ok(RacePolicy::FirstWins)
+        );
+        assert_eq!(
+            resolve(auto_cpu, &[(Setting::Tier0Policy, "tier0-only")]),
+            Ok(RacePolicy::Named(RaceEngine::Tier0))
+        );
+        assert_eq!(
+            resolve(auto_cpu, &[(Setting::Tier0Policy, "compiled-only")]),
+            Ok(RacePolicy::Named(RaceEngine::Compiled))
+        );
+        assert_eq!(
+            resolve(auto_cpu, &[(Setting::Tier0Policy, "compare-both")]),
+            Ok(RacePolicy::CompareBoth)
+        );
+        // an explicit policy overrides legacy WARPSPEC_TIER0=off
+        assert_eq!(
+            resolve(
+                auto_cpu,
+                &[
+                    (Setting::Tier0, "off"),
+                    (Setting::Tier0Policy, "compare-both")
+                ]
+            ),
+            Ok(RacePolicy::CompareBoth)
+        );
+        assert_eq!(
+            resolve(
+                auto_cpu,
+                &[
+                    (Setting::Tier0, "off"),
+                    (Setting::Tier0Policy, "first-wins")
+                ]
+            ),
+            Ok(RacePolicy::FirstWins)
+        );
+        // explicit compiled backends map to Named(Compiled) unless compare-both is requested
+        assert_eq!(
+            resolve(Backend::Cpu(Cpu::Jit), &[]),
+            Ok(RacePolicy::Named(RaceEngine::Compiled))
+        );
+        assert_eq!(
+            resolve(
+                Backend::Cpu(Cpu::Jit),
+                &[(Setting::Tier0Policy, "compare-both")]
+            ),
+            Ok(RacePolicy::CompareBoth)
+        );
+        assert_eq!(
+            resolve(Backend::Cpu(Cpu::Interp), &[]),
+            Ok(RacePolicy::Named(RaceEngine::Tier0))
+        );
+        assert_eq!(
+            resolve(
+                Backend::Cpu(Cpu::Interp),
+                &[(Setting::Tier0Policy, "tier0-only")]
+            ),
+            Ok(RacePolicy::Named(RaceEngine::Tier0))
+        );
+        // conflicting backend and explicit policy are rejected
+        assert!(
+            resolve(
+                Backend::Cpu(Cpu::Interp),
+                &[(Setting::Tier0Policy, "compare-both")]
+            )
+            .is_err()
+        );
+        assert!(
+            resolve(
+                Backend::Cpu(Cpu::Interp),
+                &[(Setting::Tier0Policy, "compiled-only")]
+            )
+            .is_err()
+        );
+        assert!(
+            resolve(
+                Backend::Cpu(Cpu::Jit),
+                &[(Setting::Tier0Policy, "tier0-only")]
+            )
+            .is_err()
+        );
+        assert!(
+            resolve(
+                Backend::Gpu {
+                    cuda: Cuda::default()
+                },
+                &[(Setting::Tier0Policy, "tier0-only")]
+            )
+            .is_err()
+        );
+        // naming tier 0 leaves no other engine for a later route to choose
+        for (automatic, interpreter) in [
+            (auto_cpu, Backend::Cpu(Cpu::Interp)),
+            (
+                Backend::Automatic {
+                    cpu: Cpu::Auto,
+                    cuda: Cuda::default(),
+                },
+                Backend::Automatic {
+                    cpu: Cpu::Interp,
+                    cuda: Cuda::default(),
+                },
+            ),
+        ] {
+            let named = |policy: &'static str| {
+                resolved(automatic, &[(Setting::Tier0Policy, policy)]).map(|(backend, _)| backend)
+            };
+            assert_eq!(named("tier0-only"), Ok(interpreter));
+            assert_eq!(named("first-wins"), Ok(automatic));
+            assert_eq!(named("compiled-only"), Ok(automatic));
+            assert_eq!(named("compare-both"), Ok(automatic));
+        }
+        // Plan::of handles all 3 policy variants cleanly
+        for policy in [
+            RacePolicy::FirstWins,
+            RacePolicy::Named(RaceEngine::Tier0),
+            RacePolicy::Named(RaceEngine::Compiled),
+            RacePolicy::CompareBoth,
+        ] {
+            let p = Plan::of(policy, Tier0::default());
+            match policy {
+                RacePolicy::FirstWins => assert_eq!(
+                    p,
+                    Some(Plan {
+                        head_start: Duration::from_millis(MAX_MS),
+                        reach: Reach::Race,
+                    })
+                ),
+                RacePolicy::Named(RaceEngine::Tier0 | RaceEngine::Compiled) => {
+                    assert_eq!(p, None)
+                }
+                RacePolicy::CompareBoth => assert_eq!(
+                    p,
+                    Some(Plan {
+                        head_start: Duration::ZERO,
+                        reach: Reach::Race,
+                    })
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn compare_both_does_not_cancel_probe_or_halt_compilation_early() {
+        let dir = tempfile::tempdir().unwrap();
+        let (spec, cfg) = write_simple_spec(
+            dir.path(),
+            "---- MODULE M ----\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n",
+        );
+        let effects = CheckEffects::new().unwrap();
+        let (mut race, tx) =
+            race_with_channel_policy(RacePolicy::CompareBoth, &effects, &spec, &cfg);
+        let mut output = test_output(&spec);
+        let probe = Probe::run(effects.probe_ledger(), &spec, &cfg, probe_config())
+            .expect("effect-free probe answer");
+        tx.send(Ok(probe)).unwrap();
+
+        assert!(race.is_comparing());
+        assert!(race.is_running());
+
+        // even with a finished probe ready on the channel, CompareBoth must not adopt early or
+        // halt compilation
+        {
+            let watch = CompileWatch::new(&mut race, &mut output);
+            assert_eq!(watch.poll(), ControlFlow::Continue(()));
+            assert!(watch.into_settled().is_none());
+        }
+        assert!(race.look(&mut output).is_none());
+        assert!(race.cold(&mut output).is_none());
+        assert!(race.before_search(&mut output).is_none());
+        race.promote(&mut output);
+        race.give_up_for_warm_cache();
+        assert!(race.is_running());
+        assert!(race.is_comparing());
+        // effect gate stays unclaimed because probe was never adopted
+        assert!(effects.is_unclaimed());
+
+        // finish_compare reconciles both completed engines and accepts the matching compiled answer
+        let compiled_report = run_interp_report(&spec, &cfg);
+        let compiled = Ok(Completion::finished(compiled_report));
+        output.start(Path::Compiled(Engine::Jit));
+        let final_out = race.finish_compare(compiled, &mut output);
+        assert!(final_out.is_ok());
+        assert!(!race.is_running());
+        assert!(effects.is_unclaimed());
+    }
+
+    fn run_interp_report(
+        spec: &std::path::Path,
+        cfg: &std::path::Path,
+    ) -> warpspec_interp::FinalReport {
+        let effects = CheckEffects::new().unwrap();
+        let config = RunConfig {
+            grant: effects.grant(),
+            limits: Limits::default(),
+            options: Options::default(),
+        };
+        warpspec_interp::startup(spec, cfg, config, |out| {
+            let warpspec_interp::StartupOutcome::Ready(ready) = out else {
+                panic!("expected ready search");
+            };
+            let (run, exit) = ready.search()?;
+            run.finish(exit)
+        })
+        .expect("interp run")
+    }
+
+    #[test]
+    fn compare_both_catches_verdict_counts_and_unanswered_mismatches() {
+        let dir = tempfile::tempdir().unwrap();
+        let (spec, cfg) = write_simple_spec(
+            dir.path(),
+            "---- MODULE M ----\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n",
+        );
+        let sources = loaded(&spec, &cfg);
+
+        // 1. Verdict mismatch: tier-0 Passed vs compiled Violated
+        let effects = CheckEffects::new().unwrap();
+        let probe = Probe::run(effects.probe_ledger(), &spec, &cfg, probe_config()).unwrap();
+        let mut wrong_verdict = run_interp_report(&spec, &cfg);
+        wrong_verdict.report.verdict = warpspec_interp::Verdict::Violated {
+            invariant: "Inv".into(),
+        };
+        let (mut race, tx) =
+            race_with_channel_policy(RacePolicy::CompareBoth, &effects, &spec, &cfg);
+        let mut output = test_output(&spec);
+        tx.send(Ok(probe)).unwrap();
+        output.start(Path::Compiled(Engine::Jit));
+        let err = race
+            .finish_compare(Ok(Completion::finished(wrong_verdict)), &mut output)
+            .err()
+            .expect("verdict mismatch must fail");
+        assert!(matches!(err, Stop::Fault(_)), "{err:?}");
+        let tier0_json = report::test_support::tier0_json(&output, true).expect("compare metadata");
+        assert_eq!(tier0_json["policy"], "compare_both");
+        assert_eq!(tier0_json["compare"]["status"], "mismatch");
+        assert_eq!(tier0_json["compare"]["mismatch"], "verdict");
+        assert!(tier0_json["compare"]["tier0"].get("verdict").is_none());
+        assert!(tier0_json["compare"]["tier0"].get("counts").is_none());
+
+        // 2. Counts mismatch: both Passed, different distinct count
+        let effects = CheckEffects::new().unwrap();
+        let probe = Probe::run(effects.probe_ledger(), &spec, &cfg, probe_config()).unwrap();
+        let mut wrong_counts = run_interp_report(&spec, &cfg);
+        wrong_counts.report.stats.distinct = 99;
+        let (mut race, tx) =
+            race_with_channel_policy(RacePolicy::CompareBoth, &effects, &spec, &cfg);
+        let mut output = test_output(&spec);
+        tx.send(Ok(probe)).unwrap();
+        output.start(Path::Compiled(Engine::Jit));
+        let err = race
+            .finish_compare(Ok(Completion::finished(wrong_counts)), &mut output)
+            .err()
+            .expect("counts mismatch must fail");
+        assert!(matches!(err, Stop::Fault(_)), "{err:?}");
+        let tier0_json = report::test_support::tier0_json(&output, true).expect("compare metadata");
+        assert_eq!(tier0_json["compare"]["status"], "mismatch");
+        assert_eq!(tier0_json["compare"]["mismatch"], "counts");
+
+        // 3. Compiled declined while tier-0 answered -> mismatch, never masked
+        let effects = CheckEffects::new().unwrap();
+        let probe = Probe::run(effects.probe_ledger(), &spec, &cfg, probe_config()).unwrap();
+        let (mut race, tx) =
+            race_with_channel_policy(RacePolicy::CompareBoth, &effects, &spec, &cfg);
+        let mut output = test_output(&spec);
+        tx.send(Ok(probe)).unwrap();
+        let err = race
+            .finish_compare(
+                Ok(Completion::declined("unsupported construct".into())),
+                &mut output,
+            )
+            .err()
+            .expect("compiled decline while tier-0 answered must fail");
+        assert!(matches!(err, Stop::Fault(_)), "{err:?}");
+        let tier0_json = report::test_support::tier0_json(&output, true).expect("compare metadata");
+        assert_eq!(tier0_json["compare"]["status"], "mismatch");
+        assert_eq!(tier0_json["compare"]["mismatch"], "compiled_unanswered");
+        assert_eq!(tier0_json["compare"]["tier0"]["outcome"], "answered");
+        assert_eq!(tier0_json["compare"]["compiled"]["outcome"], "declined");
+
+        // 4. Tier-0 dispute while compiled answered -> mismatch
+        let effects = CheckEffects::new().unwrap();
+        let (mut race, tx) =
+            race_with_channel_policy(RacePolicy::CompareBoth, &effects, &spec, &cfg);
+        let mut output = test_output(&spec);
+        tx.send(Err(ProbeFailure::Stopped {
+            stop: Stop::MaybeEval("disputed eval".into()),
+            sources: Some(Arc::clone(&sources)),
+        }))
+        .unwrap();
+        output.start(Path::Compiled(Engine::Jit));
+        let err = race
+            .finish_compare(
+                Ok(Completion::finished(run_interp_report(&spec, &cfg))),
+                &mut output,
+            )
+            .err()
+            .expect("tier-0 dispute while compiled answered must fail");
+        assert!(matches!(err, Stop::Fault(_)), "{err:?}");
+        let tier0_json = report::test_support::tier0_json(&output, true).expect("compare metadata");
+        assert_eq!(tier0_json["compare"]["status"], "mismatch");
+        assert_eq!(tier0_json["compare"]["mismatch"], "dispute");
+        assert_eq!(tier0_json["compare"]["tier0"]["outcome"], "dispute");
+        assert_eq!(tier0_json["compare"]["compiled"]["outcome"], "answered");
+
+        // 5. Both stopped -> returns compiled stop with BothStopped metadata
+        let effects = CheckEffects::new().unwrap();
+        let (mut race, tx) =
+            race_with_channel_policy(RacePolicy::CompareBoth, &effects, &spec, &cfg);
+        let mut output = test_output(&spec);
+        tx.send(Err(ProbeFailure::Stopped {
+            stop: Stop::Unsupported("not supported".into()),
+            sources: Some(sources),
+        }))
+        .unwrap();
+        let res = race.finish_compare(
+            Ok(Completion::declined("compiled unsupported".into())),
+            &mut output,
+        );
+        assert!(matches!(res, Ok(Completion::Declined(_))));
+        let tier0_json = report::test_support::tier0_json(&output, true).expect("compare metadata");
+        assert_eq!(tier0_json["compare"]["status"], "both_stopped");
+        assert!(tier0_json["compare"]["mismatch"].is_null());
+        assert_eq!(tier0_json["compare"]["tier0"]["outcome"], "unsupported");
+        assert_eq!(tier0_json["compare"]["compiled"]["outcome"], "declined");
     }
 }

@@ -8,15 +8,13 @@ use warpspec_sema::startup::CompilerInput;
 
 use super::super::control::{ControlledError, Polling};
 use super::super::core_ir::{CoreProgram, invariant_needs_runtime};
-use super::super::types::{DeclineReason, LayoutPlan};
+use super::super::types::{DeclineReason, DeclineRule, LayoutPlan};
 use super::entry::invariants_fn;
 use super::rep::Universes;
 use super::state::Field;
 use super::stop::{LR, LowerError, Stop, bug, carry};
 use super::walk::{Ctx, Lowering, PRUNED_PROPERTIES, Role, ViewKey, ViewShape};
-use super::{
-    U32, arena, check_arena_sink, init, intern_spec, live, symmetry, unsupported, words_ty,
-};
+use super::{U32, arena, check_arena_sink, init, intern_spec, live, symmetry, words_ty};
 
 /// The VIEW's key: the value of the program's VIEW in the one packed field the layout's view
 /// schema gives it, or none without a VIEW
@@ -32,7 +30,9 @@ pub(in crate::pipeline) fn view_key<'m>(
         return match (&program.view, &layout.view, &input.plan.view) {
             (None, None, None) => Ok(None),
             (Some(body), None, Some(_)) => Ok(Some(ViewKey { body, shape: None })),
-            _ => Err(unsupported("a VIEW the program and the layout do not both give").into()),
+            _ => Err(DeclineRule::IncompatibleRegisterForm
+                .with_detail("a VIEW the program and the layout do not both give")
+                .into()),
         };
     };
     let [v] = schema.vars.as_slice() else {
@@ -69,14 +69,13 @@ pub(in crate::pipeline) fn view_key<'m>(
 pub(in crate::pipeline) fn initial_views(
     budget: &mut NodeBudget,
     l: &Lowering<'_>,
-    input: &CompilerInput<'_>,
     init: &mut init::InitStates,
     words: u64,
 ) -> Result<(), ControlledError> {
     let mut out = ModuleBuilder::with_budget(*budget);
     l.declare(&mut out)?;
-    if let Some(group) = l.symmetry {
-        symmetry::canon(&mut out, l, group, words)?;
+    if let (Some(group), Some(mode)) = (l.symmetry, l.symmetry_mode) {
+        symmetry::canon(&mut out, l, group, mode, words)?;
     }
     carry(|k| {
         out.func("view_fault", U32, false, |f| {
@@ -91,7 +90,7 @@ pub(in crate::pipeline) fn initial_views(
     *budget = out.budget();
     let m = out.finish().map_err(Stop::from)?;
     let it = Interp::new(&m).map_err(|e| ran("the VIEW check", e))?;
-    let mut sink = intern_spec(l, input)?.map(|spec| arena::ArenaSink::new(&spec));
+    let mut sink = intern_spec(l)?.map(|spec| arena::ArenaSink::new(&spec));
     for (i, s) in init.words.chunks_exact(words as usize).enumerate() {
         let code = it
             .call(
@@ -114,7 +113,7 @@ pub(in crate::pipeline) fn initial_views(
                         Some(trap) => format!("initial VIEW stopped: {trap}"),
                         None => "an unclassified initial VIEW failure".into(),
                     };
-                    return Err(unsupported(why).into());
+                    return Err(DeclineRule::InitViewTrap.with_detail(why).into());
                 }
             };
             let at = init.at[i];
@@ -176,7 +175,6 @@ pub(in crate::pipeline) struct FailingInit {
 pub(in crate::pipeline) fn initial_pruned(
     budget: &mut NodeBudget,
     l: &Lowering<'_>,
-    input: &CompilerInput<'_>,
     program: &CoreProgram,
     init: &init::InitStates,
     words: u64,
@@ -200,7 +198,7 @@ pub(in crate::pipeline) fn initial_pruned(
     *budget = out.budget();
     let m = out.finish().map_err(Stop::from)?;
     let it = Interp::new(&m).map_err(|e| ran("the initial checks", e))?;
-    let mut sink = intern_spec(l, input)?.map(|spec| arena::ArenaSink::new(&spec));
+    let mut sink = intern_spec(l)?.map(|spec| arena::ArenaSink::new(&spec));
     let mut failing = Vec::new();
     for (j, p) in init.pruned.iter().enumerate() {
         let Some(s) = &p.words else {
@@ -252,14 +250,15 @@ pub(in crate::pipeline) fn initial_evidence(
     use warpspec_lir::ir::InitStop;
 
     let gpu = input.request.target().is_gpu();
-    if meta.view || !gpu {
-        for p in &init.pruned {
-            let state = p
-                .words
-                .clone()
-                .ok_or_else(|| unsupported("a pruned initial row outside the model's layout"))?;
-            meta.unkeyed_init
-                .push(UnkeyedInit::Pruned { at: p.at, state });
+    for p in &init.pruned {
+        match &p.words {
+            Some(state) => meta.unkeyed_init.push(UnkeyedInit::Pruned {
+                at: p.at,
+                state: state.clone(),
+            }),
+            // a GPU search reads a pruned state only to name a failure, which it then declines
+            None if gpu && !meta.view => {}
+            None => return Err(DeclineRule::PrunedInitOutsideLayout.into_reason().into()),
         }
     }
     meta.init_stop =
@@ -282,11 +281,12 @@ pub(in crate::pipeline) fn initial_evidence(
                 let Some(raised) = f.fault.raised().filter(|&r| {
                     !gpu && init.generated != 0 && r != warpspec_abi::RaisedKind::Unknown
                 }) else {
-                    return Err(unsupported(format!(
-                        "an Init that stops with an error ({:?} at {}) after {} initial states",
-                        f.fault, f.label, f.after
-                    ))
-                    .into());
+                    return Err(DeclineRule::InitPartialFault
+                        .with_detail(format!(
+                            "an Init that stops with an error ({:?} at {}) after {} initial states",
+                            f.fault, f.label, f.after
+                        ))
+                        .into());
                 };
                 let candidate = matches!(f.stage, init::InitStage::Constraint { .. });
                 if u64::from(f.after) + u64::from(candidate) != init.generated {
@@ -305,11 +305,15 @@ pub(in crate::pipeline) fn initial_evidence(
                             return bug("initial constraint outside the active checks");
                         };
                         let Some(name) = predicate.name else {
-                            return Err(unsupported("a raising initial _POSSIBLE tracker").into());
+                            return Err(DeclineRule::InitPartialFault
+                                .with_detail("a raising initial _POSSIBLE tracker")
+                                .into());
                         };
                         let which = Check {
-                            index: u32::try_from(*index)
-                                .map_err(|_| unsupported("too many initial constraints"))?,
+                            index: u32::try_from(*index).map_err(|_| {
+                                DeclineRule::LoweringCapacityLimit
+                                    .with_detail("too many initial constraints")
+                            })?,
                             name: name
                                 .to_owned()
                                 .try_into()

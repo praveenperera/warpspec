@@ -50,9 +50,11 @@ pub(crate) mod sorts;
 mod steps;
 mod stored;
 mod undo;
+mod unlisted;
 mod value;
 mod varying;
 
+use crate::pipeline::DeclineRule;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
@@ -211,6 +213,8 @@ struct Assignment<'a> {
 enum Binding<'a> {
     Stored,
     Witness(Rc<WitnessValue<'a>>),
+    /// The value holds a set TLC cannot list, so the assignment's own stands for nothing
+    Unlisted(unlisted::Unlisted),
 }
 
 impl<'a> Binding<'a> {
@@ -231,11 +235,22 @@ impl<'a> St<'a> {
             Mode::Edge => Mode::Post,
             Mode::Init => Mode::InitPrime,
             Mode::Primed | Mode::WitnessPrime | Mode::InitPrime | Mode::Post => {
-                return unsupported("a doubly primed expression");
+                return unsupported(
+                    DeclineRule::UnsupportedActionEntry,
+                    "a doubly primed expression",
+                );
             }
-            Mode::Candidate => return unsupported("a primed expression in a CONSTRAINT"),
+            Mode::Candidate => {
+                return unsupported(
+                    DeclineRule::UnsupportedActionEntry,
+                    "a primed expression in a CONSTRAINT",
+                );
+            }
             Mode::State | Mode::View | Mode::Atom => {
-                return unsupported("a primed expression outside an action");
+                return unsupported(
+                    DeclineRule::UnsupportedActionEntry,
+                    "a primed expression outside an action",
+                );
             }
         };
         Ok(St {
@@ -254,7 +269,7 @@ impl analysis::WitnessForms for St<'_> {
     fn assigned_form(&self, v: VarId) -> Option<analysis::ValueForm> {
         match &self.primed.get(v.index())?.as_ref()?.facts {
             Binding::Witness(w) => Some(w.form),
-            Binding::Stored => None,
+            Binding::Stored | Binding::Unlisted(_) => None,
         }
     }
 }
@@ -272,13 +287,25 @@ enum UnionOrder {
 }
 
 impl Assignment<'_> {
-    fn observe(&self) -> &CoreVal {
-        if let Binding::Witness(w) = &self.facts
-            && let Some(union) = &w.union
-        {
-            union.order.set(UnionOrder::Observed);
+    /// Whether the value is one TLC cannot list
+    fn unlisted(&self) -> bool {
+        matches!(self.facts, Binding::Unlisted(_))
+    }
+
+    /// The value, where it can be read
+    fn observe(&self) -> R<&CoreVal> {
+        match &self.facts {
+            Binding::Witness(w) => {
+                if let Some(union) = &w.union {
+                    union.order.set(UnionOrder::Observed);
+                }
+            }
+            Binding::Stored => {}
+            Binding::Unlisted(_) => {
+                return unsupported(DeclineRule::LazyValue, "a read of a set TLC cannot list");
+            }
         }
-        &self.value
+        Ok(&self.value)
     }
 }
 
@@ -348,6 +375,8 @@ pub(crate) struct Spec<'a> {
     changing: bool,
     /// Whether the walk is inside an operator a module's Java called ([`Self::callback`])
     in_method: bool,
+    /// Whether the search may generate a state. Without one, nothing evaluates Next or a check
+    reaches_states: bool,
     /// How many conditions known only at run time guard the current point
     guards: u32,
     order: OperandOrder,
@@ -435,6 +464,7 @@ impl<'a> Spec<'a> {
             branching: HashSet::new(),
             changing: false,
             in_method: false,
+            reaches_states: true,
             loops: 0,
             depth: 0,
             unlisted: false,
@@ -499,8 +529,13 @@ impl<'a> Spec<'a> {
 
     /// All form queries read the same witness bindings, including queries in membership
     fn form_scope<'s>(&'s self, st: &'s St<'_>) -> analysis::FormScope<'s> {
-        let scope = analysis::FormScope::new(&self.facts.forms, &self.facts.recursion, self.target)
-            .fingerprinted(self.reads_fingerprinted(st.mode));
+        let scope = analysis::FormScope::new(
+            &self.facts.forms,
+            &self.facts.recursion,
+            self.facts.held_functions.kept(),
+            self.target,
+        )
+        .fingerprinted(self.reads_fingerprinted(st.mode));
         match st.mode {
             Mode::WitnessPrime => scope.primed(st),
             Mode::Witness => scope.witness(st),
@@ -577,7 +612,7 @@ impl<'a> Spec<'a> {
         if matches!(result, Ok(_) | Err(Halt::Fails(_))) && self.b.sites()[first..].iter().any(|site| {
             matches!(site.cause, SiteCause::Trap { reason, .. } if order_sensitive(reason))
         }) {
-            result = unsupported("a Java operand with an unresolved evaluation order");
+            result = unsupported(DeclineRule::UnprovenOperation, "a Java operand with an unresolved evaluation order");
         }
         result.map_err(|halt| match halt {
             Halt::Decline(decline) if decline.needs_order() => {

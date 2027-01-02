@@ -1,5 +1,7 @@
 #![cfg(unix)]
 //! Failed tools, unsupported startup operations and genuine specification errors
+#[path = "support/harness.rs"]
+mod harness;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::{fs, process::Command};
@@ -90,7 +92,7 @@ fn a_failed_runner_build_is_not_a_refusal() {
 
 #[test]
 fn startup_refuses_jvm_crashes_but_keeps_boolean_errors() {
-    for backend in ["auto", "interp", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["auto", "interp", "jit", "rustc"]) {
         for (source, cfg) in [
             (r"Next == x \/ x' = 1", "INIT Init NEXT Next"),
             (
@@ -207,12 +209,15 @@ P == <>[](x = 2)
 #[test]
 fn merged_view_predicates_cannot_prove_or_disprove_a_property() {
     for name in ["ViewAtomsBranch", "ViewPass"] {
-        for backend in [
-            &[][..],
-            &["--cpu-backend", "interp"],
-            &["--cpu-backend", "jit"],
-            &["--cpu-backend", "rustc"],
-        ] {
+        for backend in crate::harness::active_rows(
+            [
+                &[][..],
+                &["--cpu-backend", "interp"],
+                &["--cpu-backend", "jit"],
+                &["--cpu-backend", "rustc"],
+            ],
+            |flags| crate::harness::selected(flags),
+        ) {
             for mode in [&[][..], &["--no-trace"]] {
                 let cache = tempfile::tempdir().unwrap();
                 let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))

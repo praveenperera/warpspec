@@ -1,5 +1,6 @@
 //! Building, filtering and mapping sets of every form
 
+use crate::pipeline::DeclineRule;
 use warpspec_lir::build::{BlockBuilder, StagedLocal, StagedVal};
 use warpspec_lir::ir::{ArenaFn, Int, Ty};
 use warpspec_value::canon::CanonValue;
@@ -209,9 +210,10 @@ impl<'m> Ctx<'m> {
             Some(SetRep::Bits(_)) => Ok((None, x.cast(Int::U64)?)),
             Some(SetRep::Mask(id)) => match self.u().universe(id).find(b, rep, x, self.u())? {
                 Some((found, at)) => Ok((Some(found), at)),
-                None => self
-                    .l
-                    .no("a set member of another form than its universe's"),
+                None => self.l.no(
+                    DeclineRule::IncompatibleRegisterForm,
+                    "a set member of another form than its universe's",
+                ),
             },
             Some(SetRep::Members(_)) | None => bug("a place in a set without bits"),
         }
@@ -506,7 +508,10 @@ impl<'m> Ctx<'m> {
             SetSource::Flatten(v) => {
                 let r = self.rep_of(v)?;
                 if self.elem_rep(&r)? != *rep {
-                    return self.l.no("a union of sets of another form than its own");
+                    return self.l.no(
+                        DeclineRule::IncompatibleRegisterForm,
+                        "a union of sets of another form than its own",
+                    );
                 }
                 let family = b.let_val("sets", self.operand(v, &r)?)?;
                 self.each_value(b, &r, &family.get(), &|b, set| {

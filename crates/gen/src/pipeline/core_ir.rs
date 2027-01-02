@@ -45,6 +45,7 @@ mod unread;
 mod verify;
 pub(crate) mod visit;
 
+use crate::pipeline::DeclineRule;
 use visit::{Seen, Visit};
 
 use std::collections::HashMap;
@@ -351,6 +352,9 @@ pub enum Judge {
     Prune,
     /// A constraint raised on the candidate, which TLC counted
     Raise(FaultSiteId),
+    /// Every constraint holds, and TLC fails as it lists the candidate's values to fingerprint
+    /// it. The state stands in for one no stored form holds
+    Unlisted(FaultSiteId),
     Do(Vec<Stmt>, Box<Judge>),
     If {
         cond: CoreVal,
@@ -384,9 +388,7 @@ type Temps = HashMap<TempId, CanonValue>;
 type Step = Result<ControlFlow<FaultSiteId>, DeclineReason>;
 
 fn dynamic_init() -> DeclineReason {
-    DeclineReason::UnsupportedFeature {
-        why: "an Init value known only at run time".into(),
-    }
+    DeclineRule::RuntimeOperand.with_detail("an Init value known only at run time")
 }
 
 fn value(p: &Temps, v: &CoreVal) -> Result<CanonValue, DeclineReason> {
@@ -398,9 +400,7 @@ fn value(p: &Temps, v: &CoreVal) -> Result<CanonValue, DeclineReason> {
 
 fn truth(p: &Temps, v: &CoreVal) -> Result<bool, DeclineReason> {
     let Node::Bool(b) = value(p, v)?.node() else {
-        return Err(DeclineReason::UnsupportedFeature {
-            why: "an Init condition that is no Boolean".into(),
-        });
+        return Err(DeclineRule::OperandSort.with_detail("an Init condition that is no Boolean"));
     };
     Ok(b)
 }
@@ -478,6 +478,7 @@ fn init_judge(
             Judge::Keep => return Ok(InitDecision::Keep),
             Judge::Prune => return Ok(InitDecision::Prune),
             Judge::Raise(site) => return Ok(raised(current, *site)),
+            Judge::Unlisted(_) => unreachable!("verified Init"),
             Judge::Do(stmts, rest) => {
                 if let ControlFlow::Break(site) = init_stmts(stmts, p, |e| {
                     checks.push(e);
@@ -622,21 +623,31 @@ fn each_context(
     Ok(ControlFlow::Continue(()))
 }
 
-/// Whether the walk of Init ends with an error before it generates a state
-pub(super) fn init_only_fails(
+/// What the walk of Init meets first, past its effects
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum InitStart {
+    /// It ends with neither a state nor an error
+    Nothing,
+    /// A state, which a CONSTRAINT may prune
+    State,
+    /// An error
+    Error,
+}
+
+pub(super) fn init_start(
     init: &Action,
     control: Polling<'_>,
-) -> Result<bool, ControlledError> {
+) -> Result<InitStart, ControlledError> {
     let mut first = None;
     init_events(init, control, |event| {
         match event {
             InitEvent::Effect(_) => {}
-            InitEvent::Generated { .. } => first = first.or(Some(false)),
-            InitEvent::Raise(_) => first = first.or(Some(true)),
+            InitEvent::Generated { .. } => first = first.or(Some(InitStart::State)),
+            InitEvent::Raise(_) => first = first.or(Some(InitStart::Error)),
         }
         Ok(())
     })?;
-    Ok(first == Some(true))
+    Ok(first.unwrap_or(InitStart::Nothing))
 }
 
 /// The value every generated initial state gives each of `vars`, none where two differ
@@ -1363,7 +1374,7 @@ pub fn prunes(a: &Action) -> bool {
         match j {
             Judge::Constraint { check, .. } => judge(check),
             Judge::Prune => true,
-            Judge::Keep | Judge::Raise(_) => false,
+            Judge::Keep | Judge::Raise(_) | Judge::Unlisted(_) => false,
             Judge::Do(_, rest) => judge(rest),
             Judge::If { then, els, .. } => judge(then) || judge(els),
         }

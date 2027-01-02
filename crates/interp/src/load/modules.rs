@@ -19,8 +19,8 @@ use super::apart::{Apart, record_apart};
 use super::let_instances::expand_let_instances;
 use super::possible::POSSIBLE_MODULE;
 use super::{
-    ConfigFault, L, LoadMode, Loader, Options, Program, StandardScope, bindings, config, locals,
-    unsupported,
+    ConfigFault, InputRole, L, LoadMode, Loader, Options, Program, StandardScope, bindings, config,
+    locals, unsupported,
 };
 use crate::bundled;
 use crate::check::{SpecError, Stop};
@@ -71,6 +71,9 @@ struct Inputs {
 
 impl Inputs {
     fn read(spec: &Path, cfg_path: &Path, opts: &Options, policy: ReadPolicy) -> L<Self> {
+        // before a fault in either file, which leaves the command's log to be emptied
+        opts.outputs.spare(InputRole::Spec, spec)?;
+        opts.outputs.spare(InputRole::Cfg, cfg_path)?;
         let cfg_name = cfg_path.display().to_string();
         let unreadable = |message| Stop::ConfigFile(cfg::ErrorKind::Unreadable, message);
         let cfg_bytes = policy
@@ -115,6 +118,17 @@ impl Inputs {
         };
         let snapshot = Snapshot::new(spec, policy);
         let checked = snapshot.check(&graph);
+        if !opts.outputs.is_empty() {
+            if !checked.accepted() {
+                // loading stopped at its first fault, and the spec still reads the rest
+                snapshot.probe_imports(&graph);
+            }
+            for (path, _) in snapshot.files() {
+                if path != snapshot.root() {
+                    opts.outputs.spare(InputRole::Module, &path)?;
+                }
+            }
+        }
         Ok(Self {
             cfg,
             cfg_text,
@@ -233,25 +247,39 @@ impl super::SourceDeps {
     }
 }
 
-/// The parsed syntax trees of the modules `checked` loaded beyond the standard ones, and of
-/// the modules nested in them, by name
-fn parsed_modules(checked: &Checked) -> HashMap<String, Rc<warpspec_syntax::ast::Module>> {
-    fn add(
-        m: &Rc<warpspec_syntax::ast::Module>,
-        out: &mut HashMap<String, Rc<warpspec_syntax::ast::Module>>,
-    ) {
-        out.insert(m.name.name.to_string(), m.clone());
+/// The modules a spec loaded beyond the standard ones, and those nested in them, by name
+#[derive(Default)]
+struct WrittenModules {
+    /// Their parsed syntax trees
+    parsed: HashMap<String, Rc<warpspec_syntax::ast::Module>>,
+    /// The name of the file each is written in
+    files: HashMap<String, String>,
+}
+
+impl WrittenModules {
+    fn of(checked: &Checked) -> Self {
+        let mut written = Self::default();
+        for f in checked.sources().iter().filter(|f| !f.standard) {
+            let file = (f.path.as_deref())
+                .and_then(Path::file_name)
+                .map(|name| name.to_string_lossy());
+            written.add(&f.module, file.as_deref());
+        }
+        written
+    }
+
+    fn add(&mut self, m: &Rc<warpspec_syntax::ast::Module>, file: Option<&str>) {
+        let name = m.name.name.to_string();
+        if let Some(file) = file {
+            self.files.insert(name.clone(), file.into());
+        }
+        self.parsed.insert(name, m.clone());
         for u in &m.units {
             if let warpspec_syntax::ast::Unit::Module(inner) = u {
-                add(&Rc::new((**inner).clone()), out);
+                self.add(&Rc::new((**inner).clone()), file);
             }
         }
     }
-    let mut out = HashMap::new();
-    for f in checked.sources().iter().filter(|f| !f.standard) {
-        add(&f.module, &mut out);
-    }
-    out
 }
 
 /// Loads the spec `spec` under the cfg `cfg_path` for `mode`
@@ -282,6 +310,8 @@ pub(crate) fn load_under(
         )));
     }
     let absent_overrides = inputs.absent_overrides(opts)?;
+    opts.outputs.hide_none_of(&inputs.snapshot.absent())?;
+    opts.outputs.hide_none_of(&absent_overrides)?;
     // a selector `I!Def!lab` is defined in the module that defines Def, so each module defines
     // the selections every loaded module writes
     let mut selections = lower::Selections::default();
@@ -355,7 +385,7 @@ pub(crate) fn load_under(
     let sany = LoadedModules::of(&resolved, &loaded).map_err(plan_error)?;
     let plan =
         SpecProcessor::plan(sany, &lowered.base, &lowered.scoped_values).map_err(plan_error)?;
-    let parsed = parsed_modules(checked);
+    let written = WrittenModules::of(checked);
     let bindings = bindings::Bindings::new(&scopes, &plan, &option_only);
     let mut scope = LoadScope {
         bindings: &bindings,
@@ -430,6 +460,13 @@ pub(crate) fn load_under(
             .filter(|module| module.is_library())
             .map(|module| module.name().to_string())
             .collect(),
+        own: resolutions
+            .iter()
+            .flat_map(|module| {
+                let of = |name: &Rc<str>| (module.name().to_string(), name.to_string());
+                module.own_definitions().iter().map(of)
+            })
+            .collect(),
     };
     let mut loader = Loader::new(
         &out,
@@ -444,7 +481,8 @@ pub(crate) fn load_under(
     loader.proof = checked.sources().iter().any(|f| PROOF.contains(&&*f.name));
     loader.sany_levels = sany_levels(checked);
     loader.substitutions = substitutions;
-    loader.parsed = parsed;
+    loader.parsed = written.parsed;
+    loader.files = written.files;
     let mut program = loader.finish(cfg, opts, mode, &fresh, &bindings)?;
     program.modules = checked
         .sources()
@@ -622,21 +660,17 @@ pub(super) fn load_module(scope: &mut LoadScope<'_>, name: &str, out: &mut Vec<M
                 let substitutes = group
                     .iter()
                     .any(|g| !g.constants.is_empty() || !g.variables.is_empty());
-                let mut wrapped: HashMap<String, Vec<String>> = x.wrapped_by.into_iter().collect();
-                if prefix.is_empty() {
-                    let copied_in: HashMap<String, String> = x.copied_by.into_iter().collect();
-                    let origins_in: HashMap<&str, &str> = x
-                        .origins
-                        .iter()
-                        .map(|(n, (om, _))| (n.as_str(), om.as_str()))
-                        .collect();
-                    for d in x.defs.iter().skip(subs) {
-                        let owner = wrapped
-                            .get(&d.name)
-                            .and_then(|v| v.last())
-                            .map(String::as_str)
-                            .or_else(|| origins_in.get(d.name.as_str()).copied())
-                            .unwrap_or(&inst.module);
+                let mut defs = x.defs;
+                for d in defs.iter_mut().skip(subs) {
+                    let Some(copied) = &d.origin else {
+                        return Err(Stop::Fault(format!(
+                            "the copy of {} that {} made records no origin",
+                            d.name, m.name
+                        )));
+                    };
+                    let mut origin = (**copied).clone();
+                    if prefix.is_empty() {
+                        let owner = origin.wrapped_by.last().unwrap_or(&origin.module);
                         let wraps = substitutes
                             && parameterized_with(
                                 |name| match (scope.sources.get(name), scope.standard.get(name)) {
@@ -653,31 +687,25 @@ pub(super) fn load_module(scope: &mut LoadScope<'_>, name: &str, out: &mut Vec<M
                                 .plan
                                 .symbol(&inst.module, &d.name)
                                 .is_some_and(|s| s.is_exported());
-                        if local {
+                        // what a named INSTANCE copied in turn is known there by another name,
+                        // and `m` reads its own definition of a name, or an earlier copy
+                        let read = || m.defs.iter().all(|own| own.name != d.name);
+                        if local && origin.name == d.name && read() {
                             imported.push(d.name.clone());
                         }
                         if wraps || local {
-                            m.copied_by.insert(d.name.clone(), m.name.clone());
-                        } else if let Some(by) = copied_in.get(&d.name) {
-                            m.copied_by.insert(d.name.clone(), by.clone());
+                            origin.copied_by = Some(m.name.clone());
                         }
                         if wraps {
-                            wrapped
-                                .entry(d.name.clone())
-                                .or_default()
-                                .push(m.name.clone());
+                            origin.wrapped_by.push(m.name.clone());
                         }
+                    } else {
+                        origin.named = true;
                     }
-                } else {
-                    m.copied_by.extend(x.copied_by);
-                    m.named_copies
-                        .extend(x.defs.iter().skip(subs).map(|d| d.name.clone()));
+                    *d = Arc::new(d.copied_from(origin));
                 }
-                m.wrapped_by.extend(wrapped);
-                m.internal_refs.extend(x.internal_refs);
-                m.record_instance_order(instance_index, &group, &x.defs, &prefix);
-                m.defs.extend(x.defs);
-                m.origins.extend(x.origins);
+                m.record_instance_order(instance_index, &group, &defs, &prefix);
+                m.defs.extend(defs);
             }
             Err(_) => {
                 scope.scoping.skipped.insert(key);

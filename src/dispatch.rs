@@ -45,8 +45,10 @@ use warpspec_value::canon::MadeStrings;
 mod build;
 mod effects;
 mod gpu_report;
+mod places;
 mod simulate;
 mod warm;
+mod withheld;
 pub(crate) use effects::CheckEffects;
 
 mod attempt;
@@ -54,10 +56,10 @@ mod overflow;
 mod plan;
 pub(crate) mod policy;
 use attempt::execute;
-use overflow::{InvariantOverflow, invariant_overflow, stats_at};
+use overflow::{InvariantOverflow, invariant_overflow, stats_at, stats_so_far};
 use plan::{CpuOnly, DispatchPlan, MayInterpret, Plan, preflight};
 pub(crate) use policy::lower_decline;
-use policy::{claim_decline, interpret, interpret_only, took_over};
+use policy::{claim_decline, interpret, interpret_only, name_symmetry, took_over};
 use report::{Fallback, FallbackKind, Route};
 use warpspec_abi::wire::claim::TrapStage;
 
@@ -68,6 +70,7 @@ pub(crate) fn check(r: Request) -> ExitCode {
 
 pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> ExitCode {
     tier0::one_heap_under_an_address_limit();
+    output.show_settings();
     // held for the whole check, so an upgrade waits for it and one that finished first stops it
     // before it reads or writes the cache or runs compiled code
     let pinned = match crate::install::Pinned::acquire() {
@@ -78,21 +81,20 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
     let plan = match preflight(&r) {
         Ok(plan) => plan,
         Err(reason) => {
-            let mut stop = reason.stop(output.tlc.is_some());
+            let mut stop = reason.stop();
             if let Backend::Gpu { cuda } = r.backend {
                 stop = eligibility::mode_without_cpu(cuda, &stop.message(), &mut output);
             }
             return output.stop(stop);
         }
     };
-    if r.features.gpu_report {
-        return gpu_report::run(r, &plan, output);
+    if let Some(platform) = r.features.gpu_report {
+        return gpu_report::run(r, platform, &plan, output);
     }
     if r.features.build_only {
-        return match crate::cache::Store::for_check(&r, &pinned) {
-            Ok(store) => build::run(r, &plan, store.as_ref(), output),
-            Err(e) => output.stop(Stop::Fault(e.to_string())),
-        };
+        let (store, keeping) = crate::cache::Store::for_check(&r, &pinned);
+        output.keep_in(keeping);
+        return build::run(r, &plan, store.as_ref(), output);
     }
     // nothing shares the printer before its search starts
     let user_output = if let Some(tlc) = output.tlc.as_mut().and_then(Arc::get_mut) {
@@ -154,10 +156,8 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
         warm::WarmRun::Done(code) => return code,
         warm::WarmRun::Fallthrough(output) => *output,
     };
-    let cache = match crate::cache::Store::for_check(&r, &pinned) {
-        Ok(cache) => cache,
-        Err(e) => return output.stop(Stop::Fault(format!("{e}"))),
-    };
+    let (cache, keeping) = crate::cache::Store::for_check(&r, &pinned);
+    output.keep_in(keeping);
     if let Some(walk_plan) = walk_plan {
         return simulate::check(
             r,
@@ -173,6 +173,12 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
     // the one machine runs startup live, then searches or binds a compiled search's claim and
     // runs the finalizers, all through this owner
     output.reached(report::Stage::Startup);
+    let model = eligibility::Modeled {
+        compile: r.compile,
+        spec: &r.spec,
+        libraries: r.options.clone(),
+        cache: &r.effects.cache,
+    };
     let run = interp::startup(
         &r.spec,
         &r.cfg,
@@ -183,6 +189,10 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
         },
         |outcome| match outcome {
             StartupOutcome::Settled(done) => {
+                if let Err(stop) = r.race_policy.admits(tier0::Alone::Startup) {
+                    startup_prints = done.prints.into_values();
+                    return Err(stop);
+                }
                 if let Backend::Gpu { cuda } = r.backend {
                     let found = output.settled_message(&done);
                     startup_prints = done.prints.into_values();
@@ -202,17 +212,25 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
                     Ok(plan) => plan,
                     Err(why) => return Ok(report::Completion::declined(why)),
                 };
-                let mut race = race.beside(ready.source_deps(), plan.interpreter().ok());
+                if let Err(barred) = plan.interpreter() {
+                    r.race_policy.admits(tier0::Alone::Compiled(barred))?;
+                }
+                if plan.graph_budget().is_some() {
+                    r.race_policy.admits(tier0::Alone::GraphBudget)?;
+                }
+                output.graph_budget = plan.graph_budget();
+                let mut race = race.beside(ready.source_deps(), plan.probe_answers());
                 output.report_progress(&ready);
                 let depth = plan.options.depth;
                 output.dfid = depth.map(|bound| report::Dfid::new(bound, &ready));
                 if !matches!(r.backend, Backend::Gpu { .. }) && depth.is_some() {
                     if ready.has_liveness() {
-                        output.hint = Some("Use --skip-liveness to check only safety properties");
+                        output.hint = Some(report::Hint::SafetyOnly);
                     }
                     ready.admit_dfid()?;
                 }
                 if let Some(route) = plan.interpreter_route(&ready, output.tlc.is_some()) {
+                    r.race_policy.admits(tier0::Alone::Interpreter)?;
                     race.give_up();
                     output.record_fallback(FallbackKind::Routed(route));
                     return interpret_only(ready, plan.interpreter(), &mut output);
@@ -223,7 +241,7 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
                     tier0: &mut race,
                     cpu_key: CacheKey::Uncomputed,
                 };
-                if plan.options.storage.checkpoint.active() {
+                let outcome = if plan.options.storage.checkpoint.active() {
                     let cpu = match r.backend {
                         Backend::Automatic { cpu, .. } | Backend::Cpu(cpu) => cpu,
                         Backend::Gpu { cuda } => {
@@ -234,9 +252,11 @@ pub(crate) fn check_with_output(mut r: Request, mut output: report::Output) -> E
                             ));
                         }
                     };
-                    return execute(ready, cpu, &plan, r.compile, engines, &mut output);
-                }
-                eligibility::dispatch(ready, r.backend, &plan, r.compile, engines, &mut output)
+                    execute(ready, cpu, &plan, r.compile, engines, &mut output)
+                } else {
+                    eligibility::dispatch(ready, r.backend, &plan, &model, engines, &mut output)
+                };
+                race.finish_compare(outcome, &mut output)
             }
         },
     );
@@ -358,9 +378,55 @@ fn before_decode(
     })
 }
 
+/// The run of a GPU that answered a check, or that was only built
+#[derive(Clone)]
+pub(crate) struct DeviceRun {
+    pub(crate) backend: crate::device::Backend,
+    /// The device's name
+    pub(crate) name: String,
+    pub(crate) work: DeviceWork,
+    /// Why NVRTC compiled the model in place of direct PTX, when it did
+    pub(crate) instead_of_ptx: Option<String>,
+}
+
+#[derive(Clone)]
+pub(crate) enum DeviceWork {
+    /// A search or walks, with the run's own report of its buffers
+    Ran(serde_json::Value),
+    /// Kernels that did not run, and where they are
+    Built(String),
+}
+
+/// An engine that searches on the CPU
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CpuEngine {
+    Compiled(Engine),
+    Interpreter,
+}
+
+impl CpuEngine {
+    /// As reports for people name it
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Compiled(Engine::Jit) => "Cranelift JIT",
+            Self::Compiled(Engine::Rustc) => "rustc runner",
+            Self::Interpreter => "interpreter",
+        }
+    }
+
+    /// As `--cpu-backend` and a JSON report's `cpu_backend` spell it
+    pub(crate) fn option(self) -> &'static str {
+        match self {
+            Self::Compiled(Engine::Jit) => "jit",
+            Self::Compiled(Engine::Rustc) => "rustc",
+            Self::Interpreter => "interp",
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) enum Path {
-    Device(crate::device::Backend, String),
+    Device(DeviceRun),
     Compiled(Engine),
     Interpreter,
     Fallback(report::Fallback),
@@ -376,12 +442,14 @@ impl Path {
     pub(crate) fn search_starts(&self) {
         let (engine, reason) = match self {
             Self::Device(..) | Self::InitialStates(_) => return,
-            Self::Compiled(Engine::Jit) => ("Cranelift JIT", None),
-            Self::Compiled(Engine::Rustc) => ("rustc runner", None),
-            Self::Interpreter => ("interpreter", None),
-            Self::Fallback(fallback) => ("interpreter", Some(fallback.why.clone())),
+            Self::Compiled(engine) => (CpuEngine::Compiled(*engine), None),
+            Self::Interpreter => (CpuEngine::Interpreter, None),
+            Self::Fallback(fallback) => (CpuEngine::Interpreter, Some(fallback.why.clone())),
         };
-        progress::search_starts(progress::Search { engine, reason });
+        progress::search_starts(progress::Search {
+            engine: engine.name(),
+            reason,
+        });
     }
 }
 
@@ -549,7 +617,6 @@ fn prepare_cached_jit(
         layout: &cached.layout,
         intern: cached.intern.as_ref(),
         init_stop: cached.init_stop.as_ref(),
-        unkeyed_init: &cached.unkeyed_init,
         checks_liveness: cached.checks_liveness,
     };
     let jit = JitRun::from_cached(jit_inputs, artifact, request, lazy_module)?;
@@ -734,6 +801,7 @@ fn run(
                 .search_with(storage)
                 .map_err(|e| Run::Failed(format!("the JIT runner failed: {e}")))?;
             drop(drivers);
+            output.spent_building(jit.compiled_on_demand());
             let internal_stop = matches!(
                 exit.claim().outcome(),
                 SearchExit::Stopped(warpspec_abi::wire::claim::EngineStop {

@@ -47,7 +47,7 @@ fn exercise(body: &str, config: &str, flags: &[&str], want: Coverage) {
         .chain(flags.iter().copied())
         .map(String::from)
         .collect();
-    for backend in [AUTO_COLD, "auto", "interp", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&[AUTO_COLD, "auto", "interp", "jit", "rustc"]) {
         let (code, v) = check(&spec, &config, backend, &extra);
         let at = format!("{backend} {flags:?}: {body}\n{cfg}");
         assert_eq!(code.map(i64::from), v["exit_code"].as_i64(), "{at}: {v}");
@@ -583,7 +583,7 @@ Next == x = 0 /\ x' = Cardinality(DOMAIN f)
 Inv == x \in {0,2}"#,
         "INVARIANT Inv",
         &[],
-        Interpreted(holds(2, 2, 2)),
+        All(holds(2, 2, 2)),
     );
     exercise(
         r#"VARIABLE x
@@ -749,7 +749,7 @@ Init == y = 0 /\ x = [s \in SUBSET {1}, t \in {1} |-> 0]
 Next == y < 2 /\ y' = y + 1 /\ x' = [x EXCEPT ![<<{}, 1, 2>>] = 5]"#,
         "VIEW W",
         &[],
-        Refuse,
+        Interpreted(holds(3, 3, 3)),
     );
     exercise(
         r#"VARIABLES x, y
@@ -777,6 +777,39 @@ Next == y < 2 /\ y' = y + 1 /\ x' = IF DOMAIN x = {} THEN x ELSE [x EXCEPT ![m] 
         &[],
         All(holds(6, 6, 3)),
     );
+}
+
+/// The VIEW leaves `x` out, so TLC never builds the function and tests the key against each part of
+/// its domain. A part without a member shows no key and still tests one
+#[test]
+fn an_update_of_a_stored_function_tests_every_part_of_its_domain() {
+    let body = |domain: &str, key: &str| {
+        format!(
+            r#"VARIABLES x, y
+W == y
+Init == y = 0 /\ x = [s \in {domain} |-> 0]
+Next == y < 2 /\ y' = y + 1 /\ x' = IF y = 0 THEN [s \in {domain} |-> y] ELSE [x EXCEPT ![{key}] = y]"#
+        )
+    };
+    for (domain, key) in [
+        ("SUBSET {1}", "{2}"),
+        (r"(SUBSET {1}) \cup (SUBSET {2})", "{3}"),
+        (r"{{1}} \cup (SUBSET {2})", "{2}"),
+        (r"{s \in SUBSET {1, 2} : s # {}}", "{}"),
+        (r"(SUBSET {1, 2}) \ (SUBSET {1})", "{2}"),
+        (r"(SUBSET {1, 2}) \cap (SUBSET {1})", "{1}"),
+    ] {
+        exercise(&body(domain, key), "VIEW W", &[], All(holds(3, 3, 3)));
+    }
+    for (domain, key) in [
+        ("SUBSET {1}", "m"),
+        (r"(SUBSET {1}) \cup ([{1} -> {0}] \ [{1} -> {0}])", "{2}"),
+        (r"(SUBSET {1}) \cup [{1} -> {}]", "{2}"),
+        (r"(SUBSET {1}) \cup (SUBSET ({1} \X {}))", "{2}"),
+    ] {
+        let want = Search(75, (2, 2, 2), path(&[ZERO, ZERO]));
+        exercise(&body(domain, key), "VIEW W", &[], Interpreted(want));
+    }
 }
 
 #[test]
@@ -1080,7 +1113,7 @@ Con == y < 1
 Inv == y = 0 \/ x[<<{}, 1, 2>>] = 0"#,
         "CONSTRAINT Con\nINVARIANT Inv",
         &[],
-        Refuse,
+        Interpreted(holds(1, 2, 1)),
     );
     exercise(
         r#"VARIABLES x, y

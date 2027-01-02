@@ -1,7 +1,8 @@
 //! What a finished check answers: its verdict, message, exit code and closing totals
 use super::diagnostics::WrittenDump;
 use super::stop::FinalChecks;
-use super::{Output, Staged};
+use super::totals::Search;
+use super::{Hint, Output, Staged};
 use crate::progress::Deepening;
 use serde_json::Value;
 use warpspec_abi::check_order::{CheckMode, ContinueExitPolicy};
@@ -93,6 +94,16 @@ impl Answer {
             Self::Finished(r) => r.simulation.as_ref(),
         }
     }
+    /// The rows of every trace the report shows: the answer's, or one for each failure a search
+    /// went on from
+    pub(crate) fn aliased(&self) -> Vec<&warpspec_interp::AliasedTrace> {
+        let mut aliased: Vec<_> = self.alias().into_iter().collect();
+        if let Verdict::Continued(failures) = self.verdict() {
+            aliased.extend(failures.iter().filter_map(super::transcript::shown_by));
+        }
+        aliased
+    }
+
     pub(crate) fn alias(&self) -> Option<&warpspec_interp::AliasedTrace> {
         match self {
             Self::Settled(_) => None,
@@ -107,10 +118,25 @@ impl Answer {
         }
     }
 
+    pub(crate) fn stats(&self) -> Option<&Stats> {
+        match self {
+            Self::Settled(_) => None,
+            Self::Finished(r) => Some(&r.report.stats),
+        }
+    }
+
     pub(crate) fn events(&self) -> &[OutputEvent<PrintAt>] {
         match self {
             Self::Settled(_) => &[],
             Self::Finished(r) => r.finalized.transcript.events(),
+        }
+    }
+
+    /// The temporal property TLC reports as violated after the failure that stopped the search
+    pub(super) fn also_violated(&self) -> Option<&str> {
+        match self {
+            Self::Settled(_) => None,
+            Self::Finished(r) => r.report.messages.also_violated.as_deref(),
         }
     }
 
@@ -198,7 +224,16 @@ pub(super) enum Rows {
 }
 
 impl Rows {
-    fn of(verdict: &Verdict, output: &Output) -> Self {
+    fn of(answer: &Answer, output: &Output) -> Self {
+        // TLC's simulator has one printer for every failure, which diffs the last state too
+        if answer.simulation().is_some() {
+            return if output.diff_trace {
+                Self::DiffRest
+            } else {
+                Self::Full
+            };
+        }
+        let verdict = answer.verdict();
         let dfid = output.dfid.is_some();
         // whether DFID shows the failure with its difference-aware state printer, and whether
         // TLC's liveness printer shows it
@@ -262,6 +297,9 @@ pub(super) enum Publication<'a> {
     Primary,
     Postcondition(&'a PostconditionOutcome),
     Resolution(Unresolved),
+    /// The failures `check --continue` ranks, with a `POSTCONDITION` TLC could not resolve
+    /// reported after them
+    PrimaryThenResolution(Unresolved),
 }
 
 /// A `POSTCONDITION` TLC could not resolve
@@ -322,7 +360,7 @@ fn closing_totals(verdict: &Verdict, failure: Option<TraceFailure>) -> Option<In
             ..
         } => return None,
         Verdict::InitError {
-            at: InitStep::State(t),
+            at: InitStep::State(_, t),
             ..
         }
         | Verdict::InvariantError {
@@ -627,6 +665,14 @@ pub(super) fn resolution(
     format!("{before}{name}{after}")
 }
 
+/// Whether TLC's `-continue` went past every failure, so that what follows the search decides its
+/// exit as it does for one that found none
+fn went_past_failures(verdict: &Verdict, policy: Option<ContinueExitPolicy>) -> bool {
+    matches!(verdict, Verdict::Continued(_))
+        && policy == Some(ContinueExitPolicy::TlcLastRaise)
+        && Search::of(verdict) == Search::Finished
+}
+
 /// What a check that startup settled would report, for a run that has no answer of its own to give
 pub(super) fn settled_message(verdict: &Verdict, mode: CheckMode) -> String {
     match verdict {
@@ -659,7 +705,17 @@ pub(super) enum ResolveStop {
     /// The search verdict itself has no known TLC exit code
     Verdict(String),
     /// A `POSTCONDITION` or `_POSSIBLE` check stopped the check
-    Checks(String),
+    Checks {
+        why: String,
+        /// What leaves the check its answer, none where the search found an error
+        hint: Option<Hint>,
+    },
+}
+
+impl ResolveStop {
+    fn checks(why: String) -> Self {
+        Self::Checks { why, hint: None }
+    }
 }
 
 impl Answer {
@@ -690,11 +746,14 @@ impl Answer {
         if self.simulation().is_some() {
             code = super::simulate::exit(self.verdict(), code);
         }
+        // `check --continue` ranks the failures of a finished search over the checks after it
+        let ranked = matches!(self.verdict(), Verdict::Continued(_))
+            && output.continued == Some(ContinueExitPolicy::RankedPrimary);
         let mut disposition = Publication::Primary;
         match self.post() {
             Postconditions::NotRun | Postconditions::None => {}
             Postconditions::OverIncompleteInit => {
-                return Err(ResolveStop::Checks(
+                return Err(ResolveStop::checks(
                     "postcondition over incomplete Init".into(),
                 ));
             }
@@ -705,7 +764,7 @@ impl Answer {
             } => match action {
                 Disposition::Swallow => {}
                 Disposition::Exit1 => {
-                    return Err(ResolveStop::Checks(resolution(name, *failure)));
+                    return Err(ResolveStop::checks(resolution(name, *failure)));
                 }
                 Disposition::Exit151 | Disposition::Exit255 => {
                     let raised = match (action, self.simulation()) {
@@ -715,22 +774,27 @@ impl Answer {
                         }
                         // the exception leaves `doInit`, which an initial state's failure ended
                         _ => {
-                            return Err(ResolveStop::Checks(format!(
+                            return Err(ResolveStop::checks(format!(
                                 "a POSTCONDITION {name} TLC cannot resolve after an initial \
                                  state fails, where TLC evaluates Init again before it stops"
                             )));
                         }
                     };
-                    code = match raised {
-                        ResolutionRaised::Caught => 151,
-                        ResolutionRaised::Uncaught => 255,
-                    };
-                    result = AnswerKind::Error;
-                    disposition = Publication::Resolution(Unresolved {
+                    let unresolved = Unresolved {
                         message: resolution(name, *failure),
                         code: failure.code(),
                         raised,
-                    });
+                    };
+                    disposition = if ranked {
+                        Publication::PrimaryThenResolution(unresolved)
+                    } else {
+                        code = match raised {
+                            ResolutionRaised::Caught => 151,
+                            ResolutionRaised::Uncaught => 255,
+                        };
+                        result = AnswerKind::Error;
+                        Publication::Resolution(unresolved)
+                    };
                 }
             },
             Postconditions::Ran { outcomes } => {
@@ -738,11 +802,16 @@ impl Answer {
                     match &check.held {
                         PostconditionHeld::Refused(_)
                             if self.simulation().is_some() && code != 0 => {}
-                        PostconditionHeld::Refused(why) => {
-                            return Err(ResolveStop::Checks(why.clone()));
+                        PostconditionHeld::Refused(_) => {
+                            return Err(ResolveStop::Checks {
+                                why: check.refusal().unwrap_or_default(),
+                                hint: matches!(self.verdict(), Verdict::Passed)
+                                    .then_some(Hint::DropCheck),
+                            });
                         }
                         PostconditionHeld::False | PostconditionHeld::Failed { .. }
-                            if matches!(self.verdict(), Verdict::Passed) =>
+                            if matches!(self.verdict(), Verdict::Passed)
+                                || went_past_failures(self.verdict(), output.continued) =>
                         {
                             code = 10;
                             result = AnswerKind::Violation;
@@ -791,7 +860,7 @@ impl Answer {
             deepened: &output.deepened,
             warnings: warnings(messages),
             continued: output.continued,
-            rows: Rows::of(self.verdict(), output),
+            rows: Rows::of(self, output),
         })
     }
 
@@ -833,7 +902,8 @@ impl Answer {
 impl Resolved<'_> {
     pub(crate) fn unresolved(&self) -> Option<&Unresolved> {
         match &self.disposition {
-            Publication::Resolution(unresolved) => Some(unresolved),
+            Publication::Resolution(unresolved)
+            | Publication::PrimaryThenResolution(unresolved) => Some(unresolved),
             Publication::Primary | Publication::Postcondition(_) => None,
         }
     }
@@ -845,7 +915,9 @@ mod tests {
     use serde_json::json;
     use warpspec_abi::check_order::KeepCallStack;
     use warpspec_interp::CheckError;
-    use warpspec_interp::{InitStep, InitTotals, InvariantErrorAt, NextCause, TableauError};
+    use warpspec_interp::{
+        InitStep, InitTotals, InvariantErrorAt, NextCause, StateCheck, TableauError,
+    };
 
     #[test]
     fn trace_and_alias_must_cover_the_same_schedule() {
@@ -940,6 +1012,7 @@ mod tests {
         warpspec_interp::RecoveredTrace {
             decided: decided.with_worker(last(worker)).unwrap_or(decided),
             rebuild_error: None,
+            unshown: None,
         }
     }
 
@@ -1118,7 +1191,7 @@ mod tests {
         for at in [
             InitStep::Incomplete,
             InitStep::Unprintable,
-            InitStep::State(InitTotals::Unknown),
+            InitStep::State(StateCheck::Constraint, InitTotals::Unknown),
         ] {
             assert_eq!(
                 closing_stats(
@@ -1135,7 +1208,7 @@ mod tests {
         let totals = InitTotals::Replayed(5);
         for verdict in [
             Verdict::InitError {
-                at: InitStep::State(totals),
+                at: InitStep::State(StateCheck::Constraint, totals),
                 message: CheckError::Raised(TlcError::Eval("bad".into())),
             },
             Verdict::InvariantError {

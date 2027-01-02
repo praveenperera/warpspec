@@ -1280,40 +1280,54 @@ fn the_liveness_step_prints_after_the_trace() {
     );
 }
 
-/// TLC's liveness step runs every solution before it reports a safety-temporal violation:
-/// with nothing more to evaluate, TLC exits 12 on the trace x = 0 with 1 state left on the
-/// queue; where the rest print, TLC prints <<"LIVE", 0>> first, which this schedule refuses;
-/// and after a false invariant TLC reports the violation as a second error
+/// TLC's liveness step ends at the first solution whose safety part is violated, so an atom of a
+/// later solution never raises there (exit 12 on the trace x = 0, with 1 state left on the
+/// queue). Naming the property evaluates it whole, so TLC prints <<"LIVE", 0>> before the error,
+/// which the check refuses. After a false invariant the violation is a second error, which
+/// changes neither the exit nor the trace
 #[test]
-fn a_safety_hit_waits_for_the_rest_of_the_liveness_step() {
-    let r = Model::configured(r"(~<>(x = 0)) /\ (<>[](x = 1))", "x = 0", "x' = 1", BFS)
+fn a_safety_hit_ends_the_liveness_step() {
+    for prop in [
+        r"(~<>(x = 0)) /\ (<>[](x = 1))",
+        r"(~<>(x = 0)) /\ (<>[](1 \div (x - x) = 0))",
+    ] {
+        let r = Model::configured(prop, "x = 0", "x' = 1", BFS)
+            .run(12)
+            .unwrap();
+        assert_eq!(
+            r.verdict,
+            Verdict::PropertyViolated {
+                kind: PropertyKind::SafetyTemporal,
+                property: "Prop".into()
+            }
+        );
+        assert_eq!(
+            (r.stats.generated, r.stats.distinct, r.stats.queue),
+            (2, 2, 1)
+        );
+        assert_eq!(xs(&r.trace.unwrap().json["trace"]), [json!(0)]);
+    }
+    let printing = r#"(~<>(x = 0)) /\ (<>[](PrintT(<<"LIVE", x>>)))"#;
+    assert!(matches!(
+        Model::configured(printing, "x = 0", "x' = 1", BFS).run(1),
+        Err(Stop::Unsupported(_))
+    ));
+    let invariant = "INIT Init\nNEXT Next\nINVARIANT P";
+    let r = Model::configured(r"~<>(x = 0)", "x = 0", "x' = 1", invariant)
         .run(12)
         .unwrap();
     assert_eq!(
         r.verdict,
-        Verdict::PropertyViolated {
-            kind: PropertyKind::SafetyTemporal,
-            property: "Prop".into()
+        Verdict::Violated {
+            invariant: "P".into()
         }
     );
+    assert_eq!(r.messages.also_violated.as_deref(), Some("Prop"));
     assert_eq!(
         (r.stats.generated, r.stats.distinct, r.stats.queue),
-        (2, 2, 1)
+        (2, 2, 0)
     );
-    assert_eq!(xs(&r.trace.unwrap().json["trace"]), [json!(0)]);
-    for (prop, config) in [
-        (r#"(~<>(x = 0)) /\ (<>[](PrintT(<<"LIVE", x>>)))"#, BFS),
-        (r"(~<>(x = 0)) /\ (<>[](1 \div (x - x) = 0))", BFS),
-        (r"~<>(x = 0)", "INIT Init\nNEXT Next\nINVARIANT P"),
-    ] {
-        assert!(
-            matches!(
-                Model::configured(prop, "x = 0", "x' = 1", config).run(1),
-                Err(Stop::Unsupported(_))
-            ),
-            "{prop}"
-        );
-    }
+    assert_eq!(xs(&r.trace.unwrap().json["trace"]), [json!(0), json!(1)]);
 }
 
 /// TLC 2026.11.28 prints <<"N", 0>>, <<"N", 1>>, <<"N", 2>> as it searches, <<"N", 0>> and

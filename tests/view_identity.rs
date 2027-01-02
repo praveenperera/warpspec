@@ -101,7 +101,7 @@ fn answers_as_tlc_or_stops(
     let viewed = config.contains("VIEW");
     // each backend builds its own model, so they run side by side
     std::thread::scope(|scope| {
-        for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
+        for backend in crate::harness::active_backends(&[AUTO_COLD, "interp", "jit", "rustc"]) {
             scope.spawn(move || {
                 let dir = tempfile::tempdir().unwrap();
                 let spill = dir.path().join("spill");
@@ -185,7 +185,7 @@ V == x"#,
 #[test]
 fn spill_keeps_the_same_representatives_and_compact_declines_a_view() {
     let body = "Init == x = 0 /\\ y = 9\nNext == UNCHANGED <<x, y>>\nV == x";
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("spill");
         stops_unsupported(&check_with(backend, body, "", 1, &["--compact", "1024"]));
@@ -255,7 +255,7 @@ Inv == x # 1"#;
     let report = check(backend, body, "INVARIANT Inv", 75);
     assert_eq!(counts(&report), (1, 2, 1));
     assert_eq!(closing(&report)["queue"], 1);
-    assert_eq!(report["error"]["kind"], "init_evaluation");
+    assert_eq!(report["error"]["kind"], "view_evaluation");
     assert!(report["trace"].is_null());
     let report = check(backend, body, "CONSTRAINT Keep\nINVARIANT Inv", 12);
     assert_eq!(report["violation"]["property"], "Inv");
@@ -280,7 +280,7 @@ Keep == x # 0"#,
     if interpreted {
         assert_eq!(counts(&report), (0, 2, 1));
         assert_eq!(closing(&report)["queue"], 0);
-        assert_eq!(report["error"]["kind"], "init_evaluation");
+        assert_eq!(report["error"]["kind"], "view_evaluation");
     } else {
         stops_unsupported(&report);
     }
@@ -404,7 +404,7 @@ Next == UNCHANGED x
 V == [i \in 1..2 |-> {error}]"#
         );
         let report = check_module(backend, &module, "VIEW V", 75, &[]);
-        assert_eq!(report["error"]["kind"], "init_evaluation");
+        assert_eq!(report["error"]["kind"], "view_evaluation");
         assert_eq!(counts(&report), (1, 2, 1), "{backend}: {init}: {error}");
         assert_eq!(closing(&report)["queue"], 1);
         assert_eq!(report["trace"], trace, "{backend}: {init}: {error}");
@@ -419,7 +419,7 @@ V == [i \in 1..2 |-> {error}]"#
     };
     for (y, view) in [("<<1>>", "y[2]"), ("[a |-> <<1>>]", "y.a[2]")] {
         let report = check_module(backend, &module(y, view), "VIEW V", 75, &[]);
-        assert_eq!(report["error"]["kind"], "init_evaluation");
+        assert_eq!(report["error"]["kind"], "view_evaluation");
         assert_eq!(counts(&report), (0, 2, 1), "{backend}: {view}");
     }
 }
@@ -454,7 +454,14 @@ I == x # 9"#;
 macro_rules! backend_tests {
     ($module:ident, $backend:expr, $($case:ident),+) => {
         mod $module {
-            $(#[test] fn $case() { super::$case($backend); })+
+            $(
+                #[test]
+                fn $case() {
+                    for backend in crate::harness::active_backends(&[$backend]) {
+                        super::$case(backend);
+                    }
+                }
+            )+
         }
     };
 }
@@ -498,7 +505,7 @@ backend_tests!(
     depth_first_merges
 );
 backend_tests!(
-    rustc,
+    cases_on_rustc,
     "rustc",
     representatives,
     compound,
@@ -513,7 +520,7 @@ backend_tests!(
 
 #[test]
 fn a_projection_cannot_repeat_effects() {
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         for expr in ["Print(x,x)", "PrintT(x)", "TLCSet(1,x)"] {
             let report = check(
                 backend,
@@ -531,7 +538,7 @@ fn a_projection_cannot_repeat_effects() {
 
 #[test]
 fn ambiguous_handle_equality_has_no_compiled_verdict() {
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let report = check(
             backend,
             r#"Init == (x = 0 \/ x = TRUE) /\ y = 0
@@ -619,7 +626,7 @@ Inv == IF x = 0 THEN TRUE ELSE {test}"
 /// is set, requiring TLC's pass with TLC's distinct and generated counts
 fn passes_with_tlc_counts(module: &str, config: &str, tlc: (u64, u64), stored: bool) {
     let config = format!("INVARIANT Inv\nCHECK_DEADLOCK FALSE\n{config}");
-    for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&[AUTO_COLD, "interp", "jit", "rustc"]) {
         let dir = tempfile::tempdir().unwrap();
         let spill = dir.path().join("spill");
         let modes = [

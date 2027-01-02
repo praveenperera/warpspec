@@ -1,0 +1,304 @@
+{
+  "case": {
+    "id": "LazySubEqFiltMemErr",
+    "spec": "tests/specs/tlc/LazySubEqFiltMemErr.tla",
+    "cfg": "LazySubEqFiltMemErr"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "LazySubEqFiltMemErr.cfg": "269fa5a9134c343f1da3bbda27c87949edfcac71de917aa897bbd37b8334bfcf",
+    "LazySubEqFiltMemErr.tla": "a9e15c6ca9833469d3e0d7ee4f40f54c851dfe636342aafa7c421ec9e175e1bf"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 75,
+        "counts": {
+          "generated": 1,
+          "distinct": 1,
+          "depth": 1
+        },
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [
+          {
+            "x": "{}"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 11,
+        "counts": {
+          "generated": 1,
+          "distinct": 1,
+          "depth": 1
+        },
+        "failure": "deadlock",
+        "trace": [
+          {
+            "x": "{}"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 255,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [
+          {
+            "x": "{}"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 255,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [
+          {
+            "x": "{}"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 255,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [
+          {
+            "x": "{}"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_cold": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (`\\subseteq` with a variable not yet assigned on its left, which TLC assigns each subset of the right side)"
+        }
+      }
+    },
+    "auto_warm": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (`\\subseteq` with a variable not yet assigned on its left, which TLC assigns each subset of the right side)"
+        }
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "generation",
+        "message": "`\\subseteq` with a variable not yet assigned on its left, which TLC assigns each subset of the right side"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "generation",
+        "message": "`\\subseteq` with a variable not yet assigned on its left, which TLC assigns each subset of the right side"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "generation",
+        "message": "`\\subseteq` with a variable not yet assigned on its left, which TLC assigns each subset of the right side"
+      }
+    },
+    "auto_fp128": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (`\\subseteq` with a variable not yet assigned on its left, which TLC assigns each subset of the right side)"
+        }
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "`\\subseteq` with a variable not yet assigned on its left, which TLC assigns each subset of the right side"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "`\\subseteq` with a variable not yet assigned on its left, which TLC assigns each subset of the right side"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "`\\subseteq` with a variable not yet assigned on its left, which TLC assigns each subset of the right side"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "`\\subseteq` with a variable not yet assigned on its left, which TLC assigns each subset of the right side"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "`\\subseteq` with a variable not yet assigned on its left, which TLC assigns each subset of the right side"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "`\\subseteq` with a variable not yet assigned on its left, which TLC assigns each subset of the right side"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "`\\subseteq` with a variable not yet assigned on its left, which TLC assigns each subset of the right side"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "`\\subseteq` with a variable not yet assigned on its left, which TLC assigns each subset of the right side"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "`\\subseteq` with a variable not yet assigned on its left, which TLC assigns each subset of the right side"
+      }
+    },
+    "auto_continue": {
+      "answered": {
+        "answer": {
+          "exit": 75,
+          "counts": {
+            "generated": 1,
+            "distinct": 1,
+            "depth": 1
+          },
+          "failure": {
+            "error": {
+              "invariant": null
+            }
+          },
+          "trace": [
+            {
+              "x": "{}"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "interp",
+          "fallback": {
+            "kind": null,
+            "reason": "the compiled pipeline refused the spec (`\\subseteq` with a variable not yet assigned on its left, which TLC assigns each subset of the right side)"
+          }
+        }
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "`\\subseteq` with a variable not yet assigned on its left, which TLC assigns each subset of the right side"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "`\\subseteq` with a variable not yet assigned on its left, which TLC assigns each subset of the right side"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "`\\subseteq` with a variable not yet assigned on its left, which TLC assigns each subset of the right side"
+      }
+    },
+    "auto_simulate": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": {
+          "kind": null,
+          "reason": "the compiled pipeline refused the spec (`\\subseteq` with a variable not yet assigned on its left, which TLC assigns each subset of the right side)"
+        }
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "`\\subseteq` with a variable not yet assigned on its left, which TLC assigns each subset of the right side"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "`\\subseteq` with a variable not yet assigned on its left, which TLC assigns each subset of the right side"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "`\\subseteq` with a variable not yet assigned on its left, which TLC assigns each subset of the right side"
+      }
+    }
+  }
+}

@@ -5,26 +5,14 @@
 
 use serde_json::json;
 
-use crate::harness::counts;
-use crate::support::{Expect, Tlc, Verdict, assert_every_run, assert_verdict, check_modes};
+use crate::support::{
+    Expect, Tlc, Verdict, assert_every_run, assert_run, assert_verdict, check_modes,
+};
 
 fn assert_all_backends(what: &str, tla: &str, cfg: &str, others: &[(&str, &str)], want: Verdict) {
     assert_verdict(what, tla, cfg, others, want);
     for (at, (code, v)) in check_modes(tla, cfg, others, "interp") {
-        let at = format!("{what} on {at}");
-        match want {
-            Verdict::Ok(distinct, generated) => {
-                assert_eq!(code, Some(0), "{at}: {v}");
-                assert_eq!(v["result"], "ok", "{at}: {v}");
-                let (d, g, _) = counts(&v);
-                assert_eq!((d, g), (distinct, generated), "{at}: {v}");
-            }
-            Verdict::Error(exit) => {
-                assert_eq!(code, Some(exit), "{at}: {v}");
-                assert_eq!(v["violation"], serde_json::Value::Null, "{at}: {v}");
-            }
-            _ => unreachable!("unexpected verdict kind for assert_all_backends"),
-        }
+        assert_run(&format!("{what} on {at}"), code, &v, want);
     }
 }
 

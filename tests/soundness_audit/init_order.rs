@@ -851,12 +851,11 @@ Inv == PrintT(<<\"inv\", x>>)
     }
 }
 
-/// When a fixed table (`--slots 2`) fills before checking an ordered successor (`x = 2`), the
-/// expansion stops immediately with a capacity error instead of running later effects (`"three"`)
-/// and letting a later pruned invariant violation (`B` on `x = 3`) replace TLC's exit 76
-/// evaluation error on `x = 2` (`A`)
+/// `--slots 2` has no room for the ordered successor `x = 2`, whose level is still checked as TLC
+/// does: its evaluation error on `A` (exit 76) comes before the pruned violation of `B` at
+/// `x = 3`, with the same prints, counts and trace as with no limit
 #[test]
-fn full_fixed_table_stops_before_later_pruned_violation() {
+fn a_level_past_the_slots_keeps_the_error_before_a_pruned_violation() {
     let dir = tempfile::tempdir().expect("temp dir");
     let tla = "---- MODULE FixedError ----
 EXTENDS Integers, TLC
@@ -874,42 +873,34 @@ B == x # 3
     for b in EVERY_BACKEND {
         // TLC repeats Next through x = 2 to print the trace, then through
         // the pruned violation at x = 3 while collecting the call stack
-        let (code, v) = check(dir.path(), "FixedError", tla, cfg, b, &[]);
-        if forced(b) {
-            Decline::Effects.assert(b, code, &v);
-            let (code, v) = check(dir.path(), "FixedError", tla, cfg, b, &["--slots", "2"]);
-            Decline::Effects.assert(b, code, &v);
-            continue;
+        for extra in [&[][..], &["--slots", "2"]] {
+            let (code, v) = check(dir.path(), "FixedError", tla, cfg, b, extra);
+            if forced(b) {
+                Decline::Effects.assert(b, code, &v);
+                continue;
+            }
+            assert_eq!(code, Some(76), "{b} {extra:?}: {v}");
+            assert_eq!(v["error"]["kind"], "evaluation", "{b} {extra:?}: {v}");
+            assert_eq!(v["error"]["invariant"], "A", "{b} {extra:?}: {v}");
+            assert_eq!(xs(&v), vec![0, 2], "{b} {extra:?}: {v}");
+            assert_eq!(
+                prints(&v),
+                [
+                    "\"one\"",
+                    "\"two\"",
+                    "\"one\"",
+                    "\"two\"",
+                    "\"one\"",
+                    "\"two\"",
+                    "\"three\""
+                ],
+                "{b} {extra:?}: {v}"
+            );
+            let totals = crate::support::stop_totals(&v);
+            assert_eq!(totals["generated"], 3, "{b} {extra:?}: {v}");
+            assert_eq!(totals["distinct"], 3, "{v}");
+            assert_eq!(totals["queue"], 1, "{v}");
         }
-        assert_eq!(code, Some(76), "auto {b}: {v}");
-        assert_eq!(v["error"]["kind"], "evaluation", "auto {b}: {v}");
-        assert_eq!(v["error"]["invariant"], "A", "auto {b}: {v}");
-        assert_eq!(xs(&v), vec![0, 2], "auto {b}: {v}");
-        assert_eq!(
-            prints(&v),
-            [
-                "\"one\"",
-                "\"two\"",
-                "\"one\"",
-                "\"two\"",
-                "\"one\"",
-                "\"two\"",
-                "\"three\""
-            ],
-            "auto {b}: {v}"
-        );
-        let totals = crate::support::stop_totals(&v);
-        assert_eq!(totals["generated"], 3, "{v}");
-        assert_eq!(totals["distinct"], 3, "{v}");
-        assert_eq!(totals["queue"], 1, "{v}");
-
-        // fixed --slots 2 stops on capacity instead of printing "three" or reporting B (exit 12)
-        let (code, v) = check(dir.path(), "FixedError", tla, cfg, b, &["--slots", "2"]);
-        assert_eq!(code, Some(1), "fixed {b}: {v}");
-        assert_eq!(v["result"], "stopped", "fixed {b}: {v}");
-        assert_eq!(v["error"]["kind"], "capacity", "fixed {b}: {v}");
-        assert_eq!(v["error"]["message"], "table full", "fixed {b}: {v}");
-        assert_eq!(prints(&v), vec!["\"one\"", "\"two\""], "fixed {b}: {v}");
     }
 }
 
@@ -1323,11 +1314,10 @@ P == (p = b) /\\ []<>(p = b)
     }
 }
 
-/// Under `--continue`, a fixed table that fills during Init stops the run: Init
-/// prints the state that did not fit (`<<"init", 4>>`), but no invariant runs on it and Init
-/// generates no later state
+/// Under `--continue`, an Init that passes the slots stops the run once it is checked to its end,
+/// with the prints TLC's Init makes and none of Next's states
 #[test]
-fn a_full_table_in_init_under_continue_stops() {
+fn an_init_past_the_slots_under_continue_stops() {
     let dir = tempfile::tempdir().expect("temp dir");
     let tla = "---- MODULE ContinueFull ----
 EXTENDS Naturals, TLC
@@ -1338,10 +1328,9 @@ Inv == PrintT(<<\"inv\", x>>) /\\ x \\in 0..10
 ====
 ";
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
-    let mut want: Vec<String> = (0..4)
+    let want: Vec<String> = (0..=10)
         .flat_map(|x| [format!("<<\"init\", {x}>>"), format!("<<\"inv\", {x}>>")])
         .collect();
-    want.push("<<\"init\", 4>>".to_string());
     for b in EVERY_BACKEND {
         let extra = ["--continue", "--slots", "4"];
         let (code, v) = check(dir.path(), "ContinueFull", tla, cfg, b, &extra);
@@ -1428,11 +1417,11 @@ I == (1 \\div x) > 0
     }
 }
 
-/// Exact CPU Init with a fixed table (`--slots 4`) admits each kept state in the same ordered walk
-/// that runs Init's prints and checks, stopping on capacity at `x = 4` (prints `0..4`, exit 1)
-/// instead of reaching `I` at `x = 6` or printing `5..8`
+/// Init generates nine states, which pass `--slots 4`, and is checked to its end: `I` fails at
+/// `x = 6` after the prints 0 to 6, as in TLC, and with no failure, or under `--continue`, the
+/// check stops before the next level, past all nine prints
 #[test]
-fn fixed_table_in_plain_init_stops_before_later_prints_and_checks() {
+fn plain_init_past_the_slots_is_printed_and_checked_to_its_end() {
     let dir = tempfile::tempdir().expect("temp dir");
     let inv_tla = "---- MODULE PlainInitFullInv ----
 EXTENDS Naturals, TLC
@@ -1451,7 +1440,7 @@ Next == UNCHANGED x
 ====
 ";
     let plain_cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
-    let want: Vec<String> = (0..=4).map(|x| format!("<<\"init\", {x}>>")).collect();
+    let want: Vec<String> = (0..=8).map(|x| format!("<<\"init\", {x}>>")).collect();
     for b in EVERY_BACKEND {
         for extra in [&["--slots", "4"][..], &["--continue", "--slots", "4"][..]] {
             let (code, v) = check(dir.path(), "PlainInitFullInv", inv_tla, inv_cfg, b, extra);
@@ -1462,6 +1451,13 @@ Next == UNCHANGED x
                     CompiledDecline::Effects
                 };
                 assert_declined(b, code, &v, why);
+                continue;
+            }
+            if !extra.contains(&"--continue") {
+                assert_eq!(code, Some(12), "inv {b} {extra:?}: {v}");
+                assert_eq!(v["violation"]["property"], "I", "inv {b} {extra:?}: {v}");
+                assert_eq!(xs(&v), vec![6], "inv {b} {extra:?}: {v}");
+                assert_eq!(prints(&v), want[..=6], "inv {b} {extra:?}: {v}");
                 continue;
             }
             assert_eq!(code, Some(1), "inv {b} {extra:?}: {v}");
@@ -1600,29 +1596,31 @@ V == IF x = 1 THEN Assert(FALSE, \"view\") ELSE x
     // a Boolean on both branches lets the compiled model reach the same failed VIEW
     let compiled = view_tla.replace("ELSE x", "ELSE TRUE");
     let view_tla = compiled.as_str();
-    for extra in [&[][..], &["--slots", "16"][..]] {
-        let (code, v) = check(
-            dir.path(),
-            "PrunedBeforeViewError",
-            view_tla,
-            view_cfg,
-            "rustc",
-            extra,
-        );
-        assert_eq!(code, Some(75), "view {extra:?}: {v}");
-        assert_eq!(
-            *crate::harness::continued_stop(&v),
-            stopped(2),
-            "view {extra:?}: {v}"
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
+        for extra in [&[][..], &["--slots", "16"][..]] {
+            let (code, v) = check(
+                dir.path(),
+                "PrunedBeforeViewError",
+                view_tla,
+                view_cfg,
+                backend,
+                extra,
+            );
+            assert_eq!(code, Some(75), "view {backend} {extra:?}: {v}");
+            assert_eq!(
+                *crate::harness::continued_stop(&v),
+                stopped(2),
+                "view {backend} {extra:?}: {v}"
+            );
+        }
+        let (spec, conf) = write_spec(dir.path(), "PrunedBeforeViewError", view_tla, view_cfg);
+        let (code, text) = tlc(&spec, &conf, backend, &[]);
+        assert_eq!(code, Some(75), "view tlc {backend}:\n{text}");
+        assert!(
+            text.contains("2 states generated, 0 distinct states found, 0 states left on queue."),
+            "view tlc {backend}:\n{text}"
         );
     }
-    let (spec, conf) = write_spec(dir.path(), "PrunedBeforeViewError", view_tla, view_cfg);
-    let (code, text) = tlc(&spec, &conf, "rustc", &[]);
-    assert_eq!(code, Some(75), "view tlc:\n{text}");
-    assert!(
-        text.contains("2 states generated, 0 distinct states found, 0 states left on queue."),
-        "view tlc:\n{text}"
-    );
 }
 
 /// When an initial temporal atom error triggers TLC's second Init pass and
@@ -1791,10 +1789,12 @@ Inv == IF x = 0 THEN 1 \\div x = 0 ELSE TRUE
     }
 }
 
-/// Conform checks Inv on the pruned x = 0 even when the log starts at x = 1.
-/// BFS stops there with 1 generated, 0 distinct and 0 queued.
+/// A conformance check matches a log against every state Init allows, past a pruned initial state
+/// whose invariant raises. In `ConformCut` the CONSTRAINT prunes `x = 0`, where Inv divides by
+/// zero, so TLC 2026.11.28 BFS stops there (exit 75, `1 generated, 0 distinct, 0 queued`), but the
+/// log `{"x":1}` starts in Init's `x = 1` and conforms, with or without `--no-invariants`
 #[test]
-fn conform_stops_on_a_pruned_invariant_error_unless_disabled() {
+fn conform_keeps_init_past_a_pruned_invariant_error() {
     let dir = tempfile::tempdir().expect("temp dir");
     let tla = "---- MODULE ConformCut ----
 EXTENDS Naturals
@@ -1812,10 +1812,7 @@ Inv == IF x = 0 THEN 1 \\div x = 0 ELSE TRUE
     let stopped =
         serde_json::json!({"depth": 1, "generated": 1, "distinct": 0, "queue": 0, "init": null});
     for b in EVERY_BACKEND {
-        for (extra, exit, verdict) in [
-            (&[][..], 1, "error"),
-            (&["--no-invariants"][..], 0, "conforms"),
-        ] {
+        for extra in [&[][..], &["--no-invariants"][..]] {
             let mut args = vec![
                 "conform",
                 arg(&spec),
@@ -1828,14 +1825,9 @@ Inv == IF x = 0 THEN 1 \\div x = 0 ELSE TRUE
             args.extend_from_slice(extra);
             let out = run(&args);
             let v = json(&out);
-            assert_eq!(out.status.code(), Some(exit), "conform {b} {extra:?}: {v}");
-            assert_eq!(v["verdict"], verdict, "conform {b} {extra:?}: {v}");
-            if exit == 0 {
-                assert_eq!(v["matched"], 1, "{b}: {v}");
-            } else {
-                assert_eq!(v["error"]["kind"], "generation", "{b}: {v}");
-                assert!(v["matched"].is_null(), "{b}: {v}");
-            }
+            assert_eq!(out.status.code(), Some(0), "conform {b} {extra:?}: {v}");
+            assert_eq!(v["verdict"], "conforms", "conform {b} {extra:?}: {v}");
+            assert_eq!(v["matched"], 1, "{b}: {v}");
         }
 
         let (code, v) = check(dir.path(), "ConformCut", tla, cfg, b, &[]);
@@ -1887,16 +1879,18 @@ P == <> (IF x = 0 THEN 1 \\div x = 0 ELSE x = 0)
     }
 
     let (spec, conf) = write_spec(dir.path(), "ViewReplay", tla, cfg);
-    let (code, text) = tlc(&spec, &conf, "rustc", &[]);
-    assert_eq!(code, Some(255), "tlc:\n{text}");
-    assert!(
-        text.contains("Error: The second argument of \\div is 0.\nError: Invariant Inv is violated by the initial state:\nx = 1\n"),
-        "tlc:\n{text}"
-    );
-    assert!(
-        text.contains("2 states generated, 1 distinct states found, 1 states left on queue."),
-        "tlc:\n{text}"
-    );
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
+        let (code, text) = tlc(&spec, &conf, backend, &[]);
+        assert_eq!(code, Some(255), "tlc {backend}:\n{text}");
+        assert!(
+            text.contains("Error: The second argument of \\div is 0.\nError: Invariant Inv is violated by the initial state:\nx = 1\n"),
+            "tlc {backend}:\n{text}"
+        );
+        assert!(
+            text.contains("2 states generated, 1 distinct states found, 1 states left on queue."),
+            "tlc {backend}:\n{text}"
+        );
+    }
 }
 
 /// A fixed table (`--slots`) must dispatch initial-state PROPERTY checks just like a growing
@@ -1951,7 +1945,7 @@ Inv == x # 1
     let err_stopped =
         serde_json::json!({"depth": 1, "generated": 2, "distinct": 2, "queue": 2, "init": null});
 
-    for backend in ["auto", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["auto", "jit", "rustc"]) {
         let run_case = |name: &str, tla: &str, cfg: &str, extra: &[&str]| {
             let (spec, conf) = write_spec(dir.path(), name, tla, cfg);
             let mut args = vec![

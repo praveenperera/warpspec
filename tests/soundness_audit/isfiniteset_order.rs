@@ -5,7 +5,10 @@
 use crate::harness::AUTO_COLD;
 use crate::support::{Tlc, assert_report, check, write_spec};
 
-const ALL_BACKENDS: [&str; 4] = ["interp", AUTO_COLD, "jit", "rustc"];
+const ALL_BACKENDS: crate::harness::BackendList = crate::harness::BackendList {
+    all: &["interp", AUTO_COLD, "jit", "rustc"],
+    fast: &["interp", AUTO_COLD, "jit"],
+};
 
 #[test]
 fn isfiniteset_forces_setpred_emptiness_in_funcset_domain() {

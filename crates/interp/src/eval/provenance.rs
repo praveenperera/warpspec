@@ -7,6 +7,7 @@ use warpspec_sema::evaluation::{Defer, FunctionTarget};
 use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprKind, JavaNative, LocalSlot, OpId, PathEl};
 use warpspec_tlc_value::{tlc_enumerable, val::ValueSources};
 
+use crate::check::{Permutations, failing_images};
 use crate::diagnostic::{Arrangement, BuildSite, ValueSource, Viewed, is_scalar};
 use crate::error::{Fault, R};
 use crate::eval::Machine;
@@ -1074,9 +1075,8 @@ impl<'p> Machine<'p> {
         let each = || {
             let (sets, from) = self.repeated_bounds(binds, env, cx)?;
             let mut entries = Vec::new();
-            let mut keys = Vec::new();
             let bounds = (&sets[..], &from[..]);
-            self.each_binding_keys(binds, bounds, env, &mut keys, &mut |inner, keys| {
+            self.each_entry_key(binds, bounds, env, &mut |inner, keys| {
                 let key = self.listed_key(keys, &from);
                 let (entry, inner) = self.bound_entry(body, inner, &key, &sets)?;
                 entries.push(Entry {
@@ -2314,6 +2314,106 @@ impl<'p> Machine<'p> {
         self.unfingerprinted(v, &from, by, fault)
     }
 
+    /// The sources an error comparing two images of state `built` under `perms` may leave through,
+    /// each once. TLC raises it through each receiver around the parts that do not compare
+    pub(crate) fn images_refused(&self, built: &[Value], perms: &Permutations) -> Vec<ValueSource> {
+        self.unobserved(|| {
+            let mut sources = Vec::new();
+            let listed = failing_images(built, perms, self.budget(), |var, image, least| {
+                let from = self.var_provenance(var, true, &Ctx::CONSTANT);
+                let source = self.image_refused((image, least), (&built[var], &from));
+                if !sources.contains(&source) {
+                    sources.push(source);
+                }
+            });
+            match listed {
+                true => sources,
+                false => vec![ValueSource::Unknown],
+            }
+        })
+    }
+
+    /// The source the error `x.compareTo(y)` raises leaves through, where `x` is a part of an
+    /// image of the value `whole`, or the image itself
+    fn image_refused(&self, (x, y): (&Value, &Value), whole: (&Value, &Provenance)) -> ValueSource {
+        if is_scalar(x) {
+            return ValueSource::Unsourced;
+        }
+        let from = self.image_provenance(x, whole);
+        if matches!(from.source, ValueSource::Built(_)) || from.holds_none() {
+            return from.source;
+        }
+        let pairs: Vec<(&Value, &Value)> = match (x, y) {
+            (Value::Fun(xs, _), Value::Fun(ys, _)) if xs.len() == ys.len() => {
+                let pairs = || xs.iter().zip(ys.iter());
+                let keys = pairs().map(|(a, b)| (&a.0, &b.0));
+                keys.chain(pairs().map(|(a, b)| (&a.1, &b.1))).collect()
+            }
+            (Value::Seq(xs, _), Value::Seq(ys, _)) if xs.len() == ys.len() => {
+                xs.iter().zip(ys.iter()).collect()
+            }
+            (Value::Rec(xs, _), Value::Rec(ys, _))
+                if xs.iter().map(|a| &a.0).eq(ys.iter().map(|b| &b.0)) =>
+            {
+                (xs.iter().zip(ys.iter()))
+                    .map(|(a, b)| (&a.1, &b.1))
+                    .collect()
+            }
+            _ => return ValueSource::Unknown,
+        };
+        // the first two that differ decide the order, or fail
+        let refused = pairs
+            .into_iter()
+            .find_map(|(a, b)| match value::cmp(a, b, self.budget()) {
+                Ok(Ordering::Equal) => None,
+                Ok(Ordering::Less | Ordering::Greater) => Some(ValueSource::Unknown),
+                Err(_) => Some(self.image_refused((a, b), whole)),
+            });
+        leaves_part(Some(refused.unwrap_or(ValueSource::Unknown)), from.source)
+    }
+
+    /// Where `x`, a part of an image of the value `v`, came from. TLC's `permute` gives a part it
+    /// does not change itself, and makes any other with no source
+    fn image_provenance(&self, x: &Value, (v, from): (&Value, &Provenance)) -> Provenance {
+        let mut found = Vec::new();
+        self.shared_parts(x, (v, from), &mut found);
+        match &found[..] {
+            [] => Provenance::of(ValueSource::Unsourced),
+            [one, rest @ ..] if rest.iter().all(|other| other == one) => one.clone(),
+            [one, rest @ ..] if rest.iter().all(|other| other.source == one.source) => {
+                Provenance::of(one.source)
+            }
+            _ => Provenance::UNKNOWN,
+        }
+    }
+
+    /// Adds to `found` where each part of `v` that is the object `x` came from
+    fn shared_parts(
+        &self,
+        x: &Value,
+        (v, from): (&Value, &Provenance),
+        found: &mut Vec<Provenance>,
+    ) {
+        if value::shares(x, v) {
+            found.push(Provenance {
+                source: self.settled_source(v, from),
+                ..from.clone()
+            });
+            return;
+        }
+        let budget = self.budget();
+        for member in warpspec_tlc_value::set_enum_items(v)
+            .into_iter()
+            .flat_map(|xs| xs.iter())
+        {
+            self.shared_parts(x, (member, &from.member(member, budget)), found);
+        }
+        for (k, entry) in entries(v).unwrap_or_default() {
+            self.shared_parts(x, (&k, &from.key(&k, budget)), found);
+            self.shared_parts(x, (&entry, &from.part(&k, budget)), found);
+        }
+    }
+
     /// The first part of `v` that TLC cannot build, list or sort, none where the interpreter
     /// finds no such part
     fn refusing_part(&self, v: &Value, from: &Provenance, by: Settling) -> Option<Refused> {
@@ -2373,6 +2473,7 @@ impl<'p> Machine<'p> {
                     }
                 }
             },
+            Value::Misread(m) => return self.refusing_part(m.look(), from, by),
             Value::Set(xs) => in_members(xs),
             Value::Seq(..) | Value::Rec(..) | Value::Fun(..) => {
                 (entries(v)?.iter()).find_map(|(k, x)| {

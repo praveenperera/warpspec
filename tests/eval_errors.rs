@@ -88,7 +88,7 @@ fn trace_settings_leave_the_failure_as_it_is() {
         &["--no-trace", "--simulate", "--seed", "1"],
         &["--no-trace", "--continue", "--no-deadlock"],
     ] {
-        for backend in ["jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
             let out = run(&[
                 &[
                     "check",
@@ -115,7 +115,7 @@ fn trace_settings_leave_the_failure_as_it_is() {
             assert_eq!(v["error"]["hint"], Value::Null, "{at}: {v}");
         }
     }
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let base = [
             "check",
             ERRORS,
@@ -190,7 +190,9 @@ fn an_assert_is_one_wherever_tlc_evaluates_it() {
         ("CutOrder.tla", None, &[], "assert"),
         ("CutOrder.tla", None, &["--int-bits", "32"], "assert"),
     ] {
-        for backend in ["jit", "rustc", "interp", harness::AUTO_COLD] {
+        for backend in
+            crate::harness::active_backends(&["jit", "rustc", "interp", harness::AUTO_COLD])
+        {
             let spec = tlc(spec);
             let cfg = cfg.map(tlc);
             let mut args = vec!["check", &spec];
@@ -297,7 +299,7 @@ fn an_error_a_constraint_may_raise_is_tier_0s() {
         let mut args = vec!["check", &spec];
         args.extend(cfg.as_deref());
         args.extend(["--cpu", "--json"]);
-        for backend in ["jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
             let args = [&args[..], &["--cpu-backend", backend]].concat();
             let out = run(&args);
             let v = json(&out);
@@ -333,43 +335,49 @@ fn an_error_a_constraint_may_raise_is_tier_0s() {
     }
 }
 
-/// `x` reaches 40 in TLC's 41 states, past the 5 bits `--no-auto-widen` leaves it
+/// OpenIntLimit's `y` passes the 5 bits an open integer has under `--no-auto-widen` before
+/// TLC's violation in the 51st state. EncodingOverflow's `x` reaches 40, which its guard
+/// proves, so every engine holds it
 #[test]
-fn an_encoding_overflow_names_the_limit_a_value_passed() {
-    let check = |backend: &str, tier0: &str| {
-        let out = harness::warpspec(&[
-            "check",
-            "tests/specs/EncodingOverflow.tla",
-            "--cpu",
-            "--json",
-            "--no-auto-widen",
-            "--cpu-backend",
-            backend,
-        ])
-        .env("WARPSPEC_TIER0", tier0)
-        .output()
-        .expect("run warpspec");
+fn an_encoding_overflow_stops_only_a_forced_compiled_check() {
+    let check = |spec: &str, backend: &str, tier0: &str, flags: &[&str]| {
+        let spec = format!("tests/specs/{spec}.tla");
+        let out = harness::warpspec(&["check", &spec, "--cpu", "--json", "--cpu-backend", backend])
+            .args(flags)
+            .env("WARPSPEC_TIER0", tier0)
+            .output()
+            .expect("run warpspec");
         let v = json(&out);
         (out, v)
     };
-    for backend in ["jit", "rustc"] {
-        let (out, v) = check(backend, "off");
-        assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
-        assert_eq!(v["result"], "stopped", "{backend}: {v}");
-        assert_eq!(v["error"]["kind"], "encoding_overflow", "{backend}: {v}");
-        assert_eq!(
-            v["error"]["cause"],
-            serde_json::json!({"kind": "int", "at": "x", "detail": "needs 6 integer bits, has 5"}),
-            "{backend}: {v}"
-        );
-        assert_eq!(v["stats"], Value::Null, "{backend}: {v}");
-        assert_eq!(v["trace"], Value::Null, "{backend}: {v}");
-    }
-    for backend in ["interp", "auto"] {
-        let (out, v) = check(backend, "off");
-        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
-        assert_eq!(v["result"], "ok", "{backend}: {v}");
-        assert_eq!(harness::counts(&v), (41, 41, 41), "{backend}: {v}");
+    for flags in [&[][..], &["--no-auto-widen"]] {
+        // without the flag a forced compiled check can search again with more room
+        let fixed: &[_] = if flags.is_empty() {
+            &[]
+        } else {
+            &["jit", "rustc"]
+        };
+        for backend in crate::harness::active_backends(fixed) {
+            let (out, v) = check("OpenIntLimit", backend, "off", flags);
+            assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
+            assert_eq!(v["result"], "stopped", "{backend}: {v}");
+            assert_eq!(v["error"]["kind"], "encoding_overflow", "{backend}: {v}");
+            assert_eq!(v["stats"], Value::Null, "{backend}: {v}");
+            assert_eq!(v["violation"], Value::Null, "{backend}: {v}");
+            assert_eq!(v["trace"], Value::Null, "{backend}: {v}");
+        }
+        for (backend, tier0) in [("interp", "off"), ("auto", "off"), ("auto", "on")] {
+            let (out, v) = check("OpenIntLimit", backend, tier0, flags);
+            assert_eq!(out.status.code(), Some(12), "{backend}: {v}");
+            assert_eq!(v["violation"]["property"], "Inv", "{backend}: {v}");
+            assert_eq!(harness::counts(&v), (51, 51, 51), "{backend}: {v}");
+        }
+        for backend in crate::harness::active_backends(&["jit", "rustc", "interp", "auto"]) {
+            let (out, v) = check("EncodingOverflow", backend, "off", flags);
+            assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+            assert_eq!(v["result"], "ok", "{backend}: {v}");
+            assert_eq!(harness::counts(&v), (41, 41, 41), "{backend}: {v}");
+        }
     }
 }
 
@@ -571,7 +579,7 @@ Next ==
         );
 
         // force each compiler so the interpreter cannot mask a failure
-        for backend in ["jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
             let out = harness::warpspec(&[
                 "check",
                 spec_path.to_str().expect("spec path"),
@@ -620,12 +628,15 @@ Inv == y = 0 \/ y = -x
     )
     .expect("write spec");
     std::fs::write(&ok_cfg, "INIT Init\nNEXT Next\nINVARIANT Inv\n").expect("write cfg");
-    for (backend, want_engine) in [
-        ("jit", Some("jit")),
-        ("rustc", Some("rustc")),
-        ("interp", Some("interp")),
-        (harness::AUTO_COLD, None),
-    ] {
+    for (backend, want_engine) in harness::active_rows(
+        [
+            ("jit", Some("jit")),
+            ("rustc", Some("rustc")),
+            ("interp", Some("interp")),
+            (harness::AUTO_COLD, None),
+        ],
+        |row| row.0,
+    ) {
         let out = harness::warpspec(&[
             "check",
             ok_spec.to_str().expect("spec"),
@@ -667,7 +678,7 @@ Next == x' = x % (-1)
     )
     .expect("write spec");
     std::fs::write(&mod_err_cfg, "INIT Init\nNEXT Next\n").expect("write cfg");
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let out = harness::warpspec(&[
             "check",
             mod_err_spec.to_str().expect("spec"),

@@ -36,6 +36,7 @@ mod sets;
 mod unary;
 mod varying;
 
+use crate::pipeline::DeclineRule;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -65,7 +66,7 @@ use crate::pipeline::core_ir::{
     FoldSource, SetSource, Stmt, TempId,
 };
 use crate::pipeline::specialize::sorts;
-use crate::pipeline::symmetry::Group;
+use crate::pipeline::symmetry::{CanonMode, Group};
 use crate::pipeline::types::{DeclineReason, Sort};
 
 pub use action::{Cursor, Role, SinkWalk};
@@ -92,6 +93,8 @@ pub struct Lowering<'m> {
     pub view: Option<ViewKey<'m>>,
     /// The cfg's SYMMETRY, whose least image of a state stands for it in every key
     pub symmetry: Option<&'m Group>,
+    /// Which of its permutations `canon` walks
+    pub symmetry_mode: Option<&'m CanonMode>,
     /// The temporaries read only as the set of a membership test
     pub tested: &'m HashSet<TempId>,
     /// The temporaries that are a state variable or an update of one
@@ -234,10 +237,8 @@ impl Lowering<'_> {
     }
 
     /// Declines a construct the walk cannot lower
-    pub fn no<T>(&self, why: impl Into<String>) -> LR<T> {
-        Err(Stop::Decline(DeclineReason::UnsupportedFeature {
-            why: why.into(),
-        }))
+    pub fn no<T>(&self, rule: DeclineRule, why: impl Into<String>) -> LR<T> {
+        Err(Stop::Decline(rule.with_detail(why)))
     }
 
     /// Declines an effect the walk cannot do as TLC does
@@ -699,7 +700,10 @@ impl<'m> Ctx<'m> {
             },
             CoreVal::Static(c) => match rep.konst(c, self.u())? {
                 Some(x) => Ok(x),
-                None => self.l.no(format!("the constant {c} in its use's form")),
+                None => self.l.no(
+                    DeclineRule::IncompatibleRegisterForm,
+                    format!("the constant {c} in its use's form"),
+                ),
             },
         }
     }
@@ -731,12 +735,16 @@ impl<'m> Ctx<'m> {
                 let (Some(f), Some(r)) =
                     (self.l.fields.get(x.index()), self.l.var_reps.get(x.index()))
                 else {
-                    return self.l.no("a read of an unknown variable");
+                    return self.l.no(
+                        DeclineRule::IncompatibleRegisterForm,
+                        "a read of an unknown variable",
+                    );
                 };
                 if r != rep {
-                    return self
-                        .l
-                        .no("a variable read in another form than its layout's");
+                    return self.l.no(
+                        DeclineRule::IncompatibleRegisterForm,
+                        "a variable read in another form than its layout's",
+                    );
                 }
                 self.l.codecs.read(b, state, (x, None), (f, r), u)
             }

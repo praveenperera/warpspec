@@ -175,7 +175,7 @@ fn the_matching_action_sets_the_limit_of_recovery() {
         include_str!("../specs/FamilyCut.tla"),
         include_str!("../specs/FamilyCut.cfg"),
     );
-    for b in CONTINUE {
+    for b in crate::harness::active_backends(&CONTINUE) {
         let (code, text) = tlc(d, b, &["FamilyCut"]);
         assert_eq!(code, Some(12), "{b}: {text}");
         assert!(
@@ -192,7 +192,7 @@ fn the_matching_action_sets_the_limit_of_recovery() {
     write_spec(d, "TraceMaxSetPlain", MAX_SET_PLAIN, cfg);
     write_spec(d, "TraceSameAction", SAME_ACTION, cfg);
     write_spec(d, "TraceOtherAction", OTHER_ACTION, cfg);
-    for b in CONTINUE {
+    for b in crate::harness::active_backends(&CONTINUE) {
         let (code, text) = tlc(d, b, &["-maxSetSize", "4", "TraceMaxSetPlain"]);
         assert_eq!(code, Some(12), "TraceMaxSetPlain {b}: {text}");
         assert!(
@@ -204,12 +204,12 @@ fn the_matching_action_sets_the_limit_of_recovery() {
         );
     }
     // both slots belong to one action, so its error ends the trace after Init
-    for b in CONTINUE {
+    for b in crate::harness::active_backends(&CONTINUE) {
         let (code, text) = tlc(d, b, &["TraceSameAction"]);
         assert_eq!(code, Some(12), "TraceSameAction {b}: {text}");
         assert!(
-            text.contains("State 1:")
-                && text.contains("x = 0")
+            text.contains("State 1: <Initial predicate>\nx = 0")
+                && text.contains("The exception was a tlc2.tool.EvalException")
                 && !text.contains("State 2:")
                 && text.contains(
                     "2 states generated, 2 distinct states found, 0 states left on queue."
@@ -370,29 +370,24 @@ fn module(name: &str, next: &str, inv: &str) -> String {
 /// step from the whole of the failing successor's action, and an error doing so stops it
 /// there. TLC 2026.11.28 (`-workers 1`) stops each of these with 2 generated and 2 distinct,
 /// none left on the queue, and only `x = 0` of the trace: `-maxSetSize 4` against the eight
-/// successors of one action, for a false invariant (75) or one that fails to evaluate (75),
-/// and a division by zero later in the action, for a false invariant (255) or one that fails
-/// to evaluate (255). The search once reported the false invariant and went on (exit 0, 9
-/// distinct), printed the two-state trace, or kept the successor queued. These printer exceptions
-/// interrupt the usual failure handling, so
-/// no engine may use the verdict and counts of a completed replay
+/// successors of one action (75), and a division by zero later in the action (255). The
+/// search once reported the false invariant and went on (exit 0, 9 distinct), printed the
+/// two-state trace, or kept the successor queued. A false invariant has no replay to give the
+/// exit, so no engine answers
 #[test]
 fn continue_stops_where_tlc_fails_printing_a_trace() {
     let dir = tempfile::tempdir().expect("temp dir");
     let d = dir.path();
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
-    let raising = "IF x = 1 THEN <<1>>[2] = 1 ELSE TRUE";
     let wide = "Next == x = 0 /\\ x' \\in 1..8";
     let same = "Next == x = 0 /\\ \\E i \\in 1..2 : x' = IF i = 2 THEN 1 \\div 0 ELSE i";
-    let cases: [(&str, &str, &str, &[&str]); 4] = [
-        ("ContinueWide", wide, "x # 1", &["-maxSetSize", "4"]),
-        ("ContinueWideRaise", wide, raising, &["-maxSetSize", "4"]),
-        ("ContinueSameAction", same, "x # 1", &[]),
-        ("ContinueSameActionRaise", same, raising, &[]),
+    let cases: [(&str, &str, &[&str]); 2] = [
+        ("ContinueWide", wide, &["-maxSetSize", "4"]),
+        ("ContinueSameAction", same, &[]),
     ];
-    for (name, next, inv, flags) in cases {
-        write_spec(d, name, &module(name, next, inv), cfg);
-        for b in CONTINUE {
+    for (name, next, flags) in cases {
+        write_spec(d, name, &module(name, next, "x # 1"), cfg);
+        for b in crate::harness::active_backends(&CONTINUE) {
             let mut args = vec!["-continue"];
             args.extend_from_slice(flags);
             args.push(name);
@@ -401,16 +396,65 @@ fn continue_stops_where_tlc_fails_printing_a_trace() {
             assert!(!text.contains("State 2:"), "{name} on {b}: {text}");
         }
     }
-    // without -continue, TLC's error printing the trace to an invariant's own error ends the
-    // run before the replay that gives its exit (76 with 9 distinct): it exits 75 with 2
-    // generated and 2 distinct
-    for b in CONTINUE {
-        let (code, text) = tlc(d, b, &["-maxSetSize", "4", "ContinueWideRaise"]);
-        assert_eq!(code, Some(1), "ContinueWideRaise on {b}: {text}");
-        assert!(
-            !text.contains("State 2:"),
-            "ContinueWideRaise on {b}: {text}"
+}
+
+/// The last step of an invariant's own error cannot be printed where its action raises on a
+/// later successor or passes `-maxSetSize`. TLC 2026.11.28 reports the printer's exception
+/// (`ModelChecker.printTraceAndStop` catches it) and still replays the step, which meets the
+/// same error building the action and takes its exit: a division by zero (255), a false Assert
+/// (14), and nine states past a limit of 4 (75), each with 2 generated and only `x = 0`
+/// printed. A pruned successor is not counted among the distinct states. `-continue` prints the
+/// trace again for each time it reports the error and ends the same way
+#[test]
+fn an_invariant_error_whose_trace_cannot_be_printed_exits_as_its_replay() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let d = dir.path();
+    let raises = "IF x = 1 THEN <<1>>[2] = 1 ELSE TRUE";
+    let asserts = "x # 1 \\/ Assert(FALSE, \"no\")";
+    let same = "x = 0 /\\ \\E i \\in 1..2 : x' = IF i = 2 THEN 1 \\div 0 ELSE i";
+    let late = "x < 2 /\\ \\E i \\in 1..2 : x' = IF i = 2 THEN Assert(FALSE, \"late\") ELSE x + i";
+    let wide = "x = 0 /\\ x' \\in 1..8";
+    let cases = [
+        ("PrinterSame", same, raises, false, 255),
+        ("PrinterSameAssert", same, asserts, false, 255),
+        ("PrinterSamePruned", same, raises, true, 255),
+        ("PrinterSamePrunedAssert", same, asserts, true, 255),
+        ("PrinterLate", late, raises, false, 14),
+        ("PrinterLateAssert", late, asserts, false, 14),
+        ("PrinterWide", wide, raises, false, 75),
+        ("PrinterWideAssert", wide, asserts, false, 75),
+        ("PrinterWidePruned", wide, raises, true, 75),
+    ];
+    for (name, next, inv, pruned, want) in cases {
+        write_spec(
+            d,
+            name,
+            &format!(
+                "---- MODULE {name} ----\nEXTENDS Integers, Sequences, TLC\nVARIABLE x\nInit == x = 0\nNext == {next}\nInv == {inv}\nKeep == x = 0\n====\n"
+            ),
+            &format!(
+                "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n{}",
+                if pruned { "CONSTRAINT Keep\n" } else { "" }
+            ),
         );
+        let distinct = if pruned { 1 } else { 2 };
+        for b in crate::harness::active_backends(&CONTINUE) {
+            for continues in [false, true] {
+                let mut args = vec!["-maxSetSize", "4"];
+                args.extend(continues.then_some("-continue"));
+                args.push(name);
+                let (code, text) = tlc(d, b, &args);
+                let at = format!("{name} {args:?} on {b}: {text}");
+                assert_eq!(code, Some(want), "{at}");
+                let totals = format!(
+                    "2 states generated, {distinct} distinct states found, 0 states left on queue."
+                );
+                assert!(text.contains(&totals), "{at}");
+                let traces = text.matches("State 1: <Initial predicate>").count();
+                assert!(traces == 1 || continues && traces > 1, "{at}");
+                assert!(!text.contains("State 2:"), "{at}");
+            }
+        }
     }
 }
 
@@ -430,7 +474,7 @@ fn continue_prints_a_trace_whose_rebuild_stops_before_a_later_action_s_error() {
         &module(name, next, "x # 1"),
         "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
     );
-    for b in CONTINUE {
+    for b in crate::harness::active_backends(&CONTINUE) {
         let (code, text) = tlc(d, b, &["-continue", name]);
         assert_eq!(code, Some(255), "{b}: {text}");
         assert!(
@@ -466,7 +510,7 @@ fn a_continued_stop_s_trace_past_the_trace_limit_stops_the_run() {
             ),
             "INIT Init\nNEXT Next\n",
         );
-        for b in CONTINUE {
+        for b in crate::harness::active_backends(&CONTINUE) {
             for (hide, shown) in [(None, shown), (Some("--no-trace"), None)] {
                 let mut flags = ["--continue", "--trace-limit", limit].to_vec();
                 flags.extend(hide);
@@ -499,7 +543,7 @@ fn inline_disjuncts_recover_as_separate_actions() {
         &module(name, "Next == x' = 1 \\/ x' = x \\div 0", "x # 1"),
         "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
     );
-    for b in CONTINUE {
+    for b in crate::harness::active_backends(&CONTINUE) {
         let (code, text) = tlc(d, b, &["-continue", name]);
 
         assert_eq!(code, Some(255), "{b}: {text}");
@@ -539,7 +583,7 @@ fn continue_refuses_a_trace_tlc_recovers_another_way() {
     ];
     for (name, tla, cfg) in cases {
         write_spec(d, name, tla, cfg);
-        for b in CONTINUE {
+        for b in crate::harness::active_backends(&CONTINUE) {
             let (code, text) = tlc(d, b, &["-continue", name]);
             assert_eq!(code, Some(1), "{name} on {b}: {text}");
             assert!(!text.contains("State 2:"), "{name} on {b}: {text}");
@@ -577,7 +621,7 @@ fn continue_keeps_the_registers_tlc_s_trace_recovery_writes() {
         ),
         "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
     );
-    for b in CONTINUE {
+    for b in crate::harness::active_backends(&CONTINUE) {
         let (code, text) = tlc(d, b, &["-continue", writes]);
         if matches!(b, "interp" | AUTO_COLD) {
             assert_eq!(code, Some(255), "{writes} on {b}: {text}");
@@ -617,7 +661,7 @@ fn continue_keeps_the_registers_tlc_s_trace_recovery_writes() {
         ),
         "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
     );
-    for b in CONTINUE {
+    for b in crate::harness::active_backends(&CONTINUE) {
         let (code, text) = tlc(d, b, &["-continue", late]);
         let (pcode, ptext) = tlc(d, b, &["-continue", prints]);
         let quiet = ["--continue", "--no-trace", "--threads", "1"].map(String::from);
@@ -700,7 +744,7 @@ fn tlc_holds_an_initial_state_it_prints_a_successor_s_trace_from() {
             ),
             cfg,
         );
-        for b in CONTINUE {
+        for b in crate::harness::active_backends(&CONTINUE) {
             let (code, text) = tlc(d, b, &["-continue", "-deadlock", name]);
             if matches!(b, "jit" | "rustc") {
                 assert_eq!(code, Some(1), "{name} on {b}: {text}");
@@ -722,7 +766,7 @@ fn tlc_holds_an_initial_state_it_prints_a_successor_s_trace_from() {
         ),
         cfg,
     );
-    for b in CONTINUE {
+    for b in crate::harness::active_backends(&CONTINUE) {
         let Some((code, text)) = transcript(d, b, &[name]) else {
             continue;
         };
@@ -759,7 +803,7 @@ Keep == x # 1
 ===="#,
             &format!("INIT Init\nNEXT Next\nINVARIANT Inv\nPOSTCONDITION Post\n{constraint}\n"),
         );
-        for b in CONTINUE {
+        for b in crate::harness::active_backends(&CONTINUE) {
             let answer = transcript(
                 dir.path(),
                 b,
@@ -819,7 +863,7 @@ fn a_first_state_tlc_recovers_as_a_pruned_twin_is_refused() {
         ),
         "CONSTANTS a = a\n b = b\nINIT Init\nNEXT Next\nINVARIANT Inv\nCONSTRAINT C\nSYMMETRY Perms\nCHECK_DEADLOCK FALSE\n",
     );
-    for b in CONTINUE {
+    for b in crate::harness::active_backends(&CONTINUE) {
         for flags in [&[][..], &["-continue"]] {
             let mut args = flags.to_vec();
             args.push(name);
@@ -873,7 +917,7 @@ fn continue_checks_every_trace_tlc_recovers_past_a_pruned_state() {
     ];
     for (name, tla, cfg) in &cases {
         let (p, c) = write_spec(d, name, tla, cfg);
-        for b in CONTINUE {
+        for b in crate::harness::active_backends(&CONTINUE) {
             // without -continue TLC also recovers the pruned twin and exits 1
             if *name == "ContinueSymmetryQuiet" {
                 for flags in [&["--no-trace"][..], &["--trace-limit", "1"]] {
@@ -925,7 +969,7 @@ fn a_raised_invariant_rebuilds_only_its_own_action() {
         ),
         "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
     );
-    for b in CONTINUE {
+    for b in crate::harness::active_backends(&CONTINUE) {
         let compiled = matches!(b, "jit" | "rustc");
         for flags in [&["--continue"][..], &["--continue", "--no-trace"]] {
             let extra: Vec<String> = flags.iter().map(|f| f.to_string()).collect();
@@ -989,7 +1033,7 @@ fn continue_checks_a_deadlock_s_trace_recovery() {
     ];
     for (name, tla, cfg, flags) in cases {
         write_spec(d, name, tla, cfg);
-        for b in CONTINUE {
+        for b in crate::harness::active_backends(&CONTINUE) {
             let mut args = vec!["-continue"];
             args.extend_from_slice(flags);
             args.push(name);
@@ -1025,7 +1069,7 @@ fn the_last_step_s_rebuild_reads_its_level_and_repeats_prints() {
         ),
         cfg,
     );
-    for b in CONTINUE {
+    for b in crate::harness::active_backends(&CONTINUE) {
         let (code, text) = tlc(d, b, &["-continue", level]);
         if forced(b) {
             for (code, text) in [(code, text), tlc(d, b, &["-continue", prints])] {
@@ -1085,7 +1129,7 @@ fn continue_refuses_a_view_that_writes_registers_past_a_recovery() {
         ),
         "INIT Init\nNEXT Next\nINVARIANT Inv\nINVARIANT Late\nVIEW V\nCHECK_DEADLOCK FALSE\n",
     );
-    for b in CONTINUE {
+    for b in crate::harness::active_backends(&CONTINUE) {
         let (code, text) = tlc(d, b, &["-continue", name]);
         assert_eq!(code, Some(1), "{b}: {text}");
         assert!(!text.contains("states left on queue"), "{b}: {text}");
@@ -1156,7 +1200,7 @@ fn exact_actions_need_no_second_startup_draw() {
         } else {
             &["jit", "rustc"]
         };
-        for &b in backends {
+        for b in crate::harness::active_backends(backends) {
             let (code, text) = tlc(d, b, &[name]);
             assert_eq!(code, Some(255), "{b}: {text}");
             assert!(
@@ -1251,7 +1295,7 @@ Inv == x # 1
                 "{text}"
             );
         }
-        for b in CONTINUE {
+        for b in crate::harness::active_backends(&CONTINUE) {
             if let Some((code, text)) = transcript(dir.path(), b, &[name]) {
                 assert_eq!(code, Some(12), "{name} {b}: {text}");
                 assert_eq!(
@@ -1305,7 +1349,7 @@ Perms == Permutations({a, b})
                 "{text}"
             );
         }
-        for b in CONTINUE {
+        for b in crate::harness::active_backends(&CONTINUE) {
             for storage in crate::support::modes(dir.path(), b) {
                 for display in [&["--no-trace"][..], &["--trace-limit", "1"]] {
                     let mut flags = storage.clone();
@@ -1340,7 +1384,7 @@ fn hidden_continued_traces_keep_the_violation_and_totals() {
             "{text}"
         );
     }
-    for backend in CONTINUE {
+    for backend in crate::harness::active_backends(&CONTINUE) {
         for display in [&["--no-trace"][..], &["--trace-limit", "1"]] {
             let mut flags = vec!["--continue".to_string()];
             flags.extend(display.iter().map(|s| s.to_string()));
@@ -1435,7 +1479,7 @@ Inv == x # 2
             "{text}"
         );
     }
-    for backend in CONTINUE {
+    for backend in crate::harness::active_backends(&CONTINUE) {
         for display in [&[][..], &["--no-trace"], &["--trace-limit", "1"]] {
             let mut flags = vec!["--threads".into(), "1".into()];
             flags.extend(display.iter().map(|s| s.to_string()));
@@ -1566,7 +1610,7 @@ Keep == x < 2
 "#,
         "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTRAINT Keep\nCHECK_DEADLOCK FALSE\n",
     );
-    for backend in CONTINUE {
+    for backend in crate::harness::active_backends(&CONTINUE) {
         let (code, v) = check(&p, &c, backend, &["--threads".into(), "1".into()]);
         if forced(backend) {
             Decline::Effects.assert(backend, code, &v);
@@ -1608,7 +1652,7 @@ Small == x < 3
         );
         assert!(!text.contains("State 2:"), "{text}");
     }
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let (code, v) = check(&p, &c, backend, &["--threads".into(), "1".into()]);
         assert_eq!(code, Some(1), "{backend}: {v}");
         assert_eq!(v["result"], "stopped", "{v}");
@@ -1680,7 +1724,7 @@ Next == A \/ B"#,
                 "{text}"
             );
         }
-        for backend in ["jit", "rustc", "interp", AUTO_COLD] {
+        for backend in crate::harness::active_backends(&["jit", "rustc", "interp", AUTO_COLD]) {
             let (code, v) = check(&p, &c, backend, &[]);
             if matches!(backend, "jit" | "rustc") {
                 assert_eq!(code, Some(1), "{backend}: {v}");
@@ -1738,7 +1782,7 @@ Inv == PrintT(<<"inv", x>>)
             );
             assert_eq!(text.contains(r#"<<"inv", 3>>"#), !inv.is_empty(), "{text}");
         }
-        for backend in ["jit", "rustc", "interp", AUTO_COLD] {
+        for backend in crate::harness::active_backends(&["jit", "rustc", "interp", AUTO_COLD]) {
             for (mode, (code, v)) in crate::support::check_modes(&changed, &cfg, &[], backend) {
                 if matches!(backend, "interp" | AUTO_COLD) {
                     assert_eq!(code, Some(14), "{mode}: {v}");
@@ -1779,7 +1823,7 @@ Inv == PrintT(x) /\ Assert(x # 1, "boom")
         if let Some(text) = java_tlc(dir.path(), "ReplaySeen", false, 76) {
             assert_eq!(text.lines().any(|line| line == "2"), extra, "{text}");
         }
-        for backend in ["jit", "rustc", "interp", AUTO_COLD] {
+        for backend in crate::harness::active_backends(&["jit", "rustc", "interp", AUTO_COLD]) {
             let (code, v) = check(&p, &c, backend, &[]);
             if forced(backend) {
                 Decline::Effects.assert(backend, code, &v);
@@ -1811,7 +1855,7 @@ Con == PrintT(x) /\ Assert(x = 0, "stop")
 "#,
         "INIT Init\nNEXT Next\nCONSTRAINT Con\n",
     );
-    for backend in CONTINUE {
+    for backend in crate::harness::active_backends(&CONTINUE) {
         let (code, v) = check(&p, &c, backend, &[]);
         if forced(backend) {
             Decline::Effects.assert(backend, code, &v);
@@ -1861,7 +1905,7 @@ Con == PrintT(<<"con", x>>)
                 prints
             );
         }
-        for backend in ["jit", "rustc", "interp", AUTO_COLD] {
+        for backend in crate::harness::active_backends(&["jit", "rustc", "interp", AUTO_COLD]) {
             let (code, v) = check(&p, &c, backend, &[]);
             if forced(backend) {
                 Decline::Effects.assert(backend, code, &v);
@@ -1918,7 +1962,7 @@ Valid == IF x = 1 THEN Assert(FALSE, "boom") ELSE TRUE
                 usize::from(check_kind == "INVARIANT")
             );
         }
-        for backend in ["jit", "rustc", "interp", AUTO_COLD] {
+        for backend in crate::harness::active_backends(&["jit", "rustc", "interp", AUTO_COLD]) {
             let (code, v) = check(&p, &c, backend, &[]);
             if !forced(backend) {
                 assert_eq!(code, Some(exit), "{backend}: {v}");
@@ -1969,7 +2013,7 @@ Valid == IF x = 2 THEN Assert(FALSE, "boom") ELSE TRUE
                 steps.map(|x| format!(r#"<<"n", {x}>>"#))
             );
         }
-        for backend in ["jit", "rustc", "interp", AUTO_COLD] {
+        for backend in crate::harness::active_backends(&["jit", "rustc", "interp", AUTO_COLD]) {
             let (code, v) = check(&p, &c, backend, &["--continue".into()]);
             if forced(backend) {
                 crate::startup_checks::assert_unsupported(code, &v, CONTINUED_EFFECTS, &[]);
@@ -2035,7 +2079,7 @@ Valid == IF x = 2 THEN Assert(FALSE, "boom") ELSE TRUE
                 repeated
             );
         }
-        for backend in ["jit", "rustc", "interp", AUTO_COLD] {
+        for backend in crate::harness::active_backends(&["jit", "rustc", "interp", AUTO_COLD]) {
             let (code, v) = check(&p, &c, backend, &["--continue".into()]);
             if forced(backend) {
                 crate::startup_checks::assert_unsupported(code, &v, CONTINUED_EFFECTS, &[]);
@@ -2091,7 +2135,7 @@ Inv == x # 1
             "{text}"
         );
     }
-    for backend in CONTINUE {
+    for backend in crate::harness::active_backends(&CONTINUE) {
         let (code, v) = check(&p, &c, backend, &["--threads".into(), "1".into()]);
         if forced(backend) {
             Decline::Effects.assert(backend, code, &v);
@@ -2138,7 +2182,7 @@ Inv == x # 3
             ["x = 0"]
         );
     }
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let (code, v) = check(&p, &c, backend, &["--threads".into(), "1".into()]);
         assert_eq!(code, Some(1), "{backend}: {v}");
         assert_eq!(v["result"], "stopped", "{v}");
@@ -2167,7 +2211,7 @@ After == PrintT(<<"AFTER", TLCGet(0), TLCGet("level")>>)
 "#,
         "INIT Init\nNEXT Next\nINVARIANT Inv\nPOSTCONDITION After\nCHECK_DEADLOCK FALSE\n",
     );
-    for b in CONTINUE {
+    for b in crate::harness::active_backends(&CONTINUE) {
         let dump = format!("{b}.json");
         let Some((code, text)) = transcript(dir.path(), b, &["-dumpTrace", "json", &dump, name])
         else {
@@ -2211,7 +2255,7 @@ After == PrintT(<<"AFTER", TLCGet(0), TLCGet("level")>>)
 "#,
         "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nPOSTCONDITION After\n",
     );
-    for b in CONTINUE {
+    for b in crate::harness::active_backends(&CONTINUE) {
         let dump = format!("{b}.json");
         let answer = transcript(dir.path(), b, &["-dumpTrace", "json", &dump, name]);
         assert!(!dir.path().join(dump).exists(), "{b}");
@@ -2248,7 +2292,7 @@ After == PrintT(<<"AFTER", TLCGet("level")>>)
 "#,
         "INIT Init\nNEXT Next\nINVARIANT Inv\nPOSTCONDITION After\n",
     );
-    for b in CONTINUE {
+    for b in crate::harness::active_backends(&CONTINUE) {
         let dump = format!("{b}.json");
         let answer = transcript(dir.path(), b, &["-dumpTrace", "json", &dump, name]);
         assert!(!dir.path().join(dump).exists(), "{b}");

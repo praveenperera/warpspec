@@ -43,6 +43,7 @@ mod locals;
 mod locations;
 mod modules;
 mod options;
+mod outputs;
 mod passed_operators;
 mod possible;
 mod program;
@@ -57,14 +58,15 @@ pub(crate) use effects::{calls_local, op_effectful, reaches_global_effect};
 use modules::Scoping;
 pub(crate) use modules::{load, load_under};
 pub use options::{
-    AfterAssigned, DEFAULT_MAX_SET_SIZE, FinalizerOwner, Options, ViewTraceOption, WorkerChoice,
+    AfterAssigned, CycleSearch, DEFAULT_MAX_SET_SIZE, FinalizerOwner, Options, ViewTraceOption,
+    WorkerChoice,
 };
+pub(crate) use outputs::InputRole;
+pub use outputs::{OutputClash, OutputPath, Outputs, settled};
 pub(crate) use possible::ProgramCheck;
 pub use program::{FrozenProgram, Program, SourceDeps, SpecLoc};
-pub(crate) use program::{
-    InitNode, InitSource, LoadMode, OnFull, PropPart, SpecConstant, SpecEntry,
-};
-use repeats::{LoadedNames, Place, Repeat};
+pub(crate) use program::{InitNode, InitSource, LoadMode, PropPart, SpecConstant, SpecEntry};
+use repeats::{Difference, LoadedNames, Place, Repeat};
 
 /// A load's result: a refusal, or an error in the spec or cfg as TLC reports it
 type L<T> = Result<T, Stop>;
@@ -138,6 +140,18 @@ struct CfgFaults {
     constants: HashMap<ConstId, String>,
 }
 
+/// A definition left out of the namespace, where another took its name
+struct Dropped {
+    /// The module holding it, by its place among the loaded ones
+    home: usize,
+    def: Arc<Def>,
+    /// The module and name it was written as
+    origin: (String, String),
+    /// Whether the definition that took its name computes what this one does wherever the cfg
+    /// puts nothing in its place
+    same_as_written: bool,
+}
+
 /// The definitions of every loaded module in one namespace, and the cfg's bindings
 struct Loader<'a> {
     modules: &'a [Module],
@@ -158,11 +172,15 @@ struct Loader<'a> {
     /// The variables an ENABLED stated in each definition primes apart ([`apart::Apart`])
     scopes: Vec<DefScope>,
     index: HashMap<String, OpId>,
+    /// Why a use of each name that several distinct definitions share is refused, unless the
+    /// binding pass finds that it reads the loaded one ([`Self::kept`])
     ambiguous: HashMap<String, String>,
-    /// Each loaded definition whose name another already took, of which `ambiguous` refuses
-    /// every use, with its module: startup never computes one
-    /// ([`Self::check_dropped`])
-    dropped: Vec<(usize, Arc<Def>)>,
+    /// Each loaded definition whose name another already took. [`Self::kept`] never gives one
+    /// for a use that reads it, and startup never computes any ([`Self::check_dropped`])
+    dropped: Vec<Dropped>,
+    /// Each name with the module and name another definition of it was written as that no use
+    /// can tell from the loaded one
+    alike: HashSet<(String, (String, String))>,
     vars: HashMap<String, u32>,
     var_names: Vec<String>,
     /// The plan's values by their ids, then each table's function, by the same ids as the
@@ -180,6 +198,11 @@ struct Loader<'a> {
     skipped: HashSet<String>,
     /// Each use bound to its source declaration after all copies have been made
     references: References,
+    /// Each loaded definition that reads another definition of a name than the loaded one, with
+    /// the name. One namespace cannot hold both, so a use of it is refused
+    unloaded: HashMap<OpId, String>,
+    /// What each definition `dropped` holds reads, none where the binding pass cannot tell
+    dropped_references: Vec<Option<References>>,
     /// Whether a standard module the interpreter skips is loaded, whose definitions a cfg
     /// name the spec does not define may be
     proof: bool,
@@ -209,6 +232,8 @@ struct Loader<'a> {
     /// The parsed syntax trees of the loaded modules beyond the standard ones, nested ones
     /// too, by name, which say where a lowered expression is written ([`Self::locate`])
     parsed: HashMap<String, Rc<warpspec_syntax::ast::Module>>,
+    /// The name of the file each of those modules is written in
+    files: HashMap<String, String>,
 }
 
 /// What a cfg replacement of a standard operator, `Seq <- LimitedSeq`, may reach
@@ -217,6 +242,16 @@ struct StandardScope {
     /// operators in Java, past a replacement of a standard operator their definitions read,
     /// where the interpreter may evaluate the definition
     library: HashSet<String>,
+    /// The module and name of each operator a local copy of a library module defines beside its
+    /// built-in text, which is the spec's own
+    own: HashSet<(String, String)>,
+}
+
+impl StandardScope {
+    /// Whether the definition `name` of `module` is a library module's
+    fn is_library(&self, module: &str, name: &str) -> bool {
+        self.library.contains(module) && !self.own.iter().any(|(m, own)| m == module && own == name)
+    }
 }
 
 impl<'a> Loader<'a> {
@@ -251,6 +286,7 @@ impl<'a> Loader<'a> {
             index: HashMap::new(),
             ambiguous: HashMap::new(),
             dropped: Vec::new(),
+            alike: HashSet::new(),
             vars: HashMap::new(),
             var_names: Vec::new(),
             const_table: Vec::new(),
@@ -260,6 +296,8 @@ impl<'a> Loader<'a> {
             written_ops: HashMap::new(),
             skipped,
             references: References::default(),
+            unloaded: HashMap::new(),
+            dropped_references: Vec::new(),
             proof: false,
             substitutions: HashSet::new(),
             standard,
@@ -273,9 +311,10 @@ impl<'a> Loader<'a> {
             replaced_defs: HashMap::new(),
             cfg_overrides,
             parsed: HashMap::new(),
+            files: HashMap::new(),
         };
         let names = LoadedNames::of(modules, &l.renamed, &l.standard.library, |n| {
-            bindings.affects(n)
+            bindings.cfg_use(n)
         });
         if let Some(d) = modules
             .iter()
@@ -289,16 +328,30 @@ impl<'a> Loader<'a> {
         }
         for (mi, (m, declarations)) in modules.iter().zip(names.into_declarations()).enumerate() {
             for declaration in declarations {
+                let is_copy = declaration.is_copy();
                 let (d, origin) = (declaration.def, declaration.origin);
                 match declaration.place {
-                    Place::Again(Repeat::SameMeaning) => {}
+                    Place::Again(Repeat::SameMeaning) => {
+                        l.alike.insert((d.name.clone(), origin));
+                    }
+                    Place::Again(Repeat::SameValue) => l.dropped.push(Dropped {
+                        home: mi,
+                        def: d.clone(),
+                        origin,
+                        same_as_written: true,
+                    }),
                     // a LOCAL definition may share its name with another module's, and each
                     // module reads its own, which one namespace cannot tell apart
                     Place::Again(Repeat::Distinct(why)) => {
                         l.ambiguous
                             .entry(d.name.clone())
                             .or_insert_with(|| why.refusal(&d.name));
-                        l.dropped.push((mi, d.clone()));
+                        l.dropped.push(Dropped {
+                            home: mi,
+                            def: d.clone(),
+                            origin,
+                            same_as_written: why == Difference::Binding,
+                        });
                     }
                     Place::First => {
                         let id = OpId::from_index(l.defs.len());
@@ -324,7 +377,7 @@ impl<'a> Loader<'a> {
                         l.index.insert(d.name.clone(), id);
                         l.defs.push(d.clone());
                         l.origins.push(origin);
-                        l.copied.push(m.origins.contains_key(&d.name));
+                        l.copied.push(is_copy);
                         l.homes.push(Some(mi));
                     }
                 }
@@ -421,10 +474,13 @@ impl<'a> Loader<'a> {
     /// selects for `n`: the one loaded under `n` whose text is the declaration's
     fn own_definition(&self, key: DeclKey, n: &str) -> L<OpId> {
         let name = bindings::lowered(n);
-        if let Some(why) = self.ambiguous.get(name) {
+        let written = self.plan.declaration(key).written();
+        let kept = written.and_then(|(m, x)| self.kept(name, m, x));
+        if let Some(why) = self.ambiguous.get(name)
+            && kept.is_none()
+        {
             return Err(unsupported(why.clone()));
         }
-        let written = self.plan.declaration(key).written();
         self.index
             .get(name)
             .copied()
@@ -471,7 +527,8 @@ impl<'a> Loader<'a> {
     /// Whether definition `id` was written in a standard or library module warpspec bundles,
     /// some of whose operators TLC computes in Java rather than by their definitions
     fn library_def(&self, id: OpId) -> bool {
-        self.standard.library.contains(&self.origins[id.index()].0)
+        let (module, name) = &self.origins[id.index()];
+        self.standard.is_library(module, name)
     }
 
     /// Whether TLC computes definition `id` in Java, so its lookup of the name finds a method
@@ -632,7 +689,7 @@ impl<'a> Loader<'a> {
         }
         let home = self.homes[id.index()]?;
         let m = &self.modules[home];
-        if m.origins.contains_key(eff) {
+        if self.defs[id.index()].origin.is_some() {
             return None;
         }
         let range = m.body_ranges.get(eff)?;
@@ -737,8 +794,6 @@ mod tests {
         let mut m = sources["M"].clone().unwrap();
         let copied = lower::expand(&m.instances[0], std::slice::from_ref(&z)).unwrap();
         m.defs.extend(copied.defs);
-        m.origins.extend(copied.origins);
-        m.internal_refs.extend(copied.internal_refs);
         let modules = [z, m];
         let mut loader = Loader::new(
             &modules,
@@ -747,6 +802,7 @@ mod tests {
             &HashSet::new(),
             StandardScope {
                 library: HashSet::new(),
+                own: HashSet::new(),
             },
             Interner::default(),
             crate::IntegerPolicy::Math,
@@ -762,7 +818,7 @@ mod tests {
         let Meaning::Value(value) = plan.lookup(LookupSite::Root("G")).meaning else {
             panic!("the cfg gives G a value")
         };
-        let refs = bindings.references(&loader, &loader.index).unwrap();
+        let refs = (bindings.references(&loader, &loader.index).unwrap()).references;
         let Ast::Ident(site) = &loader.defs[source].body else {
             panic!("expected I!G")
         };
@@ -807,6 +863,7 @@ mod tests {
             &HashSet::new(),
             StandardScope {
                 library: HashSet::from(["PJ".to_string()]),
+                own: HashSet::new(),
             },
             Interner::default(),
             crate::IntegerPolicy::Math,
@@ -824,7 +881,7 @@ mod tests {
             op_arity: vec![0; params.len()],
             body,
             in_recursive: false,
-            origin: Some(("PJ".into(), "S".into())),
+            origin: Some(Arc::new(lower::CopyOrigin::of("PJ", "S"))),
             instance,
         }
     }
@@ -932,6 +989,52 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
         res
+    }
+
+    /// Startup builds a function before its first reader only where something that runs can tell
+    /// when it was built
+    #[test]
+    fn startup_builds_no_function_that_nothing_reads() {
+        let text = r"---- MODULE M ----
+EXTENDS Naturals, Bags, TLC
+VARIABLE n
+K == {2, 1}
+Kept == [k \in DOMAIN SetToBag(K) |-> k]
+Unread == {[k \in DOMAIN f |-> k] : f \in {<<3>>, <<4>>}}
+Huge == SubBag(SetToBag((1..18) \X (1..20)))
+ReadsKept == {[k \in DOMAIN f |-> k] : f \in {Kept}}
+ReadsUnread == {[k \in DOMAIN f |-> 1] : f \in Unread}
+Named == ToString([k \in DOMAIN <<5, 6>> |-> k])
+Init == n = 0
+Next == n' = (n + 1) % 3
+Inv == Kept[1] = 1 /\ n < 3
+Uses == Unread = {<<1>>}
+====
+";
+        let built = |tag: &str, invariants: &str| -> Vec<String> {
+            let cfg = format!("INIT Init\nNEXT Next\nINVARIANTS {invariants}\n");
+            let prog = load_case(tag, &[("M", text)], "M", &cfg).expect("loads");
+            let storage = &prog.plan.startup.storage;
+            [
+                "Kept",
+                "Unread",
+                "Huge",
+                "ReadsKept",
+                "ReadsUnread",
+                "Named",
+            ]
+            .into_iter()
+            .filter(|name| {
+                (prog.hir.ops.iter()).any(|(id, op)| op.name == *name && storage.is_eager(id))
+            })
+            .map(str::to_string)
+            .collect()
+        };
+        assert_eq!(built("build_unread", "Inv"), ["Kept", "ReadsKept", "Named"]);
+        assert_eq!(
+            built("build_read", "Inv Uses"),
+            ["Kept", "Unread", "ReadsKept", "ReadsUnread", "Named"]
+        );
     }
 
     #[test]
@@ -1199,7 +1302,7 @@ mod tests {
         assert!(
             matches!(
                 conform_err,
-                crate::ConformStop::Stop(Stop::Unsupported(ref m)) if m.contains("_POSSIBLE")
+                crate::ConformStop::Stop(Stop::UncountedPossible(crate::Uncounted::Conform))
             ),
             "{conform_err:?}"
         );
@@ -1222,7 +1325,7 @@ mod tests {
         )
         .expect_err("simulate must refuse _POSSIBLE");
         assert!(
-            matches!(sim_err, Stop::Unsupported(ref m) if m.contains("_POSSIBLE")),
+            matches!(sim_err, Stop::UncountedPossible(crate::Uncounted::Simulate)),
             "{sim_err:?}"
         );
 
@@ -1233,7 +1336,10 @@ mod tests {
         let cont_err = crate::check(&spec, &cfg, &cont_opts, crate::Limits::default())
             .expect_err("--continue must refuse _POSSIBLE");
         assert!(
-            matches!(cont_err, Stop::Unsupported(ref m) if m.contains("_POSSIBLE")),
+            matches!(
+                cont_err,
+                Stop::UncountedPossible(crate::Uncounted::Continue)
+            ),
             "{cont_err:?}"
         );
 

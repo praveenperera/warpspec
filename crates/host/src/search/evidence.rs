@@ -7,7 +7,7 @@ use warpspec_abi::{CapacityKind, StopReason};
 use warpspec_abi::walk::EmissionCounter;
 use warpspec_abi::wire::claim::{
     Acceptance, Admission, Candidate, Edge, Emission, EngineStop, Expansion, History, Initial, Lasso, Later, Node,
-    Passed, Path, Progress, RaisedStep, SearchExit, Standing, Step, Stop, StopPath, Visit,
+    Passed, Path, Progress, RaisedStep, SearchExit, Standing, Step, Stop, StopPath, ViewTurns, Visit,
 };
 
 use super::Discoveries;
@@ -17,7 +17,7 @@ use super::row::{ACTIONS_OUT_OF_ORDER, RowStop, check_ordered_walk, named_check,
 use super::visited::{IndexStop, Visited};
 use crate::check_order::{AtomOn, AtomRaised};
 use crate::generated::{BuildOutcome, Spec, claim_refusal};
-use crate::liveness::claim::Cycle;
+use crate::liveness::claim::{Cycle, Followed};
 
 /// The successors `parent` generates after its first `listed`, up to a build that raises, with
 /// what the search made of each. None from a model whose effects a second expansion repeats
@@ -435,6 +435,38 @@ pub(crate) fn lasso_claim(
         initial: root_of(history, cycle.nodes.first()?.0 as usize)?,
         nodes,
         close_to: cycle.close as u64,
+        views: None,
+        acceptance: if witnesses.is_empty() { Acceptance::Unconditional {} } else { Acceptance::Sets { witnesses } },
+    })
+}
+
+/// The claim of a cycle of views, from the concrete states its walk was followed through
+pub(crate) fn followed_lasso<P: Spec>(
+    property: &str,
+    cycle: &Cycle,
+    followed: &Followed,
+    initial: u64,
+) -> Result<Lasso> {
+    let targets = followed.nodes[1..].iter().map(|(_, state)| state).chain([&followed.arrival]);
+    let mut nodes = Vec::with_capacity(followed.nodes.len());
+    for (i, ((tableau, state), to)) in followed.nodes.iter().zip(targets).enumerate() {
+        let edge = if state == to {
+            Edge::Stutter {}
+        } else {
+            let was = crate::rt::mute(crate::rt::Mute::All);
+            let edge = edge_from_state::<P>(&P::load(state), to, i as u64 + 1);
+            crate::rt::mute(was);
+            edge?.ok_or_else(|| eyre!("a temporal counterexample leaves the model"))?
+        };
+        nodes.push(Node { state: state.clone(), tableau: *tableau, edge });
+    }
+    let witnesses: Vec<u64> = cycle.witnesses.iter().map(|&i| i as u64).collect();
+    Ok(Lasso {
+        property: named_check(cycle.check, property).ok_or_else(|| eyre!("missing temporal property"))?,
+        initial,
+        nodes,
+        close_to: cycle.close as u64,
+        views: Some(ViewTurns { nodes: followed.turn as u64, arrival: followed.arrival.clone() }),
         acceptance: if witnesses.is_empty() { Acceptance::Unconditional {} } else { Acceptance::Sets { witnesses } },
     })
 }
@@ -447,6 +479,12 @@ pub(crate) fn lasso_from_lineage<P: Spec>(
     cycle: &Cycle,
 ) -> Result<Lasso> {
     ensure!(!cycle.nodes.is_empty(), "a temporal counterexample has no nodes");
+    let initial = lineage
+        .root_ordinal(u64::from(cycle.nodes[0].0))
+        .ok_or_else(|| eyre!("a temporal counterexample starts at a non-root state"))?;
+    if let Some(followed) = &cycle.followed {
+        return followed_lasso::<P>(property, cycle, followed, initial);
+    }
     let mut recovered: HashMap<u64, (P::St, u64)> = HashMap::new();
     for &(id, _) in &cycle.nodes {
         lineage::resolve_node::<P>(lineage, visited, u64::from(id), &mut recovered)?;
@@ -468,14 +506,12 @@ pub(crate) fn lasso_from_lineage<P: Spec>(
         nodes.push(Node { state: words(&from_state), tableau, edge });
     }
     let witnesses: Vec<u64> = cycle.witnesses.iter().map(|&i| i as u64).collect();
-    let initial = lineage
-        .root_ordinal(u64::from(cycle.nodes[0].0))
-        .ok_or_else(|| eyre!("a temporal counterexample starts at a non-root state"))?;
     Ok(Lasso {
         property: named_check(cycle.check, property).ok_or_else(|| eyre!("missing temporal property"))?,
         initial,
         nodes,
         close_to: cycle.close as u64,
+        views: None,
         acceptance: if witnesses.is_empty() { Acceptance::Unconditional {} } else { Acceptance::Sets { witnesses } },
     })
 }
@@ -512,7 +548,7 @@ mod tests {
     /// - `2`: `OrderedWalk::Missing`
     /// - `3`: saturated `OrderedWalk::Walked(u32::MAX)`
     /// - `4`: valid early stop on `BuildOutcome::Failed` after a later successor
-    /// - 5 through 14: bare overflow followed by the nine packed trap codes
+    /// - 5 through 15: bare overflow followed by the ten packed trap codes
     struct LaterModel<const WALK_MODE: u8>;
 
     impl<const WALK_MODE: u8> Spec for LaterModel<WALK_MODE> {
@@ -679,7 +715,7 @@ mod tests {
                     assert!(stopped);
                     OrderedWalk::Walked(3)
                 }
-                5..=14 => {
+                5..=15 => {
                     let fault = warpspec_abi::FAULT_OVERFLOW | (u32::from(WALK_MODE - 5) << warpspec_abi::FAULT_TRAP_SHIFT);
                     visit(OrderedBuild {
                         slot: 0, copies: 1, cursor: &[], outcome: BuildOutcome::Failed { fault, site: 7 }, state: &[1],
@@ -731,7 +767,7 @@ mod tests {
         use warpspec_abi::TrapClass;
 
         let model = LaterModel::<MODE>::meta().name;
-        let storage = Storage { graph: true, workers: Some(std::num::NonZeroUsize::MIN), ..Storage::default() };
+        let storage = Storage { graph: Some(warpspec_abi::wire::graph::GraphDetail::Edges), workers: Some(std::num::NonZeroUsize::MIN), ..Storage::default() };
         let request = Request {
             startup: StartupId::fresh(), execution: ExecutionId::fresh(), encoding: Encoding::Scalar,
             model: model.to_owned().try_into().unwrap(), words: std::num::NonZeroU64::MIN,
@@ -739,7 +775,7 @@ mod tests {
         };
         let mut rows = Rows {
             mode: CheckMode::Bfs, deadlock: true, properties: &LaterModel::<MODE>::meta().live,
-            liveness: false, max_set_size: None, listed: true, events: vec![], bits: vec![0],
+            liveness: false, max_set_size: None, listed: true, events: vec![], bits: vec![0], log: Default::default(),
         };
         let mut seen = Discoveries::<LaterModel<MODE>>::new(&storage).unwrap();
         let mut table = Visited::new::<LaterModel<MODE>>(&storage, Numbering::Numbered).unwrap();
@@ -752,7 +788,7 @@ mod tests {
                 visit(build)
             })
         });
-        assert_eq!((row.inserted, row.log.emitted, row.log.kept), (0, 0, 0));
+        assert_eq!((row.inserted, rows.log.emitted, rows.log.kept), (0, 0, 0));
         let site = std::num::NonZeroU64::new(7).unwrap();
         let expected_stop = Stop::from_trap_at(site, expected, Some(TrapStage::Next));
         let stop = row.stop.expect("lost trap");
@@ -803,5 +839,6 @@ mod tests {
         check_trap::<12>(Some(IntervalRoom));
         check_trap::<13>(Some(RecursionDepth));
         check_trap::<14>(Some(UnsupportedBuiltin));
+        check_trap::<15>(Some(CoupledSymmetry));
     }
 }

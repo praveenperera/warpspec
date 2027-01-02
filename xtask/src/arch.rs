@@ -33,6 +33,16 @@
 //!   `env!("CARGO_BIN_EXE_..")`, which Cargo builds first. A test that looks for one at run
 //!   time ([`OptionalBinary`](rules::OptionalBinary)) passes without checking anything when it finds none, or checks a
 //!   stale build. Every file under `tests/` and `crates/*/tests/` is read, helpers included
+//! - test runs: a test under `crates/*/tests/` does not build or start the command line
+//!   ([`CLI`](rules::CLI)), whose tests are in `tests/`. A test there that runs `rustc` goes
+//!   through [`TEST_HARNESS`](rules::TEST_HARNESS), which keeps `rustc` for
+//!   `WARPSPEC_TEST_RUSTC=1`. The rule follows a list of backends written in the loop, or bound
+//!   to a constant, a variable, a struct field or a column of a table in the same file. Any other
+//!   `"rustc"` is a run, whatever holds it (a tuple, a nested slice, an argument of a function or
+//!   macro), unless it stands where only a name can: a pattern, a comparison, an assertion, a key
+//!   or a tool. [`RUSTC_TESTS`](rules::RUSTC_TESTS) names the tests about the `rustc` backend
+//!   itself, each with its reason, and one that no longer needs its entry fails. So does a test
+//!   that returns where `rustc` is left out, since it would pass and check nothing
 //! - reachable rules ([`REACHABLE_CRATES`](rules::REACHABLE_CRATES)): every `pub fn` of a crate that states rules for the
 //!   others is reached from production code. One that only tests, proofs or other unreached
 //!   functions call is a second copy of a rule production decides elsewhere, and its tests
@@ -40,24 +50,29 @@
 //!
 //! [`rules`] holds every table. Each check beside it has one module: [`deps`] for crate edges,
 //! [`owners`] for retired modules and single owners, [`decisions`] for wildcard arms,
-//! [`citations`] for cited paths, [`backends`], [`generator`], [`reachable`] and [`binaries`].
+//! [`citations`] for cited paths, [`backends`], [`generator`], [`reachable`], [`binaries`] and
+//! [`test_runs`].
 //! They read sources through [`scan`] and report through [`report`]
 //!
 //! Source rules read Rust tokens and syntax trees, never raw text, so comments and doc
-//! comments never match, and only the slot-name and test-binary rules read string literals. A rule whose subject is missing (a crate that was renamed,
+//! comments never match, and only the slot-name,
+//! test-binary and test-run rules read string literals. A rule whose subject is missing (a crate that was renamed,
 //! a source root that is gone, a file that does not parse) is a violation, never a silent pass
 
 mod backends;
 mod binaries;
+mod capabilities;
 mod citations;
 mod decisions;
 mod deps;
 mod generator;
 mod owners;
+mod policy;
 mod reachable;
 mod report;
 mod rules;
-mod scan;
+pub(crate) mod scan;
+mod test_runs;
 #[cfg(test)]
 mod tests;
 
@@ -66,13 +81,17 @@ use std::process::ExitCode;
 
 use backends::check_backends;
 use binaries::check_test_binaries;
+use capabilities::check_capabilities;
 use citations::navigation;
 use color_eyre::eyre::Result;
 use deps::{WorkspaceDeps, check_edges, check_layers};
 use generator::check_gen;
 use owners::{check_retired, check_single_owners};
+use policy::{check_env_owners, check_forbidden_defaults};
+use rayon::prelude::*;
 use reachable::check_reachable;
 use report::{ArchReport, Found};
+use test_runs::{check_test_runs, check_unit_test_builds};
 
 /// Checks the checkout at `root`, whose dependency graph is `deps`, against every rule
 pub fn check_workspace(root: &Path, deps: &WorkspaceDeps) -> ArchReport {
@@ -82,14 +101,33 @@ pub fn check_workspace(root: &Path, deps: &WorkspaceDeps) -> ArchReport {
 }
 
 fn check_sources(root: &Path, deps: &WorkspaceDeps, mut found: Found) -> ArchReport {
-    check_layers(deps, &mut found);
-    check_edges(deps, &mut found);
-    check_retired(root, &mut found);
-    check_backends(root, &mut found);
-    check_gen(root, &mut found);
-    check_single_owners(root, &mut found);
-    check_reachable(root, &mut found);
-    check_test_binaries(root, &mut found);
+    type Check = fn(&Path, &WorkspaceDeps, &mut Found);
+    let checks: &[Check] = &[
+        |_, deps, out| check_layers(deps, out),
+        |_, deps, out| check_edges(deps, out),
+        |root, _, out| check_retired(root, out),
+        |root, _, out| check_backends(root, out),
+        |root, _, out| check_gen(root, out),
+        |root, _, out| check_single_owners(root, out),
+        |root, _, out| check_reachable(root, out),
+        |root, _, out| check_test_binaries(root, out),
+        |root, _, out| check_test_runs(root, out),
+        |root, _, out| check_unit_test_builds(root, out),
+        |root, _, out| check_capabilities(root, out),
+        |root, _, out| check_env_owners(root, out),
+        |root, _, out| check_forbidden_defaults(root, out),
+    ];
+    let partials: Vec<Found> = checks
+        .par_iter()
+        .map(|check| {
+            let mut local = Found::default();
+            check(root, deps, &mut local);
+            local
+        })
+        .collect();
+    for part in partials {
+        found.0.extend(part.0);
+    }
     found.into_report()
 }
 

@@ -96,8 +96,14 @@ impl<'p> Machine<'p> {
             (Value::Str(_), b) => Err(arg_error("second", "\\o", "a string", b, budget)),
             (a, b) => {
                 let (xs, ys) = (self.sequence_of(a, "\\o")?, self.sequence_of(b, "\\o")?);
+                // TLC returns the other operand itself, with the source it has
+                match (xs.is_empty(), ys.is_empty()) {
+                    (true, _) => return Ok(Value::tuple(ys)),
+                    (false, true) => return Ok(Value::tuple(xs)),
+                    (false, false) => {}
+                }
                 let n = xs.len().saturating_add(ys.len());
-                let joined = xs.iter().chain(ys.iter()).cloned();
+                let joined = xs.stored().iter().chain(ys.stored()).cloned();
                 Ok(Value::tuple(budget.items_from(n, joined)?))
             }
         }
@@ -107,12 +113,13 @@ impl<'p> Machine<'p> {
         let xs = self.sequence_of(seq, "Append")?;
         let x = x.normalized(self.budget())?;
         let n = xs.len().saturating_add(1);
-        let appended = xs.iter().cloned().chain(std::iter::once(x));
+        let appended = xs.stored().iter().cloned().chain(std::iter::once(x));
         Ok(Value::tuple(self.budget().items_from(n, appended)?))
     }
 
     pub(super) fn head(&self, seq: &Value) -> R<Value> {
         self.sequence_of(seq, "Head")?
+            .stored()
             .first()
             .cloned()
             .ok_or_else(|| Fault::empty_sequence("Head"))
@@ -126,7 +133,7 @@ impl<'p> Machine<'p> {
                 [_, rest @ ..] => self.utf16_string(rest),
             };
         }
-        match &*self.sequence_of(v, "Tail")? {
+        match self.sequence_of(v, "Tail")?.stored() {
             [] => Err(Fault::empty_sequence("Tail")),
             [_, rest @ ..] => Ok(Value::tuple(self.budget().items_of(rest)?)),
         }
@@ -168,7 +175,7 @@ impl<'p> Machine<'p> {
         };
         match whole {
             Chars::Str(units) => self.utf16_string(&units[range]),
-            Chars::Seq(xs) => Ok(Value::tuple(self.budget().items_of(&xs[range])?)),
+            Chars::Seq(xs) => Ok(Value::tuple(self.budget().items_of(&xs.stored()[range])?)),
         }
     }
 

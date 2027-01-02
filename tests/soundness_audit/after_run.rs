@@ -404,7 +404,7 @@ fn a_config_field_warpspec_does_not_know_is_refused() {
         let message = v["error"]["message"].as_str().unwrap_or_default();
         assert!(
             message.contains(
-                "TLCGet(\"config\").install, a field of the run's settings the interpreter does not report"
+                "TLCGet(\"config\").install: TLC reports the directory its own installation runs from, which warpspec does not know"
             ),
             "{b}: {v}"
         );
@@ -1042,7 +1042,7 @@ Post == TLCGet(\"distinct\") >= 1 /\\ Cardinality({s \\in SUBSET (1..4) : s /= {
 ";
     let cfg = "INIT Init\nNEXT Next\nPOSTCONDITION Post\n";
     write_spec(dir.path(), "PostMaxSetSize", tla, cfg);
-    for b in [AUTO_COLD, "interp", "jit", "rustc"] {
+    for b in crate::harness::active_backends(&[AUTO_COLD, "interp", "jit", "rustc"]) {
         let (code, text) = tlc(dir.path(), b, &["-maxSetSize", "5", "PostMaxSetSize"]);
         assert_eq!(code, Some(10), "{b}: {text}");
         assert!(
@@ -1050,5 +1050,88 @@ Post == TLCGet(\"distinct\") >= 1 /\\ Cardinality({s \\in SUBSET (1..4) : s /= {
                 && text.contains("Attempted to construct a set with too many elements (>5)."),
             "{b}: {text}"
         );
+    }
+}
+
+/// TLC skips POSTCONDITION evaluation after a VIEW error during Init (exit 75), a false
+/// ASSUME (exit 10), and a DFID violation (exit 12)
+#[test]
+fn init_view_assume_and_dfid_skip_postcondition() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let d = dir.path();
+
+    let (init_view_spec, init_view_cfg) = write_spec(
+        d,
+        "PostInitView",
+        "---- MODULE PostInitView ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x \\in {1, 0}
+Next == UNCHANGED x
+Key == 1 \\div x
+Post == PrintT(<<\"POST-RAN\", TLCGet(\"distinct\")>>)
+====
+",
+        "INIT Init\nNEXT Next\nVIEW Key\nPOSTCONDITION Post\n",
+    );
+    let (assume_spec, assume_cfg) = write_spec(
+        d,
+        "PostAssume",
+        "---- MODULE PostAssume ----
+EXTENDS Naturals, TLC
+VARIABLE x
+ASSUME FALSE
+Init == x = 0
+Next == UNCHANGED x
+Post == PrintT(<<\"POST-RAN\", TLCGet(\"distinct\")>>)
+====
+",
+        "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
+    );
+    let (dfid_spec, dfid_cfg) = write_spec(
+        d,
+        "PostDfid",
+        "---- MODULE PostDfid ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == x < 3 /\\ x' = x + 1
+Safe == x < 2
+Post == PrintT(<<\"POST-RAN\", TLCGet(\"distinct\")>>)
+====
+",
+        "INIT Init\nNEXT Next\nINVARIANT Safe\nPOSTCONDITION Post\n",
+    );
+
+    for b in [AUTO_COLD, "interp", "jit"] {
+        let (code, v) = crate::support::check(&init_view_spec, &init_view_cfg, b, &[]);
+        assert_eq!(code, Some(75), "{b} PostInitView: {v}");
+        assert_eq!(v["result"], "error", "{b} PostInitView: {v}");
+        assert_eq!(
+            v["error"]["kind"], "init_evaluation",
+            "{b} PostInitView: {v}"
+        );
+        let totals = crate::harness::closing(&v);
+        assert_eq!(totals["generated"], 1, "{b} PostInitView: {v}");
+        assert_eq!(totals["distinct"], 0, "{b} PostInitView: {v}");
+        assert_eq!(v["prints"], serde_json::json!([]), "{b} PostInitView: {v}");
+        assert!(v.get("postcondition").is_none(), "{b} PostInitView: {v}");
+
+        let (code, v) = crate::support::check(&assume_spec, &assume_cfg, b, &[]);
+        assert_eq!(code, Some(10), "{b} PostAssume: {v}");
+        assert_eq!(v["result"], "error", "{b} PostAssume: {v}");
+        assert_eq!(v["error"]["kind"], "assumption", "{b} PostAssume: {v}");
+        assert_eq!(v["prints"], serde_json::json!([]), "{b} PostAssume: {v}");
+        assert!(v.get("postcondition").is_none(), "{b} PostAssume: {v}");
+
+        let (code, v) =
+            crate::support::check(&dfid_spec, &dfid_cfg, b, &["--dfid".into(), "5".into()]);
+        assert_eq!(code, Some(12), "{b} PostDfid: {v}");
+        assert_eq!(v["result"], "violation", "{b} PostDfid: {v}");
+        assert_eq!(v["violation"]["property"], "Safe", "{b} PostDfid: {v}");
+        assert_eq!(v["stats"]["generated"], 4, "{b} PostDfid: {v}");
+        assert_eq!(v["stats"]["distinct"], 3, "{b} PostDfid: {v}");
+        assert_eq!(v["prints"], serde_json::json!([]), "{b} PostDfid: {v}");
+        assert!(v.get("postcondition").is_none(), "{b} PostDfid: {v}");
     }
 }

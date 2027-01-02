@@ -87,7 +87,7 @@ impl Expected {
                 ..
             } if invariant == "Inv" => totals,
             Verdict::InitError {
-                at: InitStep::State(totals),
+                at: InitStep::State(_, totals),
                 ..
             } => totals,
             other => return Err(format!("{other:?}")),
@@ -281,13 +281,13 @@ impl Settled {
             Verdict::Passed => Ok(Self::Passes(generated, distinct)),
             Verdict::InitError { at, .. } => match at {
                 InitStep::Unprintable => Ok(Self::Unprintable),
-                InitStep::Predicate | InitStep::State(InitTotals::SoFar) => {
+                InitStep::Predicate | InitStep::State(_, InitTotals::SoFar) => {
                     Ok(Self::Stops(generated, distinct))
                 }
-                InitStep::State(InitTotals::Replayed(replayed)) => {
+                InitStep::State(_, InitTotals::Replayed(replayed)) => {
                     Ok(Self::Stops(*replayed, distinct))
                 }
-                InitStep::State(InitTotals::Unknown) => Ok(Self::Uncounted),
+                InitStep::State(_, InitTotals::Unknown) => Ok(Self::Uncounted),
                 InitStep::Unrepeated | InitStep::Incomplete => Err(format!("{at:?}")),
             },
             other => Err(format!("{other:?}")),

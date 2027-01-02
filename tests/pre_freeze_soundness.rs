@@ -5,7 +5,10 @@ use harness::{AUTO_COLD, counts, json, warpspec};
 use serde_json::{Value, json};
 use std::{fs, path::Path};
 
-const CPU: [&str; 4] = ["interp", AUTO_COLD, "jit", "rustc"];
+const CPU: crate::harness::BackendList = crate::harness::BackendList {
+    all: &["interp", AUTO_COLD, "jit", "rustc"],
+    fast: &["interp", AUTO_COLD, "jit"],
+};
 
 fn check(dir: &Path, body: &str, cfg: &str, backend: &str, exit: i32) -> Value {
     fs::write(

@@ -2,7 +2,7 @@
 
 use super::{lookup::CodeUse, meta::JitMeta};
 use std::sync::Arc;
-use warpspec_abi::wire::claim::{ArtifactId, ExitClaim, UnkeyedInit};
+use warpspec_abi::wire::claim::{ArtifactId, ExitClaim};
 use warpspec_cranelift::wscode::Artifact;
 use warpspec_gen::pipeline::{CompileRequest, types::StartupIdentity};
 use warpspec_interp::PackedModel;
@@ -26,7 +26,6 @@ pub(crate) struct CachedModel {
     pub(crate) intern: Option<Intern>,
     pub(crate) init_stop: Option<InitStop>,
     pub(crate) init_replay: InitReplay,
-    pub(crate) unkeyed_init: Vec<UnkeyedInit>,
     pub(crate) checks_liveness: bool,
     pub(crate) module_digest: String,
     slot_famw: Option<u64>,
@@ -71,7 +70,6 @@ impl CachedModel {
             intern: meta.intern,
             init_stop: meta.init_stop,
             init_replay: artifact.model.meta().init_replay,
-            unkeyed_init: meta.unkeyed_init,
             checks_liveness: meta.checks_liveness,
             module_digest: meta.module_digest,
             slot_famw: meta.slot_famw,
@@ -153,7 +151,7 @@ fn is_same_model(meta: &JitMeta, artifact: &Artifact) -> bool {
         && image.view_init_error() == model.view_init_error
         && image.tlc_action_ids == model.tlc_action_ids
         && image.init_stop == meta.init_stop
-        && image.unkeyed_init == meta.unkeyed_init
+        && image.unkeyed_init == model.unkeyed_init
         && !image.runtime
         && image.layout == Some(LayoutId::for_model(&meta.layout, meta.intern.as_ref()))
         && artifact.live.is_some() == matches!(model.liveness, Some(Liveness::Lowered(_)))
@@ -190,10 +188,7 @@ impl PackedModel for CachedModel {
     }
 
     fn decode(&self, tree: &Tree, state: &[u64]) -> Result<Vec<CanonValue>, String> {
-        self.layout
-            .try_decode_with(state, Some(&|id| self.resolve_handle(id)))?
-            .into_iter()
-            .map(|(_, v)| warpspec_gen::pipeline::types::canon(v, tree))
-            .collect()
+        let handle = |id| self.resolve_handle(id);
+        warpspec_gen::pipeline::types::canon_state(&self.layout, state, &handle, tree)
     }
 }

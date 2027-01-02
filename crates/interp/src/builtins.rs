@@ -36,7 +36,6 @@ use warpspec_value::integer::Division;
 
 use crate::error::{Fault, R};
 use crate::eval::{Ctx, Deferral, Effects, Env, Machine, Provenance, Register};
-use crate::java::Taken;
 use crate::value::{Budget, Dom, Items, Lazy, Value};
 
 pub(crate) use sets::{Keeps, subset_of};
@@ -72,7 +71,7 @@ impl<'p> Machine<'p> {
         cx: &Ctx,
     ) -> R<Value> {
         if let BuiltinId::Java(op) = bi {
-            return self.java_call(op, args, env, cx, Taken::Whole);
+            return self.java_call(op, args, env, cx);
         }
         self.admit_builtin(bi, args, env, cx)?;
         let ev = |i: usize| self.eval(&args[i], env, cx);
@@ -170,7 +169,7 @@ impl<'p> Machine<'p> {
                 self.in_method(self.concat(&a, &b))
             }
             BuiltinId::Append => {
-                let (s, x) = both()?;
+                let (s, x) = (ev(0)?, self.held(&args[1], env, cx)?);
                 self.in_method(self.append(&s, x))
             }
             BuiltinId::Head => self.in_method(self.head(&ev(0)?)),
@@ -198,13 +197,13 @@ impl<'p> Machine<'p> {
             BuiltinId::DotDiGraph => self.dot_di_graph(args, env, cx),
 
             BuiltinId::Print => {
-                let (out, v) = both()?;
+                let (out, v) = (self.held(&args[0], env, cx)?, self.held(&args[1], env, cx)?);
                 let line = vec![self.print_operand(&out)?, self.print_operand(&v)?];
                 self.print_line(line)?;
                 Ok(v)
             }
             BuiltinId::PrintT => {
-                let out = self.print_operand(&ev(0)?)?;
+                let out = self.print_operand(&self.held(&args[0], env, cx)?)?;
                 self.print_line(vec![out])?;
                 Ok(Value::TRUE)
             }
@@ -235,7 +234,7 @@ impl<'p> Machine<'p> {
                 Ok(v)
             }
             BuiltinId::TlcSet => {
-                let (key, v) = both()?;
+                let (key, v) = (ev(0)?, self.held(&args[1], env, cx)?);
                 let written = (self.in_diagnostic())
                     .then(|| Some((Register::of(&key)?, self.provenance(&args[1], env, cx))))
                     .flatten();
@@ -254,9 +253,12 @@ impl<'p> Machine<'p> {
     /// made, once its operands have raised the errors TLC meets first
     fn admit_builtin(&self, bi: BuiltinId, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<()> {
         let (replay, at) = match (bi.facts().replay(), self.effects()) {
-            (_, Effects::Run)
+            (_, Effects::Run | Effects::Deferred(Deferral::Recount))
             | (Replay::Direct | Replay::Native, _)
-            | (Replay::ReadRegister, Effects::Deferred(Deferral::FixedRegisters)) => return Ok(()),
+            | (
+                Replay::ReadRegister,
+                Effects::Deferred(Deferral::FixedRegisters | Deferral::Reading),
+            ) => return Ok(()),
             (replay, Effects::Deferred(at)) => (replay, at),
         };
         if matches!(at, Deferral::Verification | Deferral::FixedRegisters) {

@@ -8,7 +8,7 @@ use super::items::Items;
 use super::iterate::walk;
 use super::lazy::{Lazy, LazySet, Listed, Origin};
 use super::member::{member, subseteq};
-use super::report::{check_diagnostic, tlc_prints};
+use super::report::{check_diagnostic, may_print_described, tlc_prints};
 use super::size::{lazy_len, tlc_is_empty, tlc_size};
 use super::{Dom, Value};
 use crate::list::List;
@@ -117,6 +117,17 @@ fn immutable_order_refuses_observable_normalization() {
     .unwrap();
     assert!(r.force(imm).unwrap_err().is_refusal());
     assert_eq!(r.to_tla_string(imm).unwrap(), "[b |-> 1, a |-> 2]");
+
+    // the copy of a tuple copies the record, while a set is the same object in the copy, so
+    // printing it sorts the record for good. A comparison TLC does not make sorts nothing
+    let text = |v: &Value| v.to_tla_string(B).unwrap();
+    let held = |r: &Value| Value::Set(Items::small(vec![r.clone()]));
+    let tuple = Value::Seq(Items::small(vec![r.clone()]), Dom::Tuple);
+    tuple.with_print_copy(B, |_, _| Ok(())).unwrap();
+    held(&r).with_isolated_copy(B, |_, _| Ok(())).unwrap();
+    assert_eq!(text(&r), "[b |-> 1, a |-> 2]");
+    held(&r).with_print_copy(B, |_, _| Ok(())).unwrap();
+    assert_eq!(text(&r), "[a |-> 2, b |-> 1]");
 }
 
 #[test]
@@ -640,14 +651,14 @@ fn membership_in_a_lazy_set_tests_the_sets_tlc_built_it_from() {
         member(&odd, &xs[0], B),
         Err(Fault::Unsupported(_))
     ));
-    fingerprinted(&state);
+    fingerprinted(&state).unwrap();
     assert!(!member(&odd, &xs[0], B).unwrap());
     // a product held inside a value still tests each component
     let held = Value::seq(vec![square()], B).unwrap();
     let Value::Seq(hs, _) = &held else {
         panic!("a tuple: {held}")
     };
-    fingerprinted(&held);
+    fingerprinted(&held).unwrap();
     assert!(matches!(member(&odd, &hs[0], B), Err(Fault::Sourced(_))));
 }
 
@@ -1222,4 +1233,197 @@ fn sets_of_functions_of_different_sizes_are_ordered_without_listing_either() {
         Value::enumeration(vec![Value::TRUE, Value::Int(1)], B).unwrap(),
     )));
     assert!(cmp(&mixed, &functions(1, 2), B).is_err());
+}
+
+/// Every listing of an interval, a power set or a set of permutations counts, wherever it is,
+/// and a set of the same kind of members that none of them has does not
+#[test]
+fn a_listing_of_a_described_set_is_told_from_another() {
+    let ints =
+        |xs: &[i64]| Value::set(xs.iter().map(|&i| Value::Int(i)).collect(), B, true).unwrap();
+    let sets = |xs: &[&[i64]]| Value::set(xs.iter().map(|x| ints(x)).collect(), B, true).unwrap();
+    let tuple =
+        |xs: &[i64]| Value::tuple(Items::small(xs.iter().map(|&i| Value::Int(i)).collect()));
+    let tuples =
+        |xs: &[&[i64]]| Value::set(xs.iter().map(|x| tuple(x)).collect(), B, true).unwrap();
+    for described in [
+        ints(&[5]),
+        ints(&[-1, 0, 1]),
+        sets(&[&[]]),
+        sets(&[&[], &[1], &[9], &[1, 9]]),
+        tuples(&[&[1, 2], &[2, 1]]),
+        Value::tuple(Items::small(vec![Value::Int(0), ints(&[1, 2])])),
+        Value::fun(vec![(ints(&[3, 4]), Value::Int(0))], Dom::Listed, B).unwrap(),
+    ] {
+        assert!(may_print_described(&described), "{described}");
+    }
+    for listed in [
+        Value::Int(1),
+        ints(&[]),
+        ints(&[1, 3]),
+        sets(&[&[], &[1, 9]]),
+        tuples(&[&[1, 2]]),
+        tuples(&[&[1, 3], &[3, 1]]),
+        tuple(&[1, 2, 3]),
+    ] {
+        assert!(!may_print_described(&listed), "{listed}");
+    }
+}
+
+#[test]
+fn listing_sets_larger_than_u64_raises_max_set_size_when_tlc_grows_a_vector() {
+    use super::size::{SetCount, lazy_count};
+
+    let bools = Value::set_sorted(Items::small(vec![Value::FALSE, Value::TRUE]));
+    let huge_fun: LazySet = Lazy::FunSet(interval(1, 80), bools.clone()).into();
+    assert_eq!(lazy_count(&huge_fun, B).unwrap(), SetCount::OverU64);
+    let err = materialize(&huge_fun, B).unwrap_err();
+    assert!(
+        err.to_string().contains("too many elements (>1000000)"),
+        "{err:?}"
+    );
+
+    let interner = Interner::default();
+    let huge_rec: LazySet = Lazy::RecSet(
+        ["a", "b", "c", "d", "e"]
+            .into_iter()
+            .map(|k| (interner.atom(k), interval(1, 10_000)))
+            .collect(),
+    )
+    .into();
+    assert_eq!(lazy_count(&huge_rec, B).unwrap(), SetCount::OverU64);
+    let err = materialize(&huge_rec, B).unwrap_err();
+    assert!(
+        err.to_string().contains("too many elements (>1000000)"),
+        "{err:?}"
+    );
+
+    let huge_prod: LazySet = Lazy::Product(vec![interval(1, 10_000); 10]).into();
+    assert_eq!(lazy_count(&huge_prod, B).unwrap(), SetCount::OverU64);
+    let err = materialize(&huge_prod, B).unwrap_err();
+    assert!(
+        err.to_string().contains("too many elements (>1000000)"),
+        "{err:?}"
+    );
+
+    let sub30 = Value::Lazy(LazySet::new(Lazy::Subset(interval(1, 30))));
+    let cup_sub: LazySet = Lazy::Cup(
+        sub30.clone(),
+        Value::set_sorted(Items::small(vec![Value::empty_set()])),
+        Listed::default(),
+    )
+    .into();
+    let err = materialize(&cup_sub, B).unwrap_err();
+    assert!(
+        err.to_string().contains("too many elements (>1000000)"),
+        "{err:?}"
+    );
+
+    let cup_fun: LazySet = Lazy::Cup(
+        Value::Lazy(huge_fun.clone()),
+        Value::set_sorted(Items::small(vec![Value::Int(1)])),
+        Listed::default(),
+    )
+    .into();
+    let err = materialize(&cup_fun, B).unwrap_err();
+    assert!(
+        err.to_string().contains("too many elements (>1000000)"),
+        "{err:?}"
+    );
+
+    let union_fun: LazySet = Lazy::Union(Value::set_sorted(Items::small(vec![Value::Lazy(
+        huge_fun.clone(),
+    )])))
+    .into();
+    let err = materialize(&union_fun, B).unwrap_err();
+    assert!(
+        err.to_string().contains("too many elements (>1000000)"),
+        "{err:?}"
+    );
+
+    let union_sub: LazySet =
+        Lazy::Union(Value::Lazy(LazySet::new(Lazy::Subset(interval(1, 25))))).into();
+    let err = materialize(&union_sub, B).unwrap_err();
+    assert!(
+        err.to_string().contains("too many elements (>1000000)"),
+        "{err:?}"
+    );
+
+    // Non-enumerable or incomparable parts fail before `-maxSetSize`
+    let cup_nat: LazySet = Lazy::Cup(
+        Value::Lazy(huge_fun),
+        Value::Lazy(LazySet::new(Lazy::Nat)),
+        Listed::default(),
+    )
+    .into();
+    let err = materialize(&cup_nat, B).unwrap_err();
+    assert!(
+        err.to_string().contains("non-enumerable"),
+        "expected non-enumerable before maxSetSize, got {err:?}"
+    );
+
+    let huge_bad_range: LazySet = Lazy::FunSet(
+        interval(1, 80),
+        Value::enumeration(vec![Value::Int(1), Value::Str(interner.atom("a"))], B).unwrap(),
+    )
+    .into();
+    let err = materialize(&huge_bad_range, B).unwrap_err();
+    assert!(
+        !err.to_string().contains("too many elements"),
+        "expected comparison error before maxSetSize, got {err:?}"
+    );
+
+    // Under --tlc-ints, [0..2147483647 -> BOOLEAN] hits TLC's 32-bit interval size limit first
+    let huge_dom: LazySet = Lazy::FunSet(interval(0, i32::MAX as i64), bools).into();
+    let err_tlc = materialize(&huge_dom, Budget::TLC32_TEST).unwrap_err();
+    assert!(
+        err_tlc.to_string().contains("32bits"),
+        "expected 32-bit interval error under Tlc32, got {err_tlc:?}"
+    );
+    let math = Budget::outside_eval(warpspec_sema::IntegerPolicy::Math);
+    let err_math = materialize(&huge_dom, math).unwrap_err();
+    assert!(
+        err_math
+            .to_string()
+            .contains("too many elements (>1000000)"),
+        "expected maxSetSize under Math, got {err_math:?}"
+    );
+}
+
+/// TLC stores no state holding a set whose size it cannot count in 32 bits, or an infinite one,
+/// under either integer policy and wherever the value holds it
+#[test]
+fn a_value_holding_a_set_tlc_cannot_size_is_never_stored() {
+    use super::size::holds_unsized;
+
+    let lazy = |l| Value::Lazy(LazySet::new(l));
+    let subset = |n| lazy(Lazy::Subset(interval(1, n)));
+    let in_a_tuple = |v: Value| Value::tuple(Items::small(vec![Value::Int(0), v]));
+    let in_a_record = |v: Value| {
+        let names = Interner::default();
+        Value::rec(vec![(names.atom("a"), v)], B).unwrap()
+    };
+    let max = i64::from(i32::MAX);
+    let math = Budget::outside_eval(warpspec_sema::IntegerPolicy::Math);
+    for budget in [B, math] {
+        for unsized_set in [
+            subset(31),
+            subset(32),
+            subset(64),
+            lazy(Lazy::Subset(subset(31))),
+            interval(0, max),
+            lazy(Lazy::Nat),
+            lazy(Lazy::Int),
+            lazy(Lazy::Strings),
+            lazy(Lazy::Seq(interval(1, 2))),
+        ] {
+            assert!(holds_unsized(&unsized_set, budget), "{unsized_set:?}");
+            assert!(holds_unsized(&in_a_tuple(unsized_set.clone()), budget));
+            assert!(holds_unsized(&in_a_record(unsized_set), budget));
+        }
+        for listed in [subset(30), interval(1, max), square(), Value::Int(7)] {
+            assert!(!holds_unsized(&listed, budget), "{listed:?}");
+            assert!(!holds_unsized(&in_a_tuple(listed), budget));
+        }
+    }
 }

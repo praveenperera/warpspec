@@ -1,0 +1,312 @@
+{
+  "case": {
+    "id": "SparseNestedTrace",
+    "spec": "specs/regress/SparseNested.tla",
+    "cfg": "SparseNestedTrace"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "SparseNested.tla": "bb0ce6f72b51f50891dd0ba66306b6ddf2a84be965be91bd85a48b88e3cbcb1c",
+    "SparseNestedTrace.cfg": "2ace52ac567253610b0b6767c7c5bf9ca4fa0187bccd91699b7512e65eb93df6"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 12,
+        "counts": {
+          "generated": 5,
+          "distinct": 5,
+          "depth": 2
+        },
+        "failure": {
+          "invariant": "Short"
+        },
+        "trace": [
+          {
+            "msgs": "{(\"acc\" :> 7 @@ \"bal\" :> 1 @@ \"type\" :> \"b\" @@ \"val\" :> {2})}",
+            "pieces": "{{<<0, 0>>, <<0, 1>>}, {<<2, 2>>}}"
+          },
+          {
+            "msgs": "{(\"acc\" :> 101 @@ \"bal\" :> 2 @@ \"type\" :> \"b\" @@ \"val\" :> {1, 3}), (\"acc\" :> 7 @@ \"bal\" :> 1 @@ \"type\" :> \"b\" @@ \"val\" :> {2}), (\"bal\" :> 1 @@ \"type\" :> \"a\")}",
+            "pieces": "{{<<0, 0>>, <<0, 1>>}}"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 1163,
+          "distinct": 350,
+          "depth": 15
+        },
+        "failure": {
+          "invariant": "Short"
+        },
+        "trace": [
+          {
+            "msgs": "{(\"acc\" :> 7 @@ \"bal\" :> 1 @@ \"type\" :> \"b\" @@ \"val\" :> {2})}",
+            "pieces": "{{<<0, 0>>, <<0, 1>>}, {<<2, 2>>}}"
+          },
+          {
+            "msgs": "{(\"acc\" :> 101 @@ \"bal\" :> 2 @@ \"type\" :> \"b\" @@ \"val\" :> {1, 3}), (\"acc\" :> 7 @@ \"bal\" :> 1 @@ \"type\" :> \"b\" @@ \"val\" :> {2}), (\"bal\" :> 1 @@ \"type\" :> \"a\")}",
+            "pieces": "{{<<0, 0>>, <<0, 1>>}}"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "Short"
+        },
+        "trace": [
+          {
+            "msgs": "{(\"acc\" :> 7 @@ \"bal\" :> 1 @@ \"type\" :> \"b\" @@ \"val\" :> {2})}",
+            "pieces": "{{<<0, 0>>, <<0, 1>>}, {<<2, 2>>}}"
+          },
+          {
+            "msgs": "{(\"acc\" :> 101 @@ \"bal\" :> 2 @@ \"type\" :> \"b\" @@ \"val\" :> {1, 3}), (\"acc\" :> 7 @@ \"bal\" :> 1 @@ \"type\" :> \"b\" @@ \"val\" :> {2}), (\"bal\" :> 1 @@ \"type\" :> \"a\")}",
+            "pieces": "{{<<0, 0>>, <<0, 1>>}}"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "walks": [
+        {
+          "exit": 12,
+          "failure": {
+            "invariant": "Short"
+          }
+        }
+      ]
+    },
+    "generate": {
+      "walks": [
+        {
+          "exit": 12,
+          "failure": {
+            "invariant": "Short"
+          }
+        }
+      ]
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_cold": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_warm": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_unprobed": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_table": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_fp128": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "jit_fp128": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_compact": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_compact": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_spill": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_spill": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_checkpoint": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_checkpoint": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_recover": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_recover": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_continue": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 758,
+            "distinct": 230,
+            "depth": 14
+          },
+          "failure": {
+            "invariant": "Short"
+          },
+          "trace": [
+            {
+              "msgs": "{(\"acc\" :> 7 @@ \"bal\" :> 1 @@ \"type\" :> \"b\" @@ \"val\" :> {2})}",
+              "pieces": "{{<<0, 0>>, <<0, 1>>}, {<<2, 2>>}}"
+            },
+            {
+              "msgs": "{(\"acc\" :> 101 @@ \"bal\" :> 2 @@ \"type\" :> \"b\" @@ \"val\" :> {1, 3}), (\"acc\" :> 7 @@ \"bal\" :> 1 @@ \"type\" :> \"b\" @@ \"val\" :> {2}), (\"bal\" :> 1 @@ \"type\" :> \"a\")}",
+              "pieces": "{{<<0, 0>>, <<0, 1>>}}"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "jit_continue": {
+      "answered": {
+        "answer": {
+          "exit": 12,
+          "counts": {
+            "generated": 758,
+            "distinct": 230,
+            "depth": 14
+          },
+          "failure": {
+            "invariant": "Short"
+          },
+          "trace": [
+            {
+              "msgs": "{(\"acc\" :> 7 @@ \"bal\" :> 1 @@ \"type\" :> \"b\" @@ \"val\" :> {2})}",
+              "pieces": "{{<<0, 0>>, <<0, 1>>}, {<<2, 2>>}}"
+            },
+            {
+              "msgs": "{(\"acc\" :> 101 @@ \"bal\" :> 2 @@ \"type\" :> \"b\" @@ \"val\" :> {1, 3}), (\"acc\" :> 7 @@ \"bal\" :> 1 @@ \"type\" :> \"b\" @@ \"val\" :> {2}), (\"bal\" :> 1 @@ \"type\" :> \"a\")}",
+              "pieces": "{{<<0, 0>>, <<0, 1>>}}"
+            }
+          ],
+          "back_to": null,
+          "prints": [],
+          "trace_prints": [],
+          "registers": []
+        },
+        "by": {
+          "engine": "jit",
+          "fallback": null
+        }
+      }
+    },
+    "auto_dfid": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_dfid": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_simulate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_simulate": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "encoding_overflow",
+        "message": "Encoding overflow computing a successor with action Take: a value fell outside warpspec's state encoding, or evaluating the action or the cfg's VIEW failed where the model cannot tell which."
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "encoding_overflow",
+        "message": "Encoding overflow computing a successor with action Take: a value fell outside warpspec's state encoding, or evaluating the action or the cfg's VIEW failed where the model cannot tell which."
+      }
+    }
+  }
+}

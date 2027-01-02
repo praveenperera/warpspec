@@ -1,5 +1,6 @@
 //! The functions a search calls: `build`, `fault`, `successors`, the invariants and the fingerprints
 
+use crate::pipeline::DeclineRule;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -307,7 +308,10 @@ pub(in crate::pipeline) fn invariants_fn(
                 | warpspec_abi::PRUNED_TRUNCATED)
                 == 0
         }) else {
-            return l.no("more invariants than an invariant code holds");
+            return l.no(
+                DeclineRule::LoweringCapacityLimit,
+                "more invariants than an invariant code holds",
+            );
         };
         let name = warpspec_lir::build::invariant_entry(i + 1);
         if l.codecs.pass() == Pass::Value {

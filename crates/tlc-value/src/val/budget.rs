@@ -145,7 +145,7 @@ impl<'a> Budget<'a> {
     }
 
     /// Track insertion order changes in the current evaluation
-    pub(crate) fn with_order_log(mut self, log: &'a OrderLog) -> Self {
+    pub fn with_order_log(mut self, log: &'a OrderLog) -> Self {
         self.order_log = Some(log);
         self
     }
@@ -504,6 +504,14 @@ impl<'a> Budget<'a> {
     pub fn speculative(mut self) -> Self {
         self.size_check = SizeCheck::Speculative;
         self
+    }
+
+    /// This budget counting sizes as TLC's 32-bit integers do
+    pub(super) fn tlc_sizes(self) -> Self {
+        Budget {
+            integers: warpspec_sema::IntegerPolicy::Tlc32,
+            ..self
+        }
     }
 
     #[inline]

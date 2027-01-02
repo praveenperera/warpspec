@@ -1,6 +1,7 @@
 //! What a name stands for: state variables, LET definitions, arguments and operator calls, each
 //! with the values earlier reads on the same path left
 
+use crate::pipeline::DeclineRule;
 use warpspec_abi::FaultCause;
 use warpspec_sema::evaluation::{FunctionTarget, OperatorSource};
 use warpspec_sema::hir::{Expr, ExprKind, LetGroup, LocalSlot, VarId};
@@ -159,7 +160,7 @@ impl<'a> Spec<'a> {
             EnabledState::LeastImage => "an ENABLED in a VIEW under SYMMETRY",
             EnabledState::NotStored => "an ENABLED outside a predicate over a stored state",
         };
-        unsupported(why)
+        unsupported(DeclineRule::UnsupportedActionEntry, why)
     }
 
     /// A dominating value with the same evaluation context and primed reads
@@ -201,12 +202,15 @@ impl<'a> Spec<'a> {
         d: Demand,
     ) -> R<Evaluated> {
         let Some((b, at)) = lookup(env, slot) else {
-            return unsupported("a local name past its frames");
+            return unsupported(
+                DeclineRule::UnprovenOperation,
+                "a local name past its frames",
+            );
         };
         if let Bound::Val(v) = b {
             return match d {
                 Demand::Value | Demand::Fingerprint | Demand::Assignment => Ok(v),
-                Demand::Truth(_) | Demand::Invariant | Demand::Injectivity(_) => {
+                Demand::Truth(_) | Demand::Injectivity(_) => {
                     self.demand(v.value, d, None).map(Evaluated::from)
                 }
             };
@@ -221,10 +225,7 @@ impl<'a> Spec<'a> {
             // the members an assignment walks depend on how the set is written, and
             // untracked analysis frames have no specialization FrameId
             (Demand::Assignment | Demand::Injectivity(_), _) | (_, None) => None,
-            (
-                Demand::Value | Demand::Fingerprint | Demand::Truth(_) | Demand::Invariant,
-                Some(frame),
-            ) => Some(frame),
+            (Demand::Value | Demand::Fingerprint | Demand::Truth(_), Some(frame)) => Some(frame),
         };
         if let Some(frame) = cache_frame
             && let Some(value) = self.cached_local(frame, slot.idx, st, d)
@@ -238,7 +239,10 @@ impl<'a> Spec<'a> {
                 s.no_let_effects(def)?;
                 s.unfold(|s| s.evaluated(&def.body, &at, st, d))
             }
-            Bound::Let(_) | Bound::Op(_) => unsupported("an operator used as a value"),
+            Bound::Let(_) | Bound::Op(_) => unsupported(
+                DeclineRule::UnprovenOperation,
+                "an operator used as a value",
+            ),
         };
         // the name stands for one value on the rest of this path wherever its context and any
         // primed variables it actually read still match
@@ -302,10 +306,14 @@ impl<'a> Spec<'a> {
             Some((Bound::Lazy(..) | Bound::Val(_), _)) if args.is_empty() => {
                 self.local(slot, env, st, d)
             }
-            Some((Bound::Lazy(..) | Bound::Val(_), _)) => {
-                unsupported("a value applied as an operator")
-            }
-            None => unsupported("a local name past its frames"),
+            Some((Bound::Lazy(..) | Bound::Val(_), _)) => unsupported(
+                DeclineRule::UnprovenOperation,
+                "a value applied as an operator",
+            ),
+            None => unsupported(
+                DeclineRule::UnprovenOperation,
+                "a local name past its frames",
+            ),
         }
     }
 
@@ -324,11 +332,11 @@ impl<'a> Spec<'a> {
 
     pub(super) fn read_var(&mut self, v: VarId, st: &St, e: &Expr) -> R<CoreVal> {
         match st.mode {
-            Mode::Next if let Some(mid) = &self.intermediate => Ok(mid.primed[v.index()]
+            Mode::Next if let Some(mid) = &self.intermediate => mid.primed[v.index()]
                 .as_ref()
                 .expect("complete intermediate")
                 .observe()
-                .clone()),
+                .cloned(),
             Mode::Post => Ok(self.read_post(v)),
             Mode::InitPrime => self.names_nothing(v, e),
             Mode::Init | Mode::Candidate | Mode::Primed | Mode::WitnessPrime => {
@@ -356,12 +364,14 @@ impl<'a> Spec<'a> {
             Mode::Next | Mode::Witness | Mode::Step => self.assigned(v, st, e),
             Mode::Init | Mode::Candidate => self.names_nothing(v, e),
             Mode::Edge => Ok(self.read_post(v)),
-            Mode::Primed | Mode::WitnessPrime | Mode::InitPrime | Mode::Post => {
-                unsupported("a doubly primed variable")
-            }
-            Mode::State | Mode::View | Mode::Atom => {
-                unsupported("a primed variable outside an action")
-            }
+            Mode::Primed | Mode::WitnessPrime | Mode::InitPrime | Mode::Post => unsupported(
+                DeclineRule::UnsupportedActionEntry,
+                "a doubly primed variable",
+            ),
+            Mode::State | Mode::View | Mode::Atom => unsupported(
+                DeclineRule::UnsupportedActionEntry,
+                "a primed variable outside an action",
+            ),
         }
     }
 
@@ -391,7 +401,7 @@ impl<'a> Spec<'a> {
             Some(apart) => &program.fresh[apart],
         };
         match st.primed.get(v.index()) {
-            Some(Some(x)) => Ok(x.observe().clone()),
+            Some(Some(x)) => x.observe().cloned(),
             Some(None) | None if self.changing => self.fail(
                 FaultCause::EvalError,
                 warpspec_sema::messages::subscript_unassigned(name),
@@ -408,7 +418,7 @@ impl<'a> Spec<'a> {
     ) -> R<T> {
         if self.depth >= MAX_UNFOLD {
             return Err(Halt::from(DeclineReason::UnboundedRecursion {
-                scc: Vec::new(),
+                operator: self.most_nested(),
                 why: format!("operator calls nest past {MAX_UNFOLD} levels"),
             }));
         }
@@ -432,7 +442,10 @@ impl<'a> Spec<'a> {
             }
             Callable::Lambda(l, lenv) => {
                 if args.len() != l.params as usize {
-                    return unsupported("a LAMBDA applied to the wrong number of arguments");
+                    return unsupported(
+                        DeclineRule::UnprovenOperation,
+                        "a LAMBDA applied to the wrong number of arguments",
+                    );
                 }
                 let arity = vec![0; l.params as usize];
                 let slots = self.arg_slots(&arity, args, env)?;
@@ -441,7 +454,10 @@ impl<'a> Spec<'a> {
             Callable::Let(def, fenv) => (&def.params, &def.body, fenv.clone()),
         };
         if params.len() != args.len() {
-            return unsupported("an operator applied to the wrong number of arguments");
+            return unsupported(
+                DeclineRule::UnprovenOperation,
+                "an operator applied to the wrong number of arguments",
+            );
         }
         let slots = self.arg_slots(params, args, env)?;
         Ok((body, self.push_env(&outer, slots)))
@@ -480,14 +496,20 @@ impl<'a> Spec<'a> {
             Some(OperatorSource::Global(id)) => return Ok(Callable::Global(id)),
             Some(OperatorSource::Lambda(l)) => return Ok(Callable::Lambda(l, env.clone())),
             Some(OperatorSource::Local(s)) => s,
-            None => return unsupported("an operator argument that names no operator"),
+            None => {
+                return unsupported(
+                    DeclineRule::UnprovenOperation,
+                    "an operator argument that names no operator",
+                );
+            }
         };
         match lookup(env, slot) {
             Some((Bound::Op(c), _)) => Ok(c),
             Some((Bound::Let(def), at)) => Ok(Callable::Let(def, at)),
-            Some((Bound::Val(_) | Bound::Lazy(..), _)) | None => {
-                unsupported("an operator argument that is no operator")
-            }
+            Some((Bound::Val(_) | Bound::Lazy(..), _)) | None => unsupported(
+                DeclineRule::UnprovenOperation,
+                "an operator argument that is no operator",
+            ),
         }
     }
 

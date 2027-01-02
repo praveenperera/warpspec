@@ -33,6 +33,7 @@
 //! compared nothing never counts as agreement
 
 pub mod coverage;
+pub mod shards;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;

@@ -49,7 +49,7 @@ pub enum Normalization {
     Normalized,
 }
 
-impl<T> crate::Items<(Value, T)> {
+impl crate::Items<(Value, Value)> {
     // comparing keys while sorting a domain also normalizes the keys themselves
     fn normalize_keys(&self, n: Normalizer<'_>, b: Budget<'_>) -> R<()> {
         if let Some(f) = self.order().sort_fault() {
@@ -107,6 +107,37 @@ enum CopyMode {
     Graph,
 }
 
+impl RuntimeClass {
+    /// The class as TLC's errors name it
+    pub fn java_name(self) -> &'static str {
+        use RuntimeClass as C;
+        match self {
+            C::Bool => "tlc2.value.impl.BoolValue",
+            C::Int => "tlc2.value.impl.IntValue",
+            C::String => "tlc2.value.impl.StringValue",
+            C::Model => "tlc2.value.impl.ModelValue",
+            C::Tuple => "tlc2.value.impl.TupleValue",
+            C::Record => "tlc2.value.impl.RecordValue",
+            C::FcnRcd => "tlc2.value.impl.FcnRcdValue",
+            C::FcnLambda => "tlc2.value.impl.FcnLambdaValue",
+            C::SetEnum => "tlc2.value.impl.SetEnumValue",
+            C::Interval => "tlc2.value.impl.IntervalValue",
+            C::Nat | C::Integers | C::Strings | C::Sequences | C::Any => {
+                "tlc2.value.impl.UserValue"
+            }
+            C::Subset => "tlc2.value.impl.SubsetValue",
+            C::SetOfFcns => "tlc2.value.impl.SetOfFcnsValue",
+            C::SetOfRecords => "tlc2.value.impl.SetOfRcdsValue",
+            C::SetOfTuples => "tlc2.value.impl.SetOfTuplesValue",
+            C::SetCup => "tlc2.value.impl.SetCupValue",
+            C::SetCap => "tlc2.value.impl.SetCapValue",
+            C::SetDiff => "tlc2.value.impl.SetDiffValue",
+            C::Union => "tlc2.value.impl.UnionValue",
+            C::SetPred => "tlc2.value.impl.SetPredValue",
+        }
+    }
+}
+
 impl Value {
     /// Class of the original TLC object even when a listing is cached
     pub fn runtime_class(&self) -> RuntimeClass {
@@ -116,6 +147,7 @@ impl Value {
             Self::Int(_) => C::Int,
             Self::Str(_) => C::String,
             Self::Model(_) => C::Model,
+            Self::Misread(m) => m.look().runtime_class(),
             Self::Seq(_, Dom::Tuple) => C::Tuple,
             Self::Rec(_, RecordForm::Record) => C::Record,
             Self::Rec(xs, RecordForm::Function) if xs.order().is_unbuilt() => C::FcnLambda,
@@ -191,7 +223,7 @@ impl Value {
     /// canonical fields for lookup and hashing: [`Order::Written`] unless they are given in
     /// TLC's order of their names already
     pub fn insertion_record(fields: Vec<(crate::Atom, Self)>, b: Budget<'_>) -> R<Self> {
-        Self::ordered_record(fields, b, |slots| {
+        Self::ordered_record(fields, b, |slots, _| {
             if slots.is_identity() {
                 Order::Sorted
             } else {
@@ -200,14 +232,44 @@ impl Value {
         })
     }
 
+    /// [`Self::insertion_record`] for a record whose Java array of field names other records
+    /// hold too, as the rows of one `CSVRead` do. Out of TLC's order of the names, it cannot be
+    /// normalized in place ([`Order::shared_names`])
+    pub fn shared_names_record(fields: Vec<(crate::Atom, Self)>, b: Budget<'_>) -> R<Self> {
+        Self::ordered_record(fields, b, |slots, _| {
+            if slots.is_identity() {
+                Order::Sorted
+            } else {
+                Order::shared_names(slots)
+            }
+        })
+    }
+
+    /// [`Self::insertion_record`] for a record whose names TLC's Java holds in the array
+    /// `names` with those of other records. Once one of those was normalized, the names are
+    /// sorted under the new record too, whose values keep the order `fields` gives them
+    pub fn sharing_record(
+        fields: Vec<(crate::Atom, Self)>,
+        names: &crate::order::SharedNames,
+        b: Budget<'_>,
+    ) -> R<Self> {
+        Self::ordered_record(fields, b, |slots, sorted| {
+            if slots.is_identity() {
+                Order::Sorted
+            } else {
+                Order::written_sharing(slots, sorted, names)
+            }
+        })
+    }
+
     fn ordered_record(
         fields: Vec<(crate::Atom, Self)>,
         b: Budget<'_>,
-        order: impl FnOnce(Slots) -> Order,
+        order: impl FnOnce(Slots, &[(crate::Atom, Self)]) -> Order,
     ) -> R<Self> {
         if fields.len() <= 1 {
             return Ok(Self::Rec(
-                b.entries(fields, Order::Sorted)?,
+                b.entries(fields, Order::Sorted)?.noting_misread(),
                 RecordForm::Record,
             ));
         }
@@ -220,12 +282,12 @@ impl Value {
             return Err(Fault::unsupported("duplicate record fields"));
         }
         let slots = Slots::invert(&indices, b)?;
-        let sorted = b.entries_from(
-            fields.len(),
-            indices.into_iter().map(|i| fields[i].clone()),
-            order(slots),
-        )?;
-        Ok(Self::Rec(sorted, RecordForm::Record))
+        let sorted = b.collect(indices.into_iter().map(|i| fields[i].clone()))?;
+        let order = order(slots, &sorted);
+        Ok(Self::Rec(
+            b.entries(sorted, order)?.noting_misread(),
+            RecordForm::Record,
+        ))
     }
 
     /// TLC tuple conversion, including an empty RecordValue and a function on 1..n
@@ -294,7 +356,8 @@ impl Value {
             | Self::Model(_)
             | Self::Set(_)
             | Self::LazyFun(_)
-            | Self::Lazy(_) => None,
+            | Self::Lazy(_)
+            | Self::Misread(_) => None,
         }
     }
 
@@ -327,10 +390,11 @@ impl Value {
             return true;
         }
         match self {
-            Self::Set(xs) | Self::Seq(xs, _) => xs.iter().any(Self::contains_mutable_order),
-            Self::Rec(fs, _) => fs.iter().any(|(_, v)| v.contains_mutable_order()),
-            Self::Fun(kv, _) => kv
-                .iter()
+            Self::Set(xs) | Self::Seq(xs, _) => {
+                xs.stored().iter().any(Self::contains_mutable_order)
+            }
+            Self::Rec(fs, _) => fs.stored().iter().any(|(_, v)| v.contains_mutable_order()),
+            Self::Fun(kv, _) => (kv.stored().iter())
                 .any(|(k, v)| k.contains_mutable_order() || v.contains_mutable_order()),
             Self::Lazy(l) => match &**l {
                 Lazy::Perms(base) | Lazy::Subset(base) | Lazy::Union(base) | Lazy::Seq(base) => {
@@ -367,6 +431,7 @@ impl Value {
             Self::Bool(_) | Self::Int(_) | Self::Str(_) | Self::Model(_) | Self::LazyFun(_) => {
                 false
             }
+            Self::Misread(m) => m.either(Self::contains_mutable_order),
         }
     }
 
@@ -375,14 +440,18 @@ impl Value {
     fn has_shared_mutable_order(&self) -> bool {
         match self {
             Self::Set(_) | Self::Lazy(_) => self.contains_mutable_order(),
-            Self::Seq(xs, _) => xs.iter().any(Self::has_shared_mutable_order),
-            Self::Rec(fs, _) => fs.iter().any(|(_, v)| v.has_shared_mutable_order()),
-            Self::Fun(kv, _) => kv.iter().any(|(k, v)| {
+            Self::Seq(xs, _) => xs.stored().iter().any(Self::has_shared_mutable_order),
+            Self::Rec(fs, _) => fs
+                .stored()
+                .iter()
+                .any(|(_, v)| v.has_shared_mutable_order()),
+            Self::Fun(kv, _) => kv.stored().iter().any(|(k, v)| {
                 (kv.len() > 1 && k.contains_mutable_order()) || v.has_shared_mutable_order()
             }),
             Self::Bool(_) | Self::Int(_) | Self::Str(_) | Self::Model(_) | Self::LazyFun(_) => {
                 false
             }
+            Self::Misread(m) => m.either(Self::has_shared_mutable_order),
         }
     }
 
@@ -393,23 +462,33 @@ impl Value {
         log.try_order(|| self.deep_normalize(b.with_mutable_order().with_order_log(log)))
     }
 
-    /// Render a normalized copy without publishing changes to the original function order
+    /// Renders the copy TLC prints, `deepCopy()` then `deepNormalize()`. A tuple, record or
+    /// function is a new object there, so its own order stays as it was. A set is the same
+    /// object, so what it holds stays normalized, for every holder
     pub fn with_print_copy<T>(
         &self,
         b: Budget<'_>,
         render: impl FnOnce(&Self, Budget<'_>) -> R<T>,
     ) -> R<T> {
-        let log = OrderLog::default();
         let copy_b = if self.has_shared_mutable_order() {
-            b.with_order_log(&log)
+            b
         } else {
-            b.with_mutable_order().with_order_log(&log)
+            b.with_mutable_order()
         };
-        log.isolated(|| {
-            let copy = self.copy_for(CopyMode::Print, copy_b)?;
-            copy.deep_normalize(copy_b)?;
-            render(&copy, copy_b)
-        })
+        let copy = self.copy_for(CopyMode::Print, copy_b)?;
+        copy.deep_normalize(copy_b)?;
+        render(&copy, copy_b)
+    }
+
+    /// [`Self::with_print_copy`] for a reader TLC does not run, which leaves every order as it
+    /// was
+    pub fn with_isolated_copy<T>(
+        &self,
+        b: Budget<'_>,
+        read: impl FnOnce(&Self, Budget<'_>) -> R<T>,
+    ) -> R<T> {
+        let log = OrderLog::default();
+        log.isolated(|| self.with_print_copy(b.with_order_log(&log), read))
     }
 
     /// This value with a copy of each function in its tuples, records and functions that TLC holds
@@ -446,7 +525,7 @@ impl Value {
                 }
             }
             Self::Seq(xs, _) | Self::Set(xs) => xs.iter().try_for_each(visit)?,
-            Self::Rec(fs, _) => fs.iter().try_for_each(|(_, v)| visit(v))?,
+            Self::Rec(fs, _) => fs.stored().iter().try_for_each(|(_, v)| visit(v))?,
             Self::Fun(kv, _) => kv.iter().try_for_each(|(k, v)| {
                 visit(k)?;
                 visit(v)
@@ -457,6 +536,7 @@ impl Value {
                 Shown::Opaque => {}
             },
             Self::Bool(_) | Self::Int(_) | Self::Str(_) | Self::Model(_) => {}
+            Self::Misread(m) => visit(m.look())?,
         }
         Ok(changed)
     }
@@ -534,7 +614,8 @@ impl Value {
             Self::Rec(fs, form) => Self::Rec(
                 fs.updated(
                     b.try_collect(
-                        fs.iter()
+                        fs.stored()
+                            .iter()
                             .map(|(n, v)| Ok((n.clone(), v.copy_for(mode, b)?))),
                     )?,
                     b,

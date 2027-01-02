@@ -2,19 +2,43 @@
 
 use std::collections::{BTreeSet, HashSet};
 use std::ops::Range;
+use std::time::Instant;
 
 use eyre::{Result, bail};
 use warpspec_store::cset;
 use warpspec_store::spill::{Config as SpillConfig, Faults, Misses};
 
-use super::base_meta;
+use super::bfs::MockBfsModel;
+use super::compact::MockDeviceCompact;
+use super::{FpFn, SuccFn, base_meta, plain_cfg};
 use crate::abi::{ERR_DEADLOCK, ERR_FRONTIER_FULL, ERR_INVARIANT, ERR_TABLE_FULL};
-use crate::compact::{HostCompactOutcome, run_host_compact};
+use crate::bfs::{PlainConfig, run_plain};
+use crate::compact::{
+    DeviceCompactConfig, HostCompactOutcome, run_device_compact, run_host_compact,
+};
 use crate::error::{Full, Limit};
 use crate::spill::{SpanExpand, SpillAdapter, SpillDevice, SpillOutcome, run_spill};
 
+/// Where a span's new states and their keys come from
+enum Source {
+    /// Successor `i` of `s` is [`spill_miss`], on the seed level too
+    Misses(fn(u64) -> Range<u64>),
+    /// The same model the plain and compact mocks run, whose seed level keeps the states given
+    Graph { succ: SuccFn, fp: FpFn },
+}
+
+impl Source {
+    fn emits(&self, s: u64, seed: bool) -> Vec<(u64, u64)> {
+        match *self {
+            Self::Misses(succ) => succ(s).map(|i| spill_miss(s, i)).collect(),
+            Self::Graph { fp, .. } if seed => vec![(s, fp(s))],
+            Self::Graph { succ, fp } => succ(s).into_iter().map(|t| (t, fp(t))).collect(),
+        }
+    }
+}
+
 pub(super) struct MockSpill {
-    succ: fn(u64) -> Range<u64>,
+    source: Source,
     chunk_size: usize,
     cap: u64,
     level_slots: u64,
@@ -43,8 +67,12 @@ fn spill_miss(s: u64, i: u64) -> (u64, u64) {
 
 impl MockSpill {
     pub(super) fn new(succ: fn(u64) -> Range<u64>, cap: u64) -> Self {
+        Self::over(Source::Misses(succ), cap)
+    }
+
+    fn over(source: Source, cap: u64) -> Self {
         Self {
-            succ,
+            source,
             chunk_size: 256,
             cap,
             level_slots: u64::MAX / 2,
@@ -99,7 +127,7 @@ impl SpillDevice for MockSpill {
         Ok(())
     }
 
-    fn expand_span(&mut self, words: &[u64], _seed: bool, out: &mut Misses) -> Result<SpanExpand> {
+    fn expand_span(&mut self, words: &[u64], seed: bool, out: &mut Misses) -> Result<SpanExpand> {
         self.expand_calls += 1;
         if self.fail_expand_on_call == Some(self.expand_calls) {
             bail!("simulated GPU device error mid-level");
@@ -116,13 +144,12 @@ impl SpillDevice for MockSpill {
         let mut added = 0u64;
         let mut err = 0u64;
         for &s in words {
-            let r = (self.succ)(s);
-            if r.is_empty() && self.check_deadlock {
+            let emitted = self.source.emits(s, seed);
+            if emitted.is_empty() && self.check_deadlock {
                 err |= ERR_DEADLOCK;
             }
-            for i in r {
-                generated += 1;
-                let (w, f) = spill_miss(s, i);
+            for (w, f) in emitted {
+                generated += u64::from(!seed);
                 if self.level_table.contains(&f) {
                     continue;
                 }
@@ -560,5 +587,73 @@ fn spill_and_host_compact_overflow_symmetry_and_blind_invariants() {
             matches!(out, SpillOutcome::SpanLimit(Limit::Span(Full::Candidates))),
             "spill must return SpanLimit, not deadlock from B while A's misses went unchecked"
         );
+    }
+}
+
+/// A 32 by 32 grid whose steps raise one coordinate, so most states have two predecessors on
+/// the level before and the last row and column step to themselves
+fn grid(s: u64) -> Vec<u64> {
+    let (x, y) = (s >> 8, s & 0xff);
+    vec![(x + 1).min(31) << 8 | y, x << 8 | (y + 1).min(31)]
+}
+
+#[test]
+fn plain_compact_and_spilled_searches_count_the_same_states() {
+    let fp: FpFn = |s| (s + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let meta = base_meta(vec![0, 5, 1 << 8], vec![]);
+
+    let dev = MockBfsModel {
+        succ: grid,
+        fp,
+        deadlock: true,
+        ..MockBfsModel::default()
+    };
+    let cfg = PlainConfig {
+        max_frontier: 64,
+        ..plain_cfg(2048, 2048)
+    };
+    let plain = run_plain(&dev, &meta, &cfg, Instant::now()).unwrap();
+    assert_eq!(plain.stop, None);
+    let want = plain.totals;
+    assert_eq!(
+        (want.init, want.gen_all, want.distinct, want.depth),
+        (3, 3 + 2 * 1024, 1024, 58)
+    );
+
+    let mut dev = MockDeviceCompact::new(grid, fp, |_| 0, 2048, 2048, 128);
+    let cfg = DeviceCompactConfig {
+        slots: 2048,
+        frontier: 64,
+        cands: 128,
+        buckets: cset::MIN_NB,
+        levels: false,
+        progress: None,
+    };
+    let compact = run_device_compact(&mut dev, &meta, &cfg, Instant::now()).unwrap();
+    assert_eq!(compact.stop, None);
+    assert_eq!(compact.totals, want, "device compact");
+
+    let chunked = || {
+        let mut dev = MockSpill::over(Source::Graph { succ: grid, fp }, 16);
+        dev.chunk_size = 12;
+        SpillAdapter::new(dev)
+    };
+    let host = run_host_compact(&mut chunked(), &meta, 2, false).unwrap();
+    let HostCompactOutcome::Done { totals, .. } = host else {
+        panic!("the host compact search stopped");
+    };
+    assert_eq!(totals, want, "host compact");
+
+    for ram in [0, 1 << 20] {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = SpillConfig {
+            dir: dir.path().to_path_buf(),
+            ram,
+        };
+        let spilled = run_spill(&mut chunked(), &meta, &cfg, 2, false).unwrap();
+        let SpillOutcome::Done { totals, .. } = spilled else {
+            panic!("the spilled search stopped with {ram} bytes of memory");
+        };
+        assert_eq!(totals, want, "spill with {ram} bytes of memory");
     }
 }

@@ -9,7 +9,7 @@ use warpspec_tlc_value::RuntimeClass;
 use crate::error::{Fault, R};
 use crate::eval::Machine;
 use crate::eval::context::{Ctx, St};
-use crate::eval::effects::Effects;
+use crate::eval::effects::{Deferral, Effects};
 use crate::eval::env::{Binding, Closure, Env, LetFrom, let_frame, lookup, push};
 use crate::eval::filter::FilterSite;
 use crate::eval::function::{FunctionBuild, concrete_function, lists_in_order};
@@ -44,6 +44,17 @@ pub(super) enum Branch<'p> {
 }
 
 impl<'p> Branch<'p> {
+    /// Whether the two guards led to one branch
+    pub(super) fn is_one_with(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Into { expr: a, env: None }, Self::Into { expr: b, env: None }) => {
+                std::ptr::eq(*a, *b)
+            }
+            (Self::Leaf, Self::Leaf) => true,
+            (Self::Into { .. } | Self::Leaf, _) => false,
+        }
+    }
+
     /// The branch `e` always takes, which evaluates no guard, so a reader that must not run
     /// one again may ask
     pub(super) fn unguarded(e: &'p Expr, env: &Env<'p>) -> Self {
@@ -170,14 +181,15 @@ impl<'p> Machine<'p> {
         Ok(true)
     }
 
-    pub(super) fn eval_node(&self, e: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Value> {
+    /// The value of `e` by its form, which may be a [`Value::Misread`]
+    pub(super) fn node(&self, e: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Value> {
         if !cx.primed && matches!(cx.next, St::None) && self.starts_closure_scope(e) {
             return self.scoped_predicate(env, cx, || self.eval_node(e, env, cx));
         }
         if self.can_enter_recursive(e, env)
             && let Some(entry) = self.recursive_entry(e, env, cx)?
         {
-            return self.eval(entry.body, &entry.env, &entry.state.context(cx));
+            return self.held(entry.body, &entry.env, &entry.state.context(cx));
         }
         match &e.kind {
             ExprKind::Lit(l) => Ok(self.prog.literal(l)),
@@ -212,14 +224,14 @@ impl<'p> Machine<'p> {
                             .missing_variable(self.prog.fresh_name(v.slot), "'")
                     })
                 }
-                _ => self.eval(&v.sub, env, cx),
+                _ => self.held(&v.sub, env, cx),
             },
             ExprKind::Prime(x) => {
                 if cx.primed {
                     return Err(Fault::unsupported("a primed expression inside a prime"));
                 }
                 let pcx = cx.primed();
-                self.eval(x, env, &pcx)
+                self.held(x, env, &pcx)
             }
             ExprKind::Call(id, args) => self.call_global(*id, args, env, cx),
             ExprKind::CallLocal(s, args) => {
@@ -323,13 +335,13 @@ impl<'p> Machine<'p> {
             }
             ExprKind::Label(_) | ExprKind::If(..) | ExprKind::Case(..) | ExprKind::Let(..) => {
                 match self.branch(e, env, cx)? {
-                    Branch::Into { expr, env: None } => self.eval(expr, env, cx),
+                    Branch::Into { expr, env: None } => self.held(expr, env, cx),
                     Branch::Into {
                         expr,
                         env: Some(env),
                     } => {
                         let _lazy = self.enter_lazy();
-                        let result = self.eval(expr, &env, cx);
+                        let result = self.held(expr, &env, cx);
                         drop(env);
                         result
                     }
@@ -391,7 +403,8 @@ impl<'p> Machine<'p> {
                 site.eval(self, set, None)
             }
             ExprKind::SetMap(body, binds) => {
-                Value::enumeration(self.images(body, binds, env, cx)?, self.budget())
+                let images = self.images(body, binds, env, cx)?;
+                Value::enumeration(images, self.budget())
             }
             ExprKind::FuncCons(binds, body) => {
                 let sets = self.function_domains(binds, env, cx)?;
@@ -422,7 +435,7 @@ impl<'p> Machine<'p> {
             ExprKind::Record(fs) => {
                 let fs = fs
                     .iter()
-                    .map(|(a, x)| Ok((self.prog.atom(*a).clone(), self.eval(x, env, cx)?)))
+                    .map(|(a, x)| Ok((self.prog.atom(*a).clone(), self.held(x, env, cx)?)))
                     .collect::<R<Vec<_>>>()?;
                 if self.in_diagnostic() && !self.untraced() && !self.in_fold() {
                     Value::diagnostic_record(fs, self.budget())
@@ -452,29 +465,21 @@ impl<'p> Machine<'p> {
                 if let Some(key) = self.direct_tlc_get_key(r, env) {
                     let direct = match key {
                         "config" => Some(self.config_field(a.as_str())),
-                        "stats" if self.context().finalizer_slots().is_some() => {
-                            Some(self.stats_field(a.as_str()))
-                        }
+                        // the record shows its fields in the error for one it lacks
+                        "stats" => self.stats_field(a.as_str()).transpose(),
                         "spec" => Some(self.spec_field(a.as_str())),
                         _ => None,
                     };
                     if let Some(res) = direct {
-                        if let Effects::Deferred(at) = self.effects() {
+                        if let Effects::Deferred(at) = self.effects()
+                            && at != Deferral::Recount
+                        {
                             return Err(Fault::unsupported(format!("TlcGet in {}", at.site())));
                         }
                         return res;
                     }
                 }
-                let rv = match &r.kind {
-                    // one field of a record the Java builds, whose order it then never shows
-                    ExprKind::Builtin(BuiltinId::Java(op), args)
-                        if op.gives_result_record()
-                            && matches!(a.as_str(), "exitValue" | "stdout" | "stderr") =>
-                    {
-                        self.java_call(*op, args, env, cx, crate::java::Taken::OneField)?
-                    }
-                    _ => self.eval(r, env, cx)?,
-                };
+                let rv = self.eval(r, env, cx)?;
                 // TLC's `OPCODE_rs` calls `toRcd()`, which materializes `FcnLambdaValue` via
                 // `toFcnRcd()` before field lookup
                 let rv = concrete_function(&rv, self.budget())
@@ -512,12 +517,13 @@ impl<'p> Machine<'p> {
                     ))
                 }
             }
-            ExprKind::Tuple(xs) => Value::seq(
-                xs.iter()
-                    .map(|x| self.eval(x, env, cx))
-                    .collect::<R<Vec<_>>>()?,
-                self.budget(),
-            ),
+            ExprKind::Tuple(xs) => {
+                let xs = xs
+                    .iter()
+                    .map(|x| self.held(x, env, cx))
+                    .collect::<R<Vec<_>>>()?;
+                Value::seq(xs, self.budget())
+            }
             ExprKind::Product(xs) => {
                 // TLC checks that each factor is a set only when an operation inspects it
                 let ss = xs
@@ -608,8 +614,8 @@ impl<'p> Machine<'p> {
         }
     }
 
-    /// Unwraps a direct `TLCGet("config" | "stats" | "spec")` expression through nullary `LET`,
-    /// thunk, or argument bindings so `LET s == TLCGet("stats") IN s.diameter` reads modeled
+    /// Unwraps a direct `TLCGet("config" | "stats" | "spec")` expression through definitions
+    /// without parameters, thunks and argument bindings so `LET s == TLCGet("stats") IN s.diameter` reads modeled
     /// fields without materializing unmodeled fields like wall-clock duration
     fn direct_tlc_get_key(&self, mut e: &'p Expr, env: &Env<'p>) -> Option<&'static str> {
         let mut cur = env.clone();
@@ -627,6 +633,10 @@ impl<'p> Machine<'p> {
                         };
                     }
                     return None;
+                }
+                ExprKind::Call(id, args) if args.is_empty() => {
+                    e = &self.prog.hir.ops[*id].body;
+                    cur = None;
                 }
                 ExprKind::Local(s) => {
                     let (b, frame) = lookup(&cur, *s);

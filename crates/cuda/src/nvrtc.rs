@@ -39,6 +39,8 @@ pub enum NvrtcError {
         /// The directories looked in that held none of NVRTC's file names
         searched: Vec<PathBuf>,
     },
+    /// The library `WARPSPEC_NVRTC` names is not a usable NVRTC
+    Override { path: PathBuf, why: String },
     /// The library lacks an entry point
     Symbol(String),
     /// An NVRTC call failed outside compilation
@@ -67,6 +69,11 @@ impl fmt::Display for NvrtcError {
                 }
                 Ok(())
             }
+            Self::Override { path, why } => write!(
+                f,
+                "WARPSPEC_NVRTC={} does not load as NVRTC, CUDA's runtime compiler: {why}",
+                path.display()
+            ),
             Self::Symbol(s) => write!(f, "the NVRTC library has no {s}"),
             Self::Call { call, status } => write!(f, "{call}: {status}"),
             Self::Compile { log } => write!(f, "NVRTC could not compile the model:\n{log}"),
@@ -130,7 +137,7 @@ pub struct Loaded {
 /// The first of `candidates` that loads with its builtins and compiles for compute
 /// capability `capability` (such as 120 for sm_120), else the first that loads at all, with
 /// `fits` false. A candidate at a path that does not exist is noted once per directory, and
-/// skipped without loading, except an override, whose failure is the error
+/// skipped without loading, except an override, whose failure is [`NvrtcError::Override`]
 pub fn load_first(
     candidates: impl IntoIterator<Item = Candidate>,
     capability: Option<u32>,
@@ -150,15 +157,17 @@ pub fn load_first(
         }
         let nvrtc = match Nvrtc::open(&path, source) {
             Ok(n) => n,
+            Err(why) if source == Source::Override => {
+                return Err(NvrtcError::Override { path, why });
+            }
             Err(why) => {
                 tried.push(format!("{} ({}): {why}", path.display(), source.name()));
                 continue;
             }
         };
-        // an NVRTC that cannot list its targets leaves the check to the compile
-        let archs = nvrtc.supported_archs();
-        match capability {
-            Some(c) if archs.as_ref().is_ok_and(|a| !a.contains(&c)) => {
+        let archs = nvrtc.supported_archs().ok();
+        match unsupported(capability, archs.as_deref()) {
+            Some(c) => {
                 tried.push(format!(
                     "{} ({}): NVRTC {}.{} does not compile for sm_{c}",
                     path.display(),
@@ -168,13 +177,19 @@ pub fn load_first(
                 ));
                 unfit.get_or_insert(nvrtc);
             }
-            _ => return Ok(Loaded { nvrtc, fits: true }),
+            None => return Ok(Loaded { nvrtc, fits: true }),
         }
     }
     match unfit {
         Some(nvrtc) => Ok(Loaded { nvrtc, fits: false }),
         None => Err(NvrtcError::Missing { tried, searched }),
     }
+}
+
+/// The capability asked for, if an NVRTC that compiles for `archs` lacks it. One that cannot list
+/// its targets leaves the check to the compile
+fn unsupported(capability: Option<u32>, archs: Option<&[u32]>) -> Option<u32> {
+    capability.filter(|c| archs.is_some_and(|archs| !archs.contains(c)))
 }
 
 /// A loaded NVRTC
@@ -681,6 +696,15 @@ mod tests {
                 source: Source::Override
             }]
         );
+    }
+
+    #[test]
+    fn a_library_without_the_gpus_target_does_not_fit() {
+        let archs = Some(&[75, 80, 90][..]);
+        assert_eq!(unsupported(Some(120), archs), Some(120));
+        assert_eq!(unsupported(Some(90), archs), None);
+        assert_eq!(unsupported(Some(120), None), None);
+        assert_eq!(unsupported(None, archs), None);
     }
 
     /// Every source in its place: the toolkit CUDA_HOME names, the default install, the

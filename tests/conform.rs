@@ -429,16 +429,55 @@ fn an_error_in_a_temporal_property_stops_the_run_before_initial_properties() {
     let dir = tempfile::tempdir().expect("temp dir");
     // Small holds on Init's states, and Eventually's temporal atom then fails to evaluate
     let either = log(dir.path(), "either.jsonl", &[r#"{}"#, r#"{"x": 2}"#]);
-    for backend in ["auto", "interp"] {
+    for backend in CPU_SELECTIONS {
         let (code, v) = conform_json(TEMPORAL, &either, &["--cpu-backend", backend]);
-        assert_stop(code.unwrap(), &v, "generation");
-        // TLC encounters the temporal error before the false initial predicate
+        assert_eq!(code, Some(22), "{backend}: {v}");
+        assert_eq!(
+            v["violation"]["kind"], "property evaluation error",
+            "{backend}: {v}"
+        );
+        assert!(
+            v["violation"]["name"]
+                .as_str()
+                .is_some_and(|n| n.contains("temporal property")),
+            "{backend}: {v}"
+        );
+        assert_eq!(v["violation"]["line"], 1, "{backend}: {v}");
+        assert_eq!(
+            v["unchecked_properties"],
+            serde_json::json!(["Eventually"]),
+            "{backend}: {v}"
+        );
+        // TLC evaluates Eventually's temporal atom as it adds x = 0, before MustBeOne, which is
+        // false there: TLC 2.19 reports the atom's error first and exits 255
         let zero = log(dir.path(), "zero.jsonl", &[r#"{"x": 0}"#]);
+        let (code, v) = conform_json(INIT_ERROR, &zero, &["--cpu-backend", backend]);
+        assert_eq!(code, Some(22), "{backend}: {v}");
+        assert_eq!(
+            v["violation"]["kind"], "property evaluation error",
+            "{backend}: {v}"
+        );
+        assert!(
+            v["violation"]["name"]
+                .as_str()
+                .is_some_and(|n| n.contains("temporal property")),
+            "{backend}: {v}"
+        );
+        assert_eq!(v["violation"]["line"], 1, "{backend}: {v}");
+        // on x = 1, MustBeOne holds, and Eventually's temporal atom error stops the run
         let one = log(dir.path(), "one.jsonl", &[r#"{"x": 1}"#]);
-        for input in [&zero, &one] {
-            let (code, v) = conform_json(INIT_ERROR, input, &["--cpu-backend", backend]);
-            assert_stop(code.unwrap(), &v, "generation");
-        }
+        let (code, v) = conform_json(INIT_ERROR, &one, &["--cpu-backend", backend]);
+        assert_eq!(code, Some(22), "{backend}: {v}");
+        assert_eq!(
+            v["violation"]["kind"], "property evaluation error",
+            "{backend}: {v}"
+        );
+        assert!(
+            v["violation"]["name"]
+                .as_str()
+                .is_some_and(|n| n.contains("temporal property")),
+            "{backend}: {v}"
+        );
         // --no-invariants checks no property, so neither error nor MustBeOne stops it
         let (code, v) = conform_json(
             INIT_ERROR,
@@ -458,9 +497,19 @@ fn an_error_in_a_temporal_property_stops_the_run_before_initial_properties() {
     std::fs::write(&temp_only_cfg, "SPECIFICATION Spec\nPROPERTY Eventually\n").expect("write cfg");
     let temp_only = [TEMPORAL[0], temp_only_cfg.to_str().expect("UTF-8 cfg path")];
     let zero = log(dir.path(), "temp_only.jsonl", &[r#"{"x": 0}"#]);
-    for backend in ["auto", "interp"] {
+    for backend in CPU_SELECTIONS {
         let (code, v) = conform_json(temp_only, &zero, &["--cpu-backend", backend]);
-        assert_stop(code.unwrap(), &v, "generation");
+        assert_eq!(code, Some(22), "{backend}: {v}");
+        assert_eq!(
+            v["violation"]["kind"], "property evaluation error",
+            "{backend}: {v}"
+        );
+        assert!(
+            v["violation"]["name"]
+                .as_str()
+                .is_some_and(|n| n.contains("temporal property")),
+            "{backend}: {v}"
+        );
         let (code, v) = conform_json(
             temp_only,
             &zero,
@@ -490,7 +539,7 @@ fn an_error_in_a_temporal_property_stops_the_run_before_initial_properties() {
     let tla_s = order_tla.to_str().expect("UTF-8 tla path");
     let pq = [tla_s, pq_cfg.to_str().expect("UTF-8 pq path")];
     let qp = [tla_s, qp_cfg.to_str().expect("UTF-8 qp path")];
-    for backend in ["auto", "interp"] {
+    for backend in CPU_SELECTIONS {
         let (code, v) = conform_json(pq, &zero, &["--cpu-backend", backend]);
         assert_eq!(code, Some(22), "PQ {backend}: {v}");
         assert_eq!(
@@ -500,7 +549,12 @@ fn an_error_in_a_temporal_property_stops_the_run_before_initial_properties() {
         assert_eq!(v["violation"]["name"], "P", "PQ {backend}: {v}");
 
         let (code, v) = conform_json(qp, &zero, &["--cpu-backend", backend]);
-        assert_stop(code.unwrap(), &v, "generation");
+        assert_eq!(code, Some(22), "QP {backend}: {v}");
+        assert_eq!(
+            v["violation"]["kind"], "property evaluation error",
+            "QP {backend}: {v}"
+        );
+        assert_eq!(v["violation"]["name"], "Q", "QP {backend}: {v}");
     }
 
     // TLC checks an initial state's invariants before its initial predicates: on x = 0, Inv
@@ -528,7 +582,7 @@ fn an_error_in_a_temporal_property_stops_the_run_before_initial_properties() {
         inv_tla.to_str().expect("UTF-8 tla path"),
         inv_cfg.to_str().expect("UTF-8 cfg path"),
     ];
-    for backend in ["auto", "interp"] {
+    for backend in CPU_SELECTIONS {
         let (code, v) = conform_json(inv_q, &zero, &["--cpu-backend", backend]);
         assert_eq!(code, Some(22), "InvQ {backend}: {v}");
         assert_eq!(v["violation"]["kind"], "invariant", "InvQ {backend}: {v}");
@@ -618,7 +672,7 @@ fn ambiguous_hidden_paths_conform_with_undecidable_note_while_forced_violation_e
         forced_cfg.to_str().expect("UTF-8"),
     ];
 
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         // ambiguous hidden paths: clean 0 -> 1 -> 3 -> 4 exists, so conform with undecidable note
         let (code, v) = conform_json(
             HIDDEN,
@@ -745,11 +799,14 @@ fn a_view_keeps_no_initial_state_from_the_log() {
     );
     let c = log(dir.path(), "c.jsonl", &[r#"{"x": 0, "tag": "c"}"#]);
     // every CPU backend checks a VIEW, and conform keeps the log's states whatever it is
-    for extra in [
-        &[][..],
-        &["--cpu-backend", "jit"],
-        &["--cpu-backend", "rustc"],
-    ] {
+    for extra in harness::active_rows(
+        [
+            &[][..],
+            &["--cpu-backend", "jit"],
+            &["--cpu-backend", "rustc"],
+        ],
+        |flags| harness::selected(flags),
+    ) {
         let (code, v) = conform_json(VIEW_INIT, &b, extra);
         assert_eq!(code, Some(0), "{extra:?}: {v}");
         let (code, v) = conform_json(VIEW_INIT, &c, extra);
@@ -762,7 +819,7 @@ fn a_view_keeps_no_initial_state_from_the_log() {
 fn no_cache_keeps_the_build_until_the_runner_exits() {
     let dir = tempfile::tempdir().expect("temp dir");
     let twos = log(dir.path(), "twos.jsonl", &[r#"{"x": 0}"#, r#"{"x": 2}"#]);
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let (code, v) = conform_json(
             ACT_FIRST,
             &twos,
@@ -824,7 +881,7 @@ fn every_cpu_backend_reports_the_same_verdict() {
     );
     for (log, code, key) in [(&solved, 22, "violation"), (&wrong, 21, "mismatch")] {
         let mut seen: Option<Value> = None;
-        for backend in ["jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
             let (got, v) = conform_json(JUGS, log, &["--cpu-backend", backend]);
             assert_eq!(got, Some(code), "--cpu-backend {backend}: {v}");
             assert_eq!(v["cpu_backend"], backend);
@@ -1077,7 +1134,7 @@ fn partial_observation_sound_violation_and_delayed_disambiguation() {
     );
     let immediate_bad = log(dir.path(), "imm_bad.jsonl", &[r#"{"x": 0, "y": 1}"#]);
 
-    for backend in ["interp", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", "jit", "rustc"]) {
         // omitted y at Init: y = 0 satisfies Inv while y = 1 violates it -> conforms with undecidable note
         let (code, v) = conform_json(
             inv_spec,
@@ -1224,7 +1281,7 @@ fn dead_end_hidden_invariants_do_not_run_and_mixed_violations_distinguish_witnes
     let empty_obs = log(dir.path(), "empty_obs.jsonl", &[r#"{}"#]);
     let zero_obs = log(dir.path(), "zero_obs.jsonl", &[r#"{"x": 0}"#]);
 
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let (code, v) = conform_json(mix_spec, &empty_obs, &["--cpu-backend", backend]);
         assert_eq!(code, Some(22), "{backend}: {v}");
         assert!(
@@ -1352,7 +1409,8 @@ TypeOK == y \in {0, 1}
     let advance = log(dir.path(), "advance.jsonl", &[r#"{"y":0}"#, r#"{"y":1}"#]);
     let repeat = log(dir.path(), "repeat.jsonl", &[r#"{"y":0}"#, r#"{"y":0}"#]);
     let wrong = log(dir.path(), "wrong.jsonl", &[r#"{"y":0}"#, r#"{"y":2}"#]);
-    for backend in [harness::AUTO_COLD, "interp", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&[harness::AUTO_COLD, "interp", "jit", "rustc"])
+    {
         let run = |path: &Path, flags: &[&str]| {
             let (code, v) = conform_json(
                 model,
@@ -1415,7 +1473,7 @@ TypeOK == y \in {0, 1}
 fn frontier_limit_stops_without_a_partial_answer() {
     let dir = tempfile::tempdir().unwrap();
     let partial = log(dir.path(), "partial.jsonl", &["{}"]);
-    for backend in ["interp", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", "jit", "rustc"]) {
         let (code, v) = conform_json(
             VIEW_INIT,
             &partial,
@@ -1441,7 +1499,7 @@ fn compiled_matching_checks_action_properties_and_nested_states() {
     let dir = tempfile::tempdir().unwrap();
     let partial = log(dir.path(), "partial.jsonl", &["{}"]);
     for (model, frontier) in [(MERGE, 2), (KVS, 1)] {
-        for backend in ["jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
             let (code, v) = conform_json(model, &partial, &["--cpu-backend", backend]);
             assert_eq!(code, Some(0), "{backend}: {v}");
             assert_eq!(v["exit_code"], 0);
@@ -1454,18 +1512,16 @@ fn compiled_matching_checks_action_properties_and_nested_states() {
 }
 
 #[test]
-fn explicit_compilers_stop_on_property_errors_and_unsupported_effects() {
+fn explicit_compilers_stop_on_unsupported_effects() {
     let dir = tempfile::tempdir().unwrap();
     let partial = log(dir.path(), "partial.jsonl", &["{}"]);
-    for model in [TEMPORAL, INIT_ERROR, RUNTIME_REGISTERS] {
-        for backend in ["jit", "rustc"] {
-            let (code, v) = conform_json(model, &partial, &["--cpu-backend", backend]);
-            assert_eq!(code, Some(1), "{backend}: {v}");
-            assert_eq!(v["verdict"], "error");
-            assert_eq!(v["exit_code"], 1);
-            assert_eq!(v["error"]["kind"], "generation");
-            assert!(v["matched"].is_null() && v["behavior"].is_null());
-        }
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
+        let (code, v) = conform_json(RUNTIME_REGISTERS, &partial, &["--cpu-backend", backend]);
+        assert_eq!(code, Some(1), "{backend}: {v}");
+        assert_eq!(v["verdict"], "error");
+        assert_eq!(v["exit_code"], 1);
+        assert_eq!(v["error"]["kind"], "generation");
+        assert!(v["matched"].is_null() && v["behavior"].is_null());
     }
 }
 
@@ -1500,7 +1556,8 @@ fn a_false_assumption_stops_before_matching_or_selecting_an_engine() {
     std::fs::write(&cfg, "INIT Init\nNEXT Next\n").unwrap();
     let model = [spec.to_str().unwrap(), cfg.to_str().unwrap()];
     let initial = log(dir.path(), "initial.jsonl", &[r#"{"x":0}"#]);
-    for backend in [harness::AUTO_COLD, "interp", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&[harness::AUTO_COLD, "interp", "jit", "rustc"])
+    {
         let (code, v) = conform_json(model, &initial, &["--cpu-backend", backend]);
         assert_eq!(code, Some(1), "{backend}: {v}");
         assert_eq!(v["verdict"], "error");
@@ -1509,7 +1566,10 @@ fn a_false_assumption_stops_before_matching_or_selecting_an_engine() {
     }
 }
 
-const CPU_SELECTIONS: [&str; 4] = [harness::AUTO_COLD, "interp", "jit", "rustc"];
+const CPU_SELECTIONS: crate::harness::BackendList = crate::harness::BackendList {
+    all: &[harness::AUTO_COLD, "interp", "jit", "rustc"],
+    fast: &[harness::AUTO_COLD, "interp", "jit"],
+};
 
 fn case(
     dir: &Path,
@@ -1651,7 +1711,7 @@ Next == v' = 1 - v
 Inv == {SET_ORDER_GUARD}"
     );
     let config = "CONSTANT m = m\nINVARIANT Inv";
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let (code, report) = case(dir.path(), &body, config, &[r#"{"v":1}"#], &[], backend);
         assert_stop(code, &report, "generation");
         assert_eq!(report["cpu_backend"], backend, "{report}");
@@ -1695,15 +1755,9 @@ OnlyZero == v = 0
 NoReturn == v' /= 0"
     );
     let lines = [r#"{"v":1}"#, r#"{"v":0}"#];
-    let kept_initial = [r#"{"v":0}"#];
-    for (property, constraint, lines) in [
-        ("Guard", "", &lines[..1]),
-        ("Safe", "", &lines[..]),
-        ("Guard", "CONSTRAINT OnlyZero", &kept_initial[..]),
-        ("Safe", "ACTION_CONSTRAINT NoReturn", &lines[..]),
-    ] {
-        let config = format!("CONSTANT m = m\nPROPERTY {property}\n{constraint}");
-        for backend in ["jit", "rustc"] {
+    for (property, lines) in [("Guard", &lines[..1]), ("Safe", &lines[..])] {
+        let config = format!("CONSTANT m = m\nPROPERTY {property}");
+        for backend in crate::harness::active_backends(&["jit", "rustc"]) {
             let (code, report) = case(dir.path(), &body, &config, lines, &[], backend);
             assert_stop(code, &report, "generation");
             assert_eq!(report["cpu_backend"], backend, "{report}");
@@ -1715,6 +1769,18 @@ NoReturn == v' /= 0"
                 ),
                 "{report}"
             );
+        }
+    }
+    // on a state or step the constraint prunes, which the log cannot pass, no check runs
+    for (property, constraint, lines, exit) in [
+        ("Guard", "CONSTRAINT OnlyZero", &lines[1..], 0),
+        ("Safe", "ACTION_CONSTRAINT NoReturn", &lines[..], 21),
+    ] {
+        let config = format!("CONSTANT m = m\nPROPERTY {property}\n{constraint}");
+        for backend in ["interp", "jit", "auto"] {
+            let (code, report) = case(dir.path(), &body, &config, lines, &[], backend);
+            assert_eq!(code, exit, "{property} {backend}: {report}");
+            assert_eq!(report["matched"], 1, "{property} {backend}: {report}");
         }
     }
 }
@@ -1768,7 +1834,7 @@ Next == v' = 1 - v";
             } else {
                 (format!("{base} /\\ ({guard})"), config.to_owned())
             };
-            for backend in ["jit", "rustc"] {
+            for backend in crate::harness::active_backends(&["jit", "rustc"]) {
                 let (code, report) = case(dir.path(), &body, &config, lines, &[], backend);
                 assert_stop(code, &report, "generation");
                 assert_eq!(report["cpu_backend"], backend, "{report}");
@@ -1782,7 +1848,7 @@ Next == v' = 1 - v";
 #[test]
 fn an_unassigned_successor_is_not_an_encoding_overflow() {
     let dir = tempfile::tempdir().unwrap();
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let (code, report) = case(
             dir.path(),
             r"VARIABLES x, y
@@ -1960,7 +2026,7 @@ Next == \E p \in {1, 2}: Step(p)";
     let stuck_flags = ["--no-stutter"];
 
     let mut reports = Vec::new();
-    for backend in ["interp", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", "jit", "rustc"]) {
         let ring = run(ring, &ring_lines, &ring_flags, backend);
         let xs: Vec<&Value> = ring["nearest"]
             .as_array()
@@ -2058,7 +2124,7 @@ fn an_action_on_the_first_line_is_not_held_against_init() {
     let dir = tempfile::tempdir().unwrap();
     let model = "EXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = x + 1";
     let mut reports = Vec::new();
-    for backend in ["interp", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", "jit", "rustc"]) {
         let (code, v) = case(
             dir.path(),
             model,
@@ -2151,5 +2217,198 @@ fn rustc_runners_follow_the_cache_policy() {
     assert_eq!(v["verdict"], "conforms");
     for area in ["v1/targets", "v1/models"] {
         assert!(!empty.join(area).exists(), "{area} left behind");
+    }
+}
+
+/// A check counts where a behavior of the log passes, and nowhere else: a state the CONSTRAINT
+/// prunes is none of the model's, and one the log does not match is not checked. There a check
+/// that raises an error fails as one that is FALSE does, and a log some other behavior explains
+/// without it conforms
+#[test]
+fn checks_count_only_on_the_states_a_log_can_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    // state BAD, which Init or Next gives beside another, fails or raises in the check
+    let init = "EXTENDS Naturals\nVARIABLE x\nInit == x \\in 0..1\nNext == UNCHANGED x";
+    let step = "EXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x = 0 /\\ x' \\in 1..2";
+    // the exits for the good state, the bad one, one the spec never gives and any state
+    let answers = |pruned, mismatch| match pruned {
+        true => [(0, 1), (mismatch, 0), (mismatch, 0), (0, 1)],
+        false => [(0, 1), (22, 0), (mismatch, 0), (0, 2)],
+    };
+    for (base, bad, good, line, mismatch) in [(init, 0, 1, 1, 20), (step, 2, 1, 2, 21)] {
+        for (check, config, kinds) in [
+            (
+                format!("Inv == x # {bad}"),
+                "INVARIANT Inv",
+                ["invariant"; 2],
+            ),
+            (
+                format!("Inv == IF x = {bad} THEN 1 \\div (x - x) = 0 ELSE TRUE"),
+                "INVARIANT Inv",
+                ["invariant evaluation error"; 2],
+            ),
+            (
+                format!("Inv == IF x = {bad} THEN 5 ELSE TRUE"),
+                "INVARIANT Inv",
+                ["invariant evaluation error"; 2],
+            ),
+            (
+                format!("Inv == IF x = {bad} THEN \"no\" ELSE x # 77"),
+                "INVARIANT Inv",
+                ["invariant evaluation error"; 2],
+            ),
+            (
+                if line == 1 {
+                    format!("Inv == x # {bad}")
+                } else {
+                    format!("Inv == [][x' # {bad}]_x")
+                },
+                "PROPERTY Inv",
+                ["initial-state property", "action property"],
+            ),
+            (
+                if line == 1 {
+                    format!("Inv == IF x = {bad} THEN 1 \\div (x - x) = 0 ELSE TRUE")
+                } else {
+                    format!("Inv == [][IF x' = {bad} THEN 1 \\div x = 0 ELSE TRUE]_x")
+                },
+                "PROPERTY Inv",
+                ["property evaluation error"; 2],
+            ),
+        ] {
+            let body = format!("{base}\nKeep == x # {bad}\n{check}");
+            let kind = kinds[usize::from(line == 2)];
+            for pruned in [false, true] {
+                let keep = if pruned { "CONSTRAINT Keep\n" } else { "" };
+                let config = format!("{keep}{config}");
+                let logged = [good, bad, 9].map(|x| format!(r#"{{"x":{x}}}"#));
+                let logged = [&logged[0], &logged[1], &logged[2], "{}"];
+                for (seen, (exit, frontier)) in logged.iter().zip(answers(pruned, mismatch)) {
+                    let lines = match line {
+                        1 => vec![*seen],
+                        _ => vec![r#"{"x":0}"#, *seen],
+                    };
+                    let flags = ["--no-stutter"];
+                    for backend in ["auto", "interp", "jit"] {
+                        let what = format!("{check} pruned {pruned} {seen} {backend}");
+                        let (code, v) = case(dir.path(), &body, &config, &lines, &flags, backend);
+                        assert_eq!(code, exit, "{what}: {v}");
+                        assert_eq!(v["frontier"], frontier, "{what}: {v}");
+                        let undecided = v["notes"].as_array().unwrap().iter();
+                        let undecided = undecided
+                            .filter(|n| n.as_str().unwrap().contains("undecidable check"))
+                            .count();
+                        assert_eq!(undecided, usize::from(frontier == 2), "{what}: {v}");
+                        if exit == 22 {
+                            let violation = &v["violation"];
+                            assert_eq!(violation["kind"], kind, "{what}: {v}");
+                            assert_eq!(violation["name"], "Inv", "{what}: {v}");
+                            assert_eq!(violation["line"], line, "{what}: {v}");
+                            let trace = violation["trace"].as_array().unwrap();
+                            assert_eq!(trace.len() as u64, line, "{what}: {v}");
+                            assert_eq!(trace.last().unwrap()["vars"]["x"], bad, "{what}: {v}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// An invariant that is a Boolean on no state fails only where the log meets a state, never on
+/// one a CONSTRAINT prunes or no line matches, though Init gives both
+#[test]
+fn an_invariant_that_is_never_a_boolean_fails_only_on_a_matched_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = "EXTENDS Naturals\nVARIABLE x\nInit == x \\in 0..1\nNext == UNCHANGED x\nKeep == x # 0\nInv == x + 1";
+    for (config, line, exit) in [
+        ("INVARIANT Inv", r#"{"x":0}"#, 22),
+        ("CONSTRAINT Keep\nINVARIANT Inv", r#"{"x":1}"#, 22),
+        ("CONSTRAINT Keep\nINVARIANT Inv", r#"{"x":0}"#, 20),
+        ("INVARIANT Inv", r#"{"x":9}"#, 20),
+    ] {
+        for backend in ["auto", "interp", "jit"] {
+            let what = format!("{config} {line} {backend}");
+            let (code, v) = case(
+                dir.path(),
+                body,
+                config,
+                &[line],
+                &["--no-stutter"],
+                backend,
+            );
+            assert_eq!(code, exit, "{what}: {v}");
+            assert_eq!(v["frontier"], 0, "{what}: {v}");
+            if exit == 22 {
+                let violation = &v["violation"];
+                assert_eq!(
+                    violation["kind"], "invariant evaluation error",
+                    "{what}: {v}"
+                );
+                assert_eq!(violation["line"], 1, "{what}: {v}");
+            }
+        }
+    }
+}
+
+/// An error in Init or Next leaves out states TLC never gives, so it takes nothing from a log
+/// the others explain. A mismatch or a violation might only be a missing step, so it is no answer
+#[test]
+fn a_log_conforms_past_an_error_in_init_or_next() {
+    let dir = tempfile::tempdir().unwrap();
+    let raises = r"EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+A == x' = 2 \div x
+B == x' = 1
+Next == A \/ B
+Never == x # 1
+Keep == IF x = 2 THEN 1 \div (x - x) = 0 ELSE TRUE";
+    let zero = r#"{"x":0}"#;
+    let constrained = raises.replace(r"2 \div x", "2");
+    let init = "EXTENDS Naturals\nVARIABLE x\nInit == x = 1 \\/ x = 1 \\div 0\nNext == UNCHANGED x";
+    for (body, config, lines, conforms, explored) in [
+        (raises, "", vec![zero, r#"{"x":1}"#], true, 1),
+        (raises, "", vec![zero, r#"{"x":9}"#], false, 0),
+        (
+            raises,
+            "INVARIANT Never",
+            vec![zero, r#"{"x":1}"#],
+            false,
+            0,
+        ),
+        (
+            &constrained,
+            "CONSTRAINT Keep",
+            vec![zero, r#"{"x":1}"#],
+            true,
+            2,
+        ),
+        (
+            &constrained,
+            "CONSTRAINT Keep",
+            vec![zero, r#"{"x":9}"#],
+            false,
+            0,
+        ),
+        (init, "", vec![r#"{"x":1}"#], true, 0),
+        (init, "", vec![r#"{"x":9}"#], false, 0),
+    ] {
+        for backend in ["auto", "interp", "jit"] {
+            let (code, v) = case(dir.path(), body, config, &lines, &["--no-stutter"], backend);
+            if !conforms {
+                assert_stop(code, &v, "generation");
+                continue;
+            }
+            assert_eq!(code, 0, "{backend}: {v}");
+            assert_eq!(v["matched"], lines.len(), "{backend}: {v}");
+            assert_eq!(v["frontier"], 1, "{backend}: {v}");
+            assert_eq!(v["explored"], explored, "{backend}: {v}");
+            let mut notes = v["notes"].as_array().unwrap().iter();
+            assert!(
+                notes.any(|n| n.as_str().unwrap().contains("the log conforms without")),
+                "{backend}: {v}"
+            );
+        }
     }
 }

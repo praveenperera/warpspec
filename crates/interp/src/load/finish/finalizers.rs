@@ -12,10 +12,7 @@ use warpspec_syntax::lower::Ast;
 
 use super::super::effects::is_random_subset;
 use super::super::options::{FinalizerOwner, Options};
-use super::super::possible::ProgramCheck;
-use super::super::program::{
-    FrozenProgram, LoadMode, OnFull, Program, PropPart, SlotBound, SpecInfo,
-};
+use super::super::program::{FrozenProgram, LoadMode, Program, PropPart, SpecInfo};
 use super::super::{L, Loader, bindings, sites, unsupported};
 use super::schedule::Scheduled;
 use crate::check::Stop;
@@ -114,10 +111,9 @@ impl Scheduled<'_> {
             let WrittenConstraints { state, action } = &constraints;
             state.lowered().chain(action.lowered())
         };
-        let dumps_trace = command_checks
-            .iter()
-            .any(|c| matches!(c, ProgramCheck::TraceDump(_)));
-        let sites = (opts.coverage || dumps_trace)
+        // a trace dump writes where each step's action is, and a POSTCONDITION may read it
+        let reads_steps = !command_checks.is_empty() || !postconditions.is_empty();
+        let sites = (opts.coverage || reads_steps)
             .then(|| {
                 let init = spec_init_names.as_ref().and_then(|names| names.first());
                 let init = init.map(|n| {
@@ -218,9 +214,8 @@ impl Scheduled<'_> {
                 .modules
                 .iter()
                 .flat_map(|m| {
-                    m.origins
-                        .iter()
-                        .map(|(n, (_, original))| (n.clone(), original.clone()))
+                    let copies = m.defs.iter().filter_map(|d| Some((d, d.origin.as_ref()?)));
+                    copies.map(|(d, from)| (d.name.clone(), from.name.clone()))
                 })
                 .collect(),
             // keyed by the lowered spelling the uses carry, naming the definition the `<-`
@@ -251,15 +246,6 @@ impl Scheduled<'_> {
         // the compiled tier's liveness pass checks initial-state and [][A]_v PROPERTIES on its
         // own graph and takes no --slots, so a bound on the plain table does not stop those runs
         let uses = crate::uses::Analysis::new(&ops, &names);
-        let impure = |e: &Expr| !uses.expr(e).is_pure();
-        let runtime = uses.any_op_impure()
-            || init.iter().chain(&next).any(impure)
-            || invariants.iter().any(|(_, e)| impure(e))
-            || prop_parts
-                .iter()
-                .filter(|p| matches!(p, PropPart::Always { .. } | PropPart::Opaque { .. }))
-                .any(|p| impure(p.expr()))
-            || lowered_constraints().any(impure);
         // the check always drives trace printing and post-search finalizers through one
         // schedule where its caller leaves them to it and its search stops at its first
         // failure, even with no ALIAS, `_POSSIBLE` or POSTCONDITION, so trace recovery prints
@@ -319,11 +305,6 @@ impl Scheduled<'_> {
             |bi| matches!(bi, BuiltinId::Java(JavaNative::PickSuccessor)),
         );
         let uses_random_search = reaches(&mut next.iter(), is_random_subset);
-        let on_full = match runtime || view.is_some() || symmetry.is_some() {
-            true => OnFull::Stop,
-            false => OnFull::EndOfLevel,
-        };
-        let slots = opts.slots.map(|max| SlotBound { max, on_full });
         let interned_at_load = interner.ranked();
         let replay_trace = named || view_trace.is_some();
         let detached_evals = cache_plan
@@ -398,12 +379,13 @@ impl Scheduled<'_> {
             possible_checks,
             prop_call_names,
             skip_liveness: opts.skip_liveness,
+            cycle_search: opts.cycle_search,
             written_constraints: constraints,
             possible: !cfg.possible.is_empty(),
             replay_trace,
             uses,
             check_deadlock: cfg.check_deadlock() && !opts.no_deadlock,
-            slots,
+            slots: opts.slots,
             after_assigned: opts.after_assigned,
             integers: opts.integers,
             max_set_size: opts.max_set_size,
@@ -414,7 +396,7 @@ impl Scheduled<'_> {
             command_checks,
             sites,
             continue_search: opts.continue_search.then_some(opts.continue_policy),
-            simulate_mode: opts.simulate_mode,
+            walk: opts.walk,
             dfid: opts.dfid,
             jvm: opts.jvm.clone(),
             generate_spec_te: opts.generate_spec_te,
@@ -427,6 +409,7 @@ impl Scheduled<'_> {
             source_deps: Default::default(),
             frozen: Arc::new(frozen),
             interner,
+            exec_names: Default::default(),
             atoms,
             caches,
             consts: const_table,

@@ -55,7 +55,6 @@ use warpspec_lir::budget::NodeBudget;
 use warpspec_lir::build::abi::build_outcome;
 use warpspec_lir::build::{ModuleBuilder, StagedArg, StagedVal, TypedVal};
 use warpspec_lir::ir::{InitReplay, Int, Pass, Ty};
-use warpspec_sema::startup::CompilerInput;
 use warpspec_value::canon::Tree;
 
 use self::codec::Codecs;
@@ -70,17 +69,14 @@ use super::analysis::{temporal_plan, uncompiled_checks};
 use super::control::{ControlledError, PollState, Polling, Unbounded};
 use super::core_ir::emission::{Batch, ExecutableSlot, Prefix, executable_slots};
 use super::core_ir::{VerifiedCore, prunes};
+use super::symmetry::{CanonMode, Group};
 use super::types::{
-    Budget, CompiledArtifact, CompiledPackage, DeclineReason, GenerationLimit, LayoutPlan,
-    ModelPurpose, VarRepr,
+    Budget, CompiledArtifact, CompiledPackage, DeclineReason, DeclineRule, GenerationLimit,
+    LayoutPlan, ModelPurpose, VarRepr,
 };
 
 pub use self::stop::LowerError;
 pub(super) use self::weight::Weight;
-
-fn unsupported(why: impl Into<String>) -> DeclineReason {
-    DeclineReason::UnsupportedFeature { why: why.into() }
-}
 
 fn words_ty(n: u64) -> Ty {
     Ty::Array(Box::new(Ty::Int(Int::U64)), n)
@@ -132,7 +128,7 @@ pub(super) fn lower_under(
             CompiledArtifact::Verdict(m) => emit_rust(m),
             CompiledArtifact::Probe(m) => emit_rust(m),
         }
-        .map_err(|why| unsupported(why.to_string()))?;
+        .map_err(|why| DeclineRule::LoweringCapacityLimit.with_detail(why.to_string()))?;
         stop::budget(
             Budget::CodeBytes,
             source.len(),
@@ -176,6 +172,7 @@ struct Prepared {
     fields: Vec<Field>,
     var_reps: Vec<Rep>,
     words: u64,
+    symmetry_mode: Option<CanonMode>,
 }
 
 /// Checks a damaged copy of the state schema without giving it to lowering
@@ -218,7 +215,9 @@ fn prepare_layout(
         .into());
     }
     if layout.schema.vars.is_empty() {
-        return Err(unsupported("a state of no variables").into());
+        return Err(DeclineRule::IncompatibleRegisterForm
+            .with_detail("a state of no variables")
+            .into());
     }
     if layout.schema.vars.len() != program.vars {
         return Err(LowerError::Internal(format!(
@@ -254,12 +253,23 @@ fn prepare_layout(
         fields.push(field);
         var_reps.push(rep);
     }
+    let symmetry_mode = match symmetry {
+        Some(group) => Some(symmetry::canon_mode(layout, group, &var_reps, &u)?),
+        None => None,
+    };
     Ok(Prepared {
         u,
         fields,
         var_reps,
         words,
+        symmetry_mode,
     })
+}
+
+/// The group each initial state is judged by, none where every state of the layout has a key
+fn judge<'a>(core: &'a VerifiedCore<'_, '_>, mode: Option<&CanonMode>) -> Option<&'a Group> {
+    let symmetry = core.layout().program().symmetry();
+    symmetry.filter(|_| mode.is_some_and(CanonMode::judges))
 }
 
 /// Init's whole evidence for `core`, in TLC's order: the states it generates, kept and pruned,
@@ -270,7 +280,8 @@ pub fn init_states(core: &VerifiedCore<'_, '_>) -> Result<init::InitStates, Lowe
     prepare(core, control)
         .and_then(|p| {
             let words = p.words as usize;
-            init::states(core.verified(), &p.fields, &p.u, words, control)
+            let judge = judge(core, p.symmetry_mode.as_ref());
+            init::states(core.verified(), &p.fields, &p.u, judge, words, control)
         })
         .map_err(ControlledError::unbounded)
 }
@@ -305,9 +316,11 @@ fn build_raw(
         fields,
         var_reps,
         words,
+        symmetry_mode,
     } = prepare(core, control)?;
     u.compared = Compared::of(program, &var_reps, &u, repeats);
-    let mut init = init::states(core.verified(), &fields, &u, words as usize, control)?;
+    let judge = judge(core, symmetry_mode.as_ref());
+    let mut init = init::states(core.verified(), &fields, &u, judge, words as usize, control)?;
     let view = if init.words.is_empty() && program.view.is_none() && layout.view.is_none() {
         None
     } else {
@@ -341,6 +354,7 @@ fn build_raw(
         tree: &input.startup.tree,
         view,
         symmetry: core.layout().program().symmetry(),
+        symmetry_mode: symmetry_mode.as_ref(),
         tested: &tested,
         parts: &parts,
         codecs: &codecs,
@@ -349,7 +363,7 @@ fn build_raw(
         control,
     };
     if l.view.is_some() {
-        initial_views(budget, &l, input, &mut init, words)?;
+        initial_views(budget, &l, &mut init, words)?;
     }
     if init.writes_registers()
         && (!input.plan.postconditions.is_empty() || input.plan.alias.is_some())
@@ -374,7 +388,7 @@ fn build_raw(
         PrunedChecks::None
     } else if request.purpose() == ModelPurpose::VerdictReady {
         PrunedChecks::Kept {
-            init: initial_pruned(budget, &l, input, program, &init, words)?,
+            init: initial_pruned(budget, &l, program, &init, words)?,
         }
     } else {
         PrunedChecks::Dropped
@@ -436,10 +450,7 @@ fn ranked(r: &VarRepr, tree: &Tree) -> Result<(), LowerError> {
 
 /// Builds the module's interning seed descriptor (including symmetry permutations) once
 /// lowering has registered all constant handles
-fn intern_spec(
-    l: &Lowering<'_>,
-    input: &CompilerInput<'_>,
-) -> Result<Option<warpspec_lir::ir::Intern>, DeclineReason> {
+fn intern_spec(l: &Lowering<'_>) -> Result<Option<warpspec_lir::ir::Intern>, DeclineReason> {
     let Some(seed) = &l.u.seed else {
         return Ok(None);
     };
@@ -447,16 +458,17 @@ fn intern_spec(
     use warpspec_value::canon::{Node, Read, Reader};
     let atom = |v: &warpspec_value::canon::CanonValue| match v.node() {
         Node::Model(m) if Reader.model_type(m).is_none() => Ok(Reader.model_name(m).to_owned()),
-        _ => Err(unsupported("SYMMETRY over typed or non-model values")),
+        _ => Err(DeclineRule::SymmetryTypedModelIntern.into_reason()),
     };
-    for permutation in &input.permutations {
-        spec.perms.push(
-            permutation
-                .moves
-                .iter()
-                .map(|(a, b)| Ok((atom(a)?, atom(b)?)))
-                .collect::<Result<_, DeclineReason>>()?,
-        );
+    // only `canon` permutes a handle, and only where it walks the whole group
+    if l.symmetry_mode == Some(&CanonMode::Whole)
+        && let Some(whole) = l.symmetry.and_then(Group::whole)
+    {
+        for moves in whole.moves() {
+            let moves = moves.into_iter().map(|(a, b)| Ok((atom(a)?, atom(b)?)));
+            spec.perms
+                .push(moves.collect::<Result<_, DeclineReason>>()?);
+        }
     }
     Ok(Some(spec))
 }
@@ -478,12 +490,12 @@ fn check_arena_sink(what: &str, sink: Option<&arena::ArenaSink>) -> Result<(), L
             }
             .into())
         }
-        warpspec_intern::Unanswered::Declined(d) => {
-            Err(unsupported(format!("{what} hit an arena decline: {d}")).into())
-        }
-        warpspec_intern::Unanswered::Stopped(s) => {
-            Err(unsupported(format!("{what} hit an arena limit: {s}")).into())
-        }
+        warpspec_intern::Unanswered::Declined(d) => Err(DeclineRule::LoweringCapacityLimit
+            .with_detail(format!("{what} hit an arena decline: {d}"))
+            .into()),
+        warpspec_intern::Unanswered::Stopped(s) => Err(DeclineRule::LoweringCapacityLimit
+            .with_detail(format!("{what} hit an arena limit: {s}"))
+            .into()),
     }
 }
 
@@ -523,10 +535,16 @@ fn module(
     let checking = matches!(pruned, PrunedChecks::Kept { .. });
     let words = layout.schema.state_words;
     let Ok(slots) = u32::try_from(actions.len()) else {
-        return l.no("more actions than a slot number holds");
+        return l.no(
+            DeclineRule::LoweringCapacityLimit,
+            "more actions than a slot number holds",
+        );
     };
     if slots == 0 {
-        return l.no("a program with no action");
+        return l.no(
+            DeclineRule::UnsupportedActionEntry,
+            "a program with no action",
+        );
     }
     let masks = u64::from(slots.div_ceil(64));
     let mut out = ModuleBuilder::with_budget(*budget);
@@ -607,8 +625,8 @@ fn module(
         rt_start(&mut out, rt)?;
     }
 
-    if let Some(group) = l.symmetry {
-        symmetry::canon(&mut out, l, group, words)?;
+    if let (Some(group), Some(mode)) = (l.symmetry, l.symmetry_mode) {
+        symmetry::canon(&mut out, l, group, mode, words)?;
     }
     invariants_fn(&mut out, l, program, words)?;
     out.func("enabled", words_ty(masks), false, |f| {
@@ -689,7 +707,7 @@ fn module(
         let schedule = temporal_plan(input).map(|p| p.schedule);
         live::build(&mut out, l, program, schedule, words)?;
     }
-    if let Some(spec) = intern_spec(l, input)? {
+    if let Some(spec) = intern_spec(l)? {
         out.set_intern(spec);
     }
     *budget = out.budget();

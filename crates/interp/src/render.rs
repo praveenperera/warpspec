@@ -1,12 +1,15 @@
 //! A trace row keeps TLC's text and the corresponding JSON from the same concrete values
 
+use std::borrow::Cow;
+
 use serde_json::{Map, Value as Json, json};
-use warpspec_tlc_value::formats::java_format;
+use warpspec_tlc_value::cast_message;
+use warpspec_tlc_value::formats::{FormatException, FormatFailure, format_strings};
 use warpspec_value::kind::value_vec_limit;
 
 use crate::check::Trace;
 use crate::error::{Fault, R};
-use crate::finalize::{AliasedTrace, DisplayKind, DisplayRow};
+use crate::finalize::{AliasedTrace, DisplayKind, DisplayRow, RowFault};
 use crate::load::Program;
 use crate::value::{Atom, Budget, Lazy, LazySet, Value, lazy_len};
 
@@ -29,20 +32,6 @@ impl ShownState {
             vars: Json::Object(Map::new()),
             tla: Json::Object(Map::new()),
         }
-    }
-
-    /// Whether `text` lists the fields as TLC lays them out by default, so that a report can
-    /// print the state from [`Self::tla`]
-    pub(crate) fn listed(&self) -> bool {
-        let Some(fields) = self.tla.as_object() else {
-            return false;
-        };
-        let and = if fields.len() > 1 { "/\\ " } else { "" };
-        let lines: Vec<String> = fields
-            .iter()
-            .map(|(k, v)| format!("{and}{k} = {}", v.as_str().unwrap_or_default()))
-            .collect();
-        lines.join("\n") == self.text.trim_end_matches('\n')
     }
 }
 
@@ -69,14 +58,20 @@ pub(crate) fn unlisted(prog: &Program, l: &LazySet) -> bool {
 
 /// `v` as TLC prints a state's value, where a set it fails to list is the expression it is
 fn shown_value(prog: &Program, v: &Value) -> String {
+    let mut out = String::new();
+    push_value(&mut out, prog, v);
+    out
+}
+
+fn push_value(out: &mut String, prog: &Program, v: &Value) {
     let part = |v: &Value| shown_value(prog, v);
     let Value::Lazy(l) = v else {
-        return v.to_string();
+        return v.write_tla(out);
     };
     if !unlisted(prog, l) {
-        return v.to_string();
+        return v.write_tla(out);
     }
-    match &**l {
+    let shown = match &**l {
         Lazy::Product(sets) => {
             let sets: Vec<_> = sets.iter().map(part).collect();
             format!("({})", sets.join(r" \X "))
@@ -89,8 +84,9 @@ fn shown_value(prog: &Program, v: &Value) -> String {
                 .collect();
             format!("[{}]", fields.join(", "))
         }
-        _ => v.to_string(),
-    }
+        _ => return v.write_tla(out),
+    };
+    out.push_str(&shown);
 }
 
 /// State variables in declaration order, including any unassigned variables
@@ -100,12 +96,9 @@ pub(crate) fn show_state<'v>(
     s: impl ExactSizeIterator<Item = Option<&'v Value>>,
 ) -> R<(String, Json, Json)> {
     check_width(prog, s.len())?;
-    let shown = render(
-        prog,
-        b,
-        prog.hir.vars.iter().map(String::as_str).zip(s),
-        None,
-    )?;
+    let fields = prog.hir.vars.iter().map(String::as_str).zip(s);
+    let shown = render(prog, b, fields, None)?
+        .map_err(|_| Fault::Internal("a state formatted by a _format".into()))?;
     Ok((shown.text, shown.vars, shown.tla))
 }
 
@@ -159,99 +152,163 @@ impl Trace {
     }
 }
 
-/// A record in TLC field order, with the optional format applied only to the printed fields
+/// The field of an ALIAS's record that formats the others
+pub(crate) const FORMAT: &str = "_format";
+
+/// A record in TLC field order, with the optional format applied only to the printed fields, or
+/// why that format gives no text
 pub(crate) fn show_record(
     prog: &Program,
     b: Budget<'_>,
     fields: &[(Atom, Value)],
-) -> R<DisplayRow> {
-    let format = fields.iter().find(|(k, _)| k.as_str() == "_format");
+) -> R<Result<DisplayRow, RowFault>> {
+    let format = fields.iter().find(|(k, _)| k.as_str() == FORMAT);
     let template = match format {
         None => None,
-        Some((_, Value::Str(s))) => Some(s.as_str()),
-        Some(_) => return Err(Fault::unsupported("ALIAS _format is not a string")),
+        Some((_, v @ Value::Str(s))) => Some((s.as_str(), v)),
+        Some((_, v)) => {
+            return Ok(Err(RowFault::Format {
+                format: shown_value(prog, v),
+                thrown: FormatException {
+                    class: "java.lang.ClassCastException",
+                    message: cast_message(v, "StringValue"),
+                },
+            }));
+        }
     };
-    let fields = fields
-        .iter()
-        .filter(|(k, _)| k.as_str() != "_format")
-        .map(|(k, v)| (k.as_str(), Some(v)));
-    Ok(DisplayRow {
-        kind: if template.is_some() {
-            DisplayKind::Formatted
-        } else {
-            DisplayKind::Record
-        },
-        shown: render(prog, b, fields, template)?,
-    })
+    let fields = fields.iter().map(|(k, v)| (k.as_str(), Some(v)));
+    let kind = match template {
+        Some(_) => DisplayKind::Formatted,
+        None => DisplayKind::Record,
+    };
+    Ok(render(prog, b, fields, template)?.map(|shown| DisplayRow { kind, shown }))
 }
 
-/// `v` as TLC prints it and as JSON. TLC writes a function with a failing entry, and a filter it
-/// cannot list, as its constructor, which is all either form can give of the value holding it
-fn shown_variable(prog: &Program, b: Budget<'_>, v: &Value) -> R<(String, Json)> {
-    let written = || {
-        let text = v.with_print_copy(b, |copy, b| copy.argument_text(b))?;
-        Ok((text.clone(), Json::String(text)))
-    };
-    let graph = match v.graph_copy(b) {
-        Ok(graph) => graph,
-        Err(f) if f.is_tlc_error() && !prog.replay_trace => return written(),
-        Err(f) => {
-            return Err(Fault::unsupported(format!(
-                "printing a stored function whose conversion fails: {f}"
-            )));
+/// What TLC prints for a variable's value
+enum Printable<'v> {
+    /// The value, or the one its functions are built in, whose text is known
+    Value(Cow<'v, Value>),
+    /// The text TLC writes of a value holding a function with a failing entry, or a filter it
+    /// cannot list, as its constructor, which is all either form can give of it
+    Written(String),
+}
+
+impl Printable<'_> {
+    fn push(&self, out: &mut String, prog: &Program) {
+        match self {
+            Self::Value(v) => push_value(out, prog, v),
+            Self::Written(text) => out.push_str(text),
         }
-    };
-    if graph.has_opaque_lazy() {
-        if prog.replay_trace {
-            return Err(Fault::unsupported(
-                "printing a state containing a lazy function or filter whose TLA+ text is not preserved",
-            ));
-        }
-        return written();
     }
+
+    fn shown(self, prog: &Program) -> (String, Json) {
+        match self {
+            Self::Value(v) => (shown_value(prog, &v), v.to_json()),
+            Self::Written(text) => (text.clone(), Json::String(text)),
+        }
+    }
+}
+
+fn printable<'v>(prog: &Program, b: Budget<'_>, v: &'v Value) -> R<Printable<'v>> {
+    let value = if v.has_opaque_lazy() {
+        match v.graph_copy(b) {
+            Ok(built) if !built.has_opaque_lazy() => Cow::Owned(built),
+            Ok(_) if prog.replay_trace => {
+                return Err(Fault::unsupported(
+                    "printing a state containing a lazy function or filter whose TLA+ text is not preserved",
+                ));
+            }
+            Err(f) if prog.replay_trace || !f.is_tlc_error() => {
+                return Err(Fault::unsupported(format!(
+                    "printing a stored function whose conversion fails: {f}"
+                )));
+            }
+            Ok(_) | Err(_) => {
+                return v
+                    .with_print_copy(b, |copy, b| copy.argument_text(b))
+                    .map(Printable::Written);
+            }
+        }
+    } else {
+        Cow::Borrowed(v)
+    };
     if prog.replay_trace {
-        crate::value::check_replay_text(&graph)?;
+        crate::value::check_replay_text(&value)?;
     }
-    Ok((shown_value(prog, &graph), graph.to_json()))
+    Ok(Printable::Value(value))
+}
+
+/// Starts the line of a state's field `name`, the `first` and the `last` of them
+fn push_line(text: &mut String, first: bool, last: bool, name: &str) {
+    if !first {
+        text.push('\n');
+    }
+    if !first || !last {
+        text.push_str("/\\ ");
+    }
+    text.push_str(name);
+    text.push_str(" = ");
+}
+
+/// Writes the text [`show_state`] gives a complete state, for a dump, which needs no JSON of it
+pub(crate) fn push_state(
+    text: &mut String,
+    prog: &Program,
+    b: Budget<'_>,
+    state: &[Value],
+) -> R<()> {
+    check_width(prog, state.len())?;
+    for (i, (name, v)) in prog.hir.vars.iter().zip(state).enumerate() {
+        push_line(text, i == 0, i + 1 == state.len(), name);
+        printable(prog, b, v)?.push(text, prog);
+    }
+    Ok(())
 }
 
 fn render<'a, 'v>(
     prog: &Program,
     b: Budget<'_>,
     fields: impl Iterator<Item = (&'a str, Option<&'v Value>)>,
-    template: Option<&str>,
-) -> R<ShownState> {
+    template: Option<(&str, &Value)>,
+) -> R<Result<ShownState, RowFault>> {
     let mut vars = Map::new();
     let mut tla = Map::new();
     let mut text = String::new();
     let mut fields = fields.peekable();
     while let Some((name, value)) = fields.next() {
         let (shown, json) = match value {
-            Some(v) => shown_variable(prog, b, v)?,
+            Some(v) => printable(prog, b, v)?.shown(prog),
             None => ("null".into(), Json::Null),
         };
-        if let Some(template) = template {
-            let line = java_format(template, &[name.to_owned(), shown.clone()]).map_err(|_| {
-                Fault::unsupported(format!("unsupported ALIAS _format {template:?}"))
-            })?;
-            text.push_str(&line);
+        if let Some((template, format)) = template {
+            // the format shows every other field
+            if name == FORMAT {
+                vars.insert(name.to_owned(), json);
+                tla.insert(name.to_owned(), Json::String(shown));
+                continue;
+            }
+            let format = || format.to_string();
+            match format_strings(template, &[name.to_owned(), shown.clone()]) {
+                Ok(line) => text.push_str(&line),
+                Err(FormatFailure::Thrown(thrown)) => {
+                    let format = format();
+                    return Ok(Err(RowFault::Format { format, thrown }));
+                }
+                Err(FormatFailure::Unwritten(why)) => {
+                    let format = format();
+                    return Ok(Err(RowFault::Unreproduced { format, why }));
+                }
+            }
         } else {
-            if !vars.is_empty() {
-                text.push('\n');
-            }
-            if !vars.is_empty() || fields.peek().is_some() {
-                text.push_str("/\\ ");
-            }
-            text.push_str(name);
-            text.push_str(" = ");
+            push_line(&mut text, vars.is_empty(), fields.peek().is_none(), name);
             text.push_str(&shown);
         }
         vars.insert(name.to_owned(), json);
         tla.insert(name.to_owned(), Json::String(shown));
     }
-    Ok(ShownState {
+    Ok(Ok(ShownState {
         text,
         vars: Json::Object(vars),
         tla: Json::Object(tla),
-    })
+    }))
 }

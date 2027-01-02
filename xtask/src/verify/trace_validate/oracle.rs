@@ -25,6 +25,19 @@ pub struct Oracle {
 }
 
 impl Oracle {
+    /// Where TLC is installed, which a model can print
+    pub(crate) fn directory(&self) -> Option<&Path> {
+        self.jar.parent()
+    }
+
+    /// The same TLC, with only the modules its jars hold
+    pub(crate) fn without_library(self) -> Self {
+        Self {
+            library: Vec::new(),
+            ..self
+        }
+    }
+
     pub fn in_tools(tools: &Path, timeout: Duration) -> Result<Self, String> {
         Self::with_cache(
             tools,
@@ -87,6 +100,21 @@ impl Oracle {
         driver::printed_run(self, &Model { spec, cfg }, library)
     }
 
+    /// Runs the model under TLC with `flags`, one worker and `-tool` output
+    pub(crate) fn tool_run(
+        &self,
+        spec: &Path,
+        cfg: &Path,
+        flags: &[String],
+    ) -> color_eyre::Result<ToolRun> {
+        driver::tool_run(self, &Model { spec, cfg }, flags)
+    }
+
+    /// Runs TLC in `dir` with exactly `args`, outside the cache, since they may write files
+    pub(crate) fn run_in(&self, dir: &Path, args: &[String]) -> color_eyre::Result<ToolRun> {
+        driver::run_in(self, dir, args)
+    }
+
     pub(super) fn validate(&self, model: &Model<'_>, claim: Claim, work: &Path) -> Verdict {
         let unavailable =
             |e: color_eyre::Report| Failure::Unavailable(Reason::Driver(format!("{e:#}")));
@@ -101,6 +129,14 @@ impl Oracle {
         }
         decide(&claim, driver.search(&claim).map_err(unavailable)?, walk)
     }
+}
+
+/// How a run of TLC with `-tool` output ended
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ToolRun {
+    Exited { exit: i32, stdout: String },
+    TimedOut,
+    Killed,
 }
 
 pub(super) struct Model<'a> {

@@ -11,6 +11,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+mod backends;
+pub use backends::*;
+
 /// The repository root
 pub fn repo() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -102,7 +105,7 @@ fn guard_unfiltered_audit() {
                  and runs only before a release. Pass a module or test filter \
                  (`cargo test --test soundness_audit <module>`), run one shard \
                  (`scripts/ci_tests.py run soundness_audit K/18`), or set \
-                 {FULL_SOUNDNESS_AUDIT}=1 for an intentional full run"
+                 {FULL_SOUNDNESS_AUDIT}=1 and {TEST_RUSTC}=1 for an intentional full run"
             )
         })
     });
@@ -135,6 +138,7 @@ fn cli_backend(backend: &str) -> &str {
 fn keep_cold<'c>(cmd: &'c mut Command, backend: &str) -> &'c mut Command {
     if backend == AUTO_COLD {
         cmd.env_remove("WARPSPEC_TIER0")
+            .env_remove("WARPSPEC_TIER0_POLICY")
             .env_remove("WARPSPEC_TIER0_RACE")
             .env_remove("WARPSPEC_TIER0_MAX_STATES")
             .env_remove("WARPSPEC_TIER0_MAX_MS")
@@ -175,6 +179,7 @@ pub fn warpspec(args: &[&str]) -> Command {
         .env_remove("WARPSPEC_CACHE_MAX")
         .env_remove("WARPSPEC_CACHE_DIR")
         .env_remove("WARPSPEC_CODE_CACHE_MAX")
+        .env_remove("WARPSPEC_TIER0_POLICY")
         .env_remove("WARPSPEC_TIER0_RACE")
         .env_remove("WARPSPEC_CPU_BACKEND")
         .env_remove("WARPSPEC_TIER0_MAX_STATES")

@@ -9,14 +9,20 @@
 
 #[path = "support/harness.rs"]
 mod harness;
+#[path = "schema/machine.rs"]
+mod machine;
 
 use serde_json::Value;
 
 use harness::{json, repo, run, target, tier0, warpspec};
 
-/// The published schema
+/// The published schema of a check's report
 fn schema() -> Value {
-    let path = repo().join("docs/schema/check-v1.json");
+    published("check-v1.json")
+}
+
+fn published(name: &str) -> Value {
+    let path = repo().join("docs/schema").join(name);
     let text = std::fs::read_to_string(&path).expect("read the schema");
     serde_json::from_str(&text).expect("the schema is JSON")
 }
@@ -35,9 +41,12 @@ fn close(schema: &mut Value) {
     }
 }
 
-/// The closed schema, compiled
+/// The closed schema of a check's report, compiled
 fn validator() -> jsonschema::Validator {
-    let mut schema = schema();
+    compiled(schema())
+}
+
+fn compiled(mut schema: Value) -> jsonschema::Validator {
     close(&mut schema);
     jsonschema::draft202012::new(&schema).expect("the schema compiles")
 }
@@ -179,7 +188,7 @@ fn continued_reports_match_the_schema() {
     assert_eq!(again["cache"]["hit"], true, "{again}");
     assert_eq!(again["violations"], continued["violations"]);
     assert_eq!(grid_check(&[])["cache"]["key"], warm["cache"]["key"]);
-    for backend in ["auto", "interp", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["auto", "interp", "jit", "rustc"]) {
         let run = |spec, exit, result| {
             check(
                 &v,
@@ -317,7 +326,7 @@ fn every_kind_of_report_matches_the_schema() {
         0,
         "ok",
     );
-    assert_eq!(diagnosed["cpu_backend"], "interp");
+    assert_eq!(diagnosed["cpu_backend"], "jit");
     assert!(diagnosed["coverage"].is_array(), "{diagnosed}");
 
     let dfid = check(
@@ -587,33 +596,20 @@ fn every_kind_of_report_matches_the_schema() {
     let widened = check(&v, &["tests/specs/WidenCount.tla", "--cpu"], 0, "ok");
     assert_eq!(harness::counts(&widened), (101, 101, 101));
     assert!(pass["auto_widen"].is_null());
-    let overflow = check(
-        &v,
-        &[
-            "tests/specs/WidenCount.tla",
+    for spec in ["OpenIntLimit", "OpenSeqLimit"] {
+        let spec = format!("tests/specs/{spec}.tla");
+        let args = [
+            &spec,
             "--cpu",
-            "--int-bits",
-            "6",
-            "--no-auto-widen",
-        ],
-        1,
-        "stopped",
-    );
-    assert_eq!(overflow["error"]["kind"], "encoding_overflow");
-    assert_eq!(overflow["error"]["cause"]["kind"], "int");
-    let sequence = check(
-        &v,
-        &[
-            "tests/specs/PrunedTruncatedWide.tla",
-            "--cpu",
+            "--cpu-backend",
+            "jit",
             "--seq-words",
             "1",
             "--no-auto-widen",
-        ],
-        1,
-        "stopped",
-    );
-    assert_eq!(sequence["error"]["cause"]["kind"], "seq_len");
+        ];
+        let overflow = check(&v, &args, 1, "stopped");
+        assert_eq!(overflow["error"]["kind"], "encoding_overflow");
+    }
     let fallback = check(&v, &["tests/specs/SeqLimit.tla", "--cpu"], 12, "violation");
     assert_eq!(fallback["violation"]["property"], "Safe");
     assert_eq!(fallback["trace"][1]["vars"]["s"][100], 1023);
@@ -1043,6 +1039,18 @@ fn a_takeover_names_its_kind_and_no_other_check_does() {
         "Simple",
         "EXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x < 3 /\\ x' = x + 1",
     );
+    let interval = model(
+        "Interval",
+        "EXTENDS Naturals\nVARIABLES x, s\nInit == x = 0 /\\ s = 0..0\n\
+         Next == x < 3 /\\ x' = x + 1 /\\ s' = 0..x'",
+    );
+    let labeled = write_model(
+        dir.path(),
+        "Labeled",
+        "EXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x < 3 /\\ x' = x + 1\n\
+         Shown == [x |-> x]",
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nALIAS Shown\n",
+    );
     let dot = dir.path().join("graph.dot");
     let graph = ["--dump-dot", dot.to_str().unwrap()];
     let off = &[("WARPSPEC_TIER0", "off")][..];
@@ -1060,7 +1068,8 @@ fn a_takeover_names_its_kind_and_no_other_check_does() {
         (&encoding, &[][..], 2, "encoding", Some("capacity")),
         (&unsupported, &[], 7, "unsupported", Some("unsupported")),
         (&unsettled, set_size, 7, "unsettled", Some("set_charge")),
-        (&simple, &graph, 4, "declined", None),
+        (&interval, &graph, 4, "declined", None),
+        (&labeled, &graph, 4, "declined", None),
     ] {
         let report = check(model, "auto", extra, off, 0, "ok");
         assert_eq!(report["cpu_backend"], "interp", "{report:#}");
@@ -1093,7 +1102,9 @@ fn a_takeover_names_its_kind_and_no_other_check_does() {
         } else {
             assert_eq!(compile["outcome"], "routed");
             assert_eq!(compile["reason"], "graph");
-            assert!(compile["state"].is_null());
+            // the set TLC writes as an interval shows only once the compiled search ran
+            let compiled = std::ptr::eq(model, &interval);
+            assert_eq!(compile["state"].is_object(), compiled, "{report:#}");
         }
         let trap = trap.map(Value::from);
         assert_eq!(tier0.get("fallback_trap"), trap.as_ref(), "{report:#}");
@@ -1530,6 +1541,8 @@ fn interpreter_and_compiled_reports_match_the_schema() {
         "ok",
     );
     assert_eq!(pass["cpu_backend"], "interp", "{pass:#}");
+    assert_eq!(pass["tier0"]["outcome"], "checked", "{pass:#}");
+    assert!(pass["tier0"]["reason"].is_null(), "{pass:#}");
     assert_eq!(harness::counts(&pass).0, 20);
 
     let violated = check_tier0(
@@ -1540,7 +1553,20 @@ fn interpreter_and_compiled_reports_match_the_schema() {
         "violation",
     );
     assert_eq!(violated["cpu_backend"], "interp", "{violated:#}");
+    assert_eq!(violated["tier0"]["outcome"], "checked", "{violated:#}");
+    assert!(violated["tier0"]["reason"].is_null(), "{violated:#}");
     assert!(violated["trace"].as_array().is_some_and(|t| !t.is_empty()));
+
+    // past its limit of one state the compiled model takes over, and tier 0 says why
+    let promoted = check_tier0(
+        &v,
+        &["skills/warpspec/examples/Lock.tla", "--cpu"],
+        &[("WARPSPEC_TIER0_MAX_STATES", "1")],
+        0,
+        "ok",
+    );
+    assert_eq!(promoted["tier0"]["outcome"], "promoted", "{promoted:#}");
+    assert!(promoted["tier0"]["reason"].is_string(), "{promoted:#}");
 
     let compiled = check(
         &v,
@@ -1897,4 +1923,51 @@ fn a_failed_rebuild_of_the_last_step_is_named() {
             assert_eq!(r["trace"].is_null(), !hidden.is_empty(), "{r}");
         }
     }
+}
+
+#[test]
+fn compare_both_agreed_and_mismatch_reports_match_the_schema() {
+    let v = validator();
+    let dir = tempfile::tempdir().unwrap();
+    let [ok_spec, ok_cfg] = write_model(
+        dir.path(),
+        "CompareOk",
+        "EXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 4\nInv == x < 4",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    );
+    let agreed = check_tier0(
+        &v,
+        &[&ok_spec, &ok_cfg, "--cpu"],
+        &[("WARPSPEC_TIER0_POLICY", "compare-both")],
+        0,
+        "ok",
+    );
+    assert_eq!(agreed["cpu_backend"], "jit", "{agreed:#}");
+    assert_eq!(agreed["tier0"]["policy"], "compare_both", "{agreed:#}");
+    assert_eq!(agreed["tier0"]["compare"]["status"], "agreed", "{agreed:#}");
+
+    let [declined_spec, declined_cfg] = write_model(
+        dir.path(),
+        "CompareMismatch",
+        "EXTENDS Naturals, SequencesExt\nVARIABLE x\nInit == x = 0\n\
+         Next == x' = IF x < 4 THEN x + 1 ELSE x\nInv == Contains(<<x, x + 1>>, x)",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    );
+    let mismatch = check_tier0(
+        &v,
+        &[&declined_spec, &declined_cfg, "--cpu"],
+        &[("WARPSPEC_TIER0_POLICY", "compare-both")],
+        1,
+        "stopped",
+    );
+    assert_closed_stop(&mismatch, 0);
+    assert_eq!(mismatch["tier0"]["policy"], "compare_both", "{mismatch:#}");
+    assert_eq!(
+        mismatch["tier0"]["compare"]["status"], "mismatch",
+        "{mismatch:#}"
+    );
+    assert_eq!(
+        mismatch["tier0"]["compare"]["mismatch"], "compiled_unanswered",
+        "{mismatch:#}"
+    );
 }

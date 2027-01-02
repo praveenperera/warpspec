@@ -49,44 +49,9 @@ gates base="origin/master":
     fi
 
 # Run library unit tests for touched crates and xtask vs base ref
+[positional-arguments]
 touched-crates base="origin/master":
-    #!/usr/bin/env bash
-    set -euo pipefail
-    # pre-push already holds a private target for its entire run.
-    if [[ -z "${WARPSPEC_PRE_PUSH_TARGET:-}" ]]; then
-      parent="${CARGO_TARGET_DIR:-$PWD/target}"
-      mkdir -p "$parent"
-      target=$(mktemp -d "$parent/touched.XXXXXXXX")
-      trap 'rm -rf -- "$target"' EXIT
-      export CARGO_TARGET_DIR="$target" CARGO_BUILD_BUILD_DIR="$target"
-    fi
-    changed=$(
-      git diff --name-only "{{base}}...HEAD"
-      git diff --cached --name-only
-      git diff --name-only
-      git ls-files --others --exclude-standard
-    )
-    pkgs=()
-    while IFS= read -r crate_dir; do
-      [ -z "$crate_dir" ] && continue
-      toml="${crate_dir}/Cargo.toml"
-      [ -f "$toml" ] || continue
-      name=$(awk -F'"' '/^name[[:space:]]*=/ { print $2; exit }' "$toml")
-      if [ "$name" = warpspec-host ]; then
-        cargo test --locked --manifest-path "$toml" --features dynamic,lean --lib
-        continue
-      fi
-      [ -n "$name" ] && pkgs+=("-p" "$name")
-    done < <(printf '%s\n' "$changed" | sed -n 's|^\(crates/[^/]*\)/.*|\1|p' | sort -u)
-    if [ "${#pkgs[@]}" -gt 0 ]; then
-      cargo test --locked "${pkgs[@]}" --lib
-    fi
-    if printf '%s\n' "$changed" | grep -q '^src/'; then
-      cargo test --locked -p warpspec --bins
-    fi
-    if printf '%s\n' "$changed" | grep -q '^xtask/'; then
-      cargo test --locked --manifest-path xtask/Cargo.toml --lib
-    fi
+    python3 scripts/ci_tests.py touched-crates "$1"
 
 # Run affected soundness_audit modules relative to base ref
 [positional-arguments]

@@ -430,6 +430,10 @@ fn enabled_regress_specs_follow_tlc_on_every_backend() {
                 let out = run(&args);
                 let v = json(&out);
                 let at = format!("{cfg} {b} {extra:?}: {v}");
+                // the interpreter answers the passing and violated cfgs of a cold check itself
+                if b == AUTO_COLD && !matches!(want, Enabled::Error(..)) {
+                    assert_eq!(v["tier0"]["outcome"], "checked", "{at}");
+                }
                 match want {
                     Enabled::Ok(d, g, depth) => {
                         assert_eq!(out.status.code(), Some(0), "{at}");
@@ -1926,7 +1930,7 @@ Prop == {property}
             &tla,
             "INIT Init\nNEXT Next\nPROPERTY Prop\n",
         );
-        for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+        for backend in crate::harness::active_backends(&["interp", AUTO_COLD, "jit", "rustc"]) {
             let (code, v) =
                 crate::support::check(&spec, &cfg, backend, &["--threads".into(), "1".into()]);
             let at = format!("{property} on {backend}: {v}");
@@ -1970,7 +1974,7 @@ Prop == [](I!Can ~> x = 1)
 ",
         "INIT Init\nNEXT Next\nPROPERTY Prop\n",
     );
-    for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["interp", AUTO_COLD, "jit", "rustc"]) {
         let (code, v) =
             crate::support::check(&spec, &cfg, backend, &["--threads".into(), "1".into()]);
         let at = format!("{backend}: {v}");
@@ -2000,7 +2004,8 @@ fn init_liveness_undefined_prime_exits_151() {
         "---- MODULE InitLiveUndef ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == (x = 0 /\\ x' = 1) \\/ UNCHANGED x\nSpec == Init /\\ [][Next]_x\nInv == x = 0\nProp == <>~ENABLED (x' > x)\n====\n",
         "SPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Prop\n",
     );
-    for b in [crate::harness::AUTO_COLD, "interp", "jit", "rustc"] {
+    for b in crate::harness::active_backends(&[crate::harness::AUTO_COLD, "interp", "jit", "rustc"])
+    {
         let (code, v) = crate::support::check(&spec, &conf, b, &[]);
         let at = format!("InitLiveUndef on {b}: {v}");
         assert_eq!(code, Some(151), "{at}");
@@ -2031,7 +2036,7 @@ Check == [][\A i \in s' : i # 257]_s
 ",
         "INIT Init\nNEXT Next\nINVARIANT TypeOK\nPROPERTY Check\n",
     );
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         let args = [
             "check",
             arg(&spec),

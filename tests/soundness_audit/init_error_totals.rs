@@ -95,6 +95,9 @@ fn an_error_a_function_raises_has_tlcs_totals() {
     stays("a value", FUNCTIONS, value, (1, 1));
     let update = r#"[x EXCEPT !["a"] = 1] = x"#;
     stays("an update", FUNCTIONS, update, (1, 1));
+    // the method's own error replaces the one a record it compares raises through its source
+    let combined = "((<<1, 2>> :> 1) @@ ([a |-> 0] :> 2)) # x";
+    stays("a combination", three, combined, (1, 1));
 }
 
 /// A tuple inside the function holds a source where the pass built it, which the check took for

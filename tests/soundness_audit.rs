@@ -70,6 +70,9 @@ mod temporal_shape;
 #[path = "soundness_audit/operator_scope.rs"]
 mod operator_scope;
 
+#[path = "soundness_audit/copied_operators.rs"]
+mod copied_operators;
+
 #[path = "soundness_audit/check_order.rs"]
 mod check_order;
 
@@ -84,6 +87,9 @@ mod function_sets;
 
 #[path = "soundness_audit/symmetry_sets.rs"]
 mod symmetry_sets;
+
+#[path = "soundness_audit/symmetry_factors.rs"]
+mod symmetry_factors;
 
 #[path = "soundness_audit/fixed_table.rs"]
 mod fixed_table;
@@ -232,6 +238,12 @@ mod init_order;
 
 #[path = "soundness_audit/full_table.rs"]
 mod full_table;
+
+#[path = "soundness_audit/unlistable_successor.rs"]
+mod unlistable_successor;
+
+#[path = "soundness_audit/trace_end.rs"]
+mod trace_end;
 
 #[path = "soundness_audit/union_staging.rs"]
 mod union_staging;

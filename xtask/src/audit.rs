@@ -9,6 +9,8 @@ use color_eyre::eyre::{Result, WrapErr, bail, ensure, eyre};
 use proc_macro2::{TokenStream, TokenTree};
 use syn::{Item, LitStr};
 
+use crate::verify::release_record::SuiteEngines;
+
 const SUITE: &str = "tests/soundness_audit.rs";
 const FIXTURES: &[&str] = &[
     "tests/soundness_audit/fixtures/",
@@ -301,6 +303,10 @@ const RULES: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "crates/gen/src/pipeline/specialize/unlisted",
+        &["unlistable_successor", "lazy_fingerprint"],
+    ),
+    (
         "crates/gen/src/pipeline/specialize/env",
         &[
             "startup_effects",
@@ -355,11 +361,16 @@ const RULES: &[(&str, &[&str])] = &[
     (
         "crates/gen/src/pipeline/symmetry",
         &[
+            "symmetry_factors",
             "symmetry_liveness",
             "symmetry_sets",
             "symmetry_storage",
             "view_symmetry_cmp",
         ],
+    ),
+    (
+        "crates/gen/src/pipeline/lower/symmetry",
+        &["symmetry_factors", "symmetry_sets", "symmetry_storage"],
     ),
     ("crates/gen/src/lib", &["let_effects"]),
     (
@@ -635,7 +646,12 @@ const RULES: &[(&str, &[&str])] = &[
     ),
     (
         "crates/interp/src/load",
-        &["fresh_constants", "startup_scope", "property_setup"],
+        &[
+            "fresh_constants",
+            "startup_scope",
+            "property_setup",
+            "copied_operators",
+        ],
     ),
     (
         "crates/interp/src/startup",
@@ -712,7 +728,10 @@ const RULES: &[(&str, &[&str])] = &[
     ("crates/pcal/", &["startup_errors"]),
     ("crates/ptx/", ENGINE_TESTS),
     ("crates/ptx/fixtures/", &["liveness_atoms"]),
-    ("crates/sema/", &["operator_scope", "instance_refs"]),
+    (
+        "crates/sema/",
+        &["operator_scope", "instance_refs", "copied_operators"],
+    ),
     ("crates/sema/src/actions", &["action_split", "primed_split"]),
     ("crates/sema/src/cfg", &["config_props", "property_setup"]),
     (
@@ -722,7 +741,12 @@ const RULES: &[(&str, &[&str])] = &[
     ("crates/sema/src/jvm", &["jvm_properties"]),
     (
         "crates/sema/src/let_instance",
-        &["let_instance_params", "local_instance", "let_instance_java"],
+        &[
+            "let_instance_params",
+            "local_instance",
+            "let_instance_java",
+            "copied_operators",
+        ],
     ),
     (
         "crates/sema/src/level",
@@ -735,7 +759,15 @@ const RULES: &[(&str, &[&str])] = &[
     ("crates/sema/src/order", &["startup_scope", "hostile_text"]),
     (
         "crates/sema/src/overrides",
-        &["overrides", "local_instance"],
+        &["overrides", "local_instance", "copied_operators"],
+    ),
+    (
+        "crates/sema/src/symmetry",
+        &["symmetry_factors", "symmetry_sets"],
+    ),
+    (
+        "crates/interp/src/check/symmetry",
+        &["symmetry_factors", "symmetry_sets", "view_symmetry_cmp"],
     ),
     (
         "crates/sema/src/binding",
@@ -757,7 +789,13 @@ const RULES: &[(&str, &[&str])] = &[
     ("crates/store/src/memory", &["allocation"]),
     (
         "crates/syntax/",
-        &["surrogates", "shadowing", "strict_text", "cfg_reading"],
+        &[
+            "surrogates",
+            "shadowing",
+            "strict_text",
+            "cfg_reading",
+            "copied_operators",
+        ],
     ),
     (
         "crates/tableau/",
@@ -1124,13 +1162,23 @@ pub(crate) fn run(root: &Path, base: &str, run_parity: bool) -> Result<()> {
     let changes = changes(&paths)?;
     let selected = inventory.select(changes.iter().copied())?;
     if run_parity && changes.iter().any(needs_parity) {
+        eprintln!("note: the parity suites {}", SuiteEngines::NOT_REQUIRED);
         for (package, test) in [
             ("warpspec-gen", "pipeline_specialize"),
             ("warpspec-gen", "pipeline_e2e"),
+            ("warpspec", "pipeline_cli"),
         ] {
-            let status = Command::new("cargo")
-                .current_dir(root)
-                .args(["test", "--locked", "-p", package, "--test", test])
+            let mut cmd = Command::new("cargo");
+            cmd.current_dir(root).args(["test", "--locked"]);
+            if let Ok(profile) = std::env::var("WARPSPEC_CARGO_PROFILE") {
+                let profile = profile.trim();
+                if !profile.is_empty() {
+                    cmd.args(["--profile", profile]);
+                }
+            }
+            let status = cmd
+                .args(["-p", package, "--test", test])
+                .args(SuiteEngines::without_require(SuiteEngines::asks_for_rustc()))
                 .stdout(std::process::Stdio::from(std::io::stderr()))
                 .status()?;
             ensure!(status.success(), "{test} failed");
@@ -1341,7 +1389,16 @@ mod tests {
             ),
             (
                 "crates/gen/src/pipeline/symmetry.rs",
-                &["symmetry_sets", "view_symmetry_cmp"],
+                &["symmetry_factors", "symmetry_sets", "view_symmetry_cmp"],
+            ),
+            (
+                "crates/gen/src/pipeline/lower/symmetry/guard.rs",
+                &["symmetry_factors", "symmetry_storage"],
+            ),
+            ("crates/sema/src/symmetry.rs", &["symmetry_factors"]),
+            (
+                "crates/interp/src/check/symmetry.rs",
+                &["symmetry_factors", "view_symmetry_cmp"],
             ),
             (
                 "src/dispatch/policy.rs",

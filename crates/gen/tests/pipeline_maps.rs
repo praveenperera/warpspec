@@ -7,7 +7,7 @@ use warpspec_cranelift::{CompiledModel, StateBuf, bfs};
 use warpspec_gen::pipeline::{
     CompileRequest, CompileTarget, CompiledPackage, EffectGrant,
     lower::LowerError,
-    types::{DeclineReason, VarRepr},
+    types::{DeclineReason, DeclineRule, VarRepr},
 };
 use warpspec_trace::{Val, layout::DecodeError};
 
@@ -201,9 +201,7 @@ Inv == {inv}"
     let built = sets(r"DOMAIN [i \in x |-> 1] = x");
     assert_eq!(
         declined(&built, "INVARIANT Inv\n", GPU),
-        DeclineReason::UnsupportedFeature {
-            why: "a GPU target: a function built a key at a time".into()
-        }
+        DeclineRule::GpuTargetRefusal.with_detail("a GPU target: a function built a key at a time")
     );
     compile(&built, "INVARIANT Inv\n", CPU).unwrap();
     let applied = sets(r"\A n \in x : [i \in x |-> i + 1][n] = n + 1");
@@ -221,7 +219,10 @@ Next == f' = [f EXCEPT ![{key}] = 1 - @]"
     compile(&pairs, "", CPU).unwrap();
     assert!(matches!(
         declined(&pairs, "", GPU),
-        DeclineReason::UnsupportedFeature { why } if why.starts_with("a function on values of sort")
+        DeclineReason::UnsupportedFeature {
+            rule: DeclineRule::UnsupportedFunctionDomainSort,
+            why,
+        } if why.starts_with("a function on values of sort")
     ));
 }
 
@@ -240,9 +241,8 @@ V == {v}"
     for held in ["f", "<<x, f>>", "[at |-> f]"] {
         assert_eq!(
             declined(&view(held), "VIEW V\n", CPU),
-            DeclineReason::UnsupportedFeature {
-                why: "a VIEW of a function whose domain changes".into()
-            },
+            DeclineRule::ViewOfChangingDomain
+                .with_detail("a VIEW of a function whose domain changes"),
             "{held}"
         );
     }
@@ -348,6 +348,27 @@ fn bag_sum_doubles_the_count_and_difference_removes_the_key() {
     }
 }
 
+#[test]
+fn a_bag_is_within_another_where_no_count_is_greater() {
+    for (left, within) in [
+        ("b", true),
+        ("(b (+) b)", false),
+        ("EmptyBag", true),
+        ("SetToBag({2})", false),
+    ] {
+        let held = if within { "<<1>>" } else { "<<>>" };
+        let step = format!(r"(IF {left} \sqsubseteq b THEN b ELSE EmptyBag)");
+        let body = format!("{}\nInv == n = 0 \\/ b = {held}", bag_step(&step));
+        let package = compile(&body, "INVARIANT Inv\n", CPU).unwrap();
+        let model = package.lir().unwrap();
+        let jit = CompiledModel::compile(model).unwrap();
+        let mut out = StateBuf::new(jit.words());
+        assert_eq!(jit.successors(&model.meta.init, &mut out), 1, "{left}");
+        let successor = out.states().next().unwrap();
+        assert_eq!(jit.invariants_hold(successor), 0, "{left}");
+    }
+}
+
 /// `SubBag` recurses once per key, so a bag of few possible values bounds it
 #[test]
 fn sub_bags_of_a_bounded_bag_match_tlc() {
@@ -382,7 +403,6 @@ fn bag_operators_without_a_plan_stop_by_name() {
     for (e, op) in [
         ("BagUnion({b})", "Bags!BagUnion"),
         ("BagOfAll(Id, b)", "Bags!BagOfAll"),
-        (r"(IF b \sqsubseteq b THEN b ELSE b)", r"Bags!\sqsubseteq"),
     ] {
         let traps = trapped(&bag_step(e));
         assert!(traps.contains(op), "{e}: {traps}");

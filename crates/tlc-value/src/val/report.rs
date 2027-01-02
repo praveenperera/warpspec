@@ -18,6 +18,76 @@ impl Value {
     }
 }
 
+/// Whether `v`, a value whose sets are all listed, equals one TLC prints otherwise. A listing
+/// does not tell an interval `1..3`, a `SUBSET S` or a `Permutations(S)` from the same members
+/// given one by one
+pub fn may_print_described(v: &Value) -> bool {
+    match v {
+        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => false,
+        Value::LazyFun(_) | Value::Lazy(_) => true,
+        Value::Misread(m) => may_print_described(m.look()),
+        Value::Set(xs) => {
+            is_consecutive(xs)
+                || is_power_set(xs)
+                || are_permutations(xs)
+                || xs.iter().any(may_print_described)
+        }
+        Value::Seq(xs, _) => xs.iter().any(may_print_described),
+        Value::Rec(fs, _) => fs.iter().any(|(_, x)| may_print_described(x)),
+        Value::Fun(kv, _) => kv
+            .iter()
+            .any(|(k, x)| may_print_described(k) || may_print_described(x)),
+    }
+}
+
+/// An empty interval prints as the empty set does
+fn is_consecutive(xs: &[Value]) -> bool {
+    let ints: Option<Vec<i64>> = xs
+        .iter()
+        .map(|x| match x {
+            Value::Int(n) => Some(*n),
+            _ => None,
+        })
+        .collect();
+    ints.and_then(|ints| Some((*ints.iter().min()?, *ints.iter().max()?)))
+        .is_some_and(|(low, high)| high.abs_diff(low) == xs.len() as u64 - 1)
+}
+
+/// Sets that are as many as their largest has subsets
+fn is_power_set(xs: &[Value]) -> bool {
+    let sizes: Option<Vec<usize>> = xs
+        .iter()
+        .map(|x| match x {
+            Value::Set(members) => Some(members.len()),
+            _ => None,
+        })
+        .collect();
+    sizes
+        .and_then(|sizes| sizes.into_iter().max())
+        .and_then(|largest| 1usize.checked_shl(u32::try_from(largest).ok()?))
+        == Some(xs.len())
+}
+
+/// Functions from some keys onto the same ones, as many as those have orders
+fn are_permutations(xs: &[Value]) -> bool {
+    let orders = |x: &Value| {
+        let (keys, values): (Vec<Value>, Vec<&Value>) = match x {
+            Value::Seq(entries, _) => (1..).map(Value::Int).zip(entries.iter()).unzip(),
+            Value::Fun(entries, _) => entries.iter().map(|(k, x)| (k.clone(), x)).unzip(),
+            Value::Rec(entries, _) => entries
+                .iter()
+                .map(|(n, x)| (Value::Str(n.clone()), x))
+                .unzip(),
+            _ => return None,
+        };
+        let alike = |a: &Value, b: &Value| a.to_string() == b.to_string();
+        keys.iter()
+            .all(|k| values.iter().any(|x| alike(k, x)))
+            .then(|| (1..=keys.len()).try_fold(1usize, |n, k| n.checked_mul(k)))?
+    };
+    xs.first().and_then(orders) == Some(xs.len())
+}
+
 #[derive(Clone, Copy)]
 enum LazyQuery {
     Opaque,
@@ -29,9 +99,10 @@ fn contains_lazy(v: &Value, query: LazyQuery) -> bool {
     match v {
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => false,
         Value::LazyFun(_) => matches!(query, LazyQuery::Opaque),
-        Value::Set(xs) | Value::Seq(xs, _) => xs.iter().any(contains),
-        Value::Rec(fs, _) => fs.iter().any(|(_, x)| contains(x)),
-        Value::Fun(kv, _) => kv.iter().any(|(k, x)| contains(k) || contains(x)),
+        Value::Misread(m) => m.either(contains),
+        Value::Set(xs) | Value::Seq(xs, _) => xs.stored().iter().any(contains),
+        Value::Rec(fs, _) => fs.stored().iter().any(|(_, x)| contains(x)),
+        Value::Fun(kv, _) => (kv.stored().iter()).any(|(k, x)| contains(k) || contains(x)),
         Value::Lazy(l) => match &**l {
             Lazy::Union(s) | Lazy::Subset(s) | Lazy::Seq(s) | Lazy::Perms(s) => contains(s),
             Lazy::FunSet(a, b) | Lazy::Cup(a, b, _) | Lazy::Cap(a, b) | Lazy::Diff(a, b) => {
@@ -86,6 +157,7 @@ pub fn check_diagnostic(v: &Value) -> R<()> {
     match v {
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => Ok(()),
         Value::LazyFun(_) => Err(opaque()),
+        Value::Misread(m) => check_diagnostic(m.look()),
         Value::Set(xs) => {
             // staged sets may have been ordered structurally, without TLC's
             // type checks. Printing them forces comparisons, even inside Seq
@@ -148,6 +220,7 @@ fn printed(v: &Value, budget: Budget<'_>) -> R<()> {
     let print = |x: &Value| printed(x, budget);
     match v {
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => Ok(()),
+        Value::Misread(m) => print(m.look()),
         // `FcnLambdaValue.toString` catches any failure in `toFcnRcd().toString()` and falls
         // back to `params.toString()`, which prints each domain set
         Value::LazyFun(id) => print(&budget.lazy_eval()?.fun_domain(*id)?),
@@ -200,11 +273,12 @@ pub fn holds_unsorted(v: &Value) -> bool {
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) | Value::LazyFun(_) => {
             false
         }
-        Value::Set(xs) | Value::Seq(xs, _) => xs.iter().any(holds_unsorted),
-        Value::Rec(fs, _) => fs.iter().any(|(_, x)| holds_unsorted(x)),
-        Value::Fun(kv, _) => kv
-            .iter()
-            .any(|(k, x)| holds_unsorted(k) || holds_unsorted(x)),
+        Value::Misread(m) => m.either(holds_unsorted),
+        Value::Set(xs) | Value::Seq(xs, _) => xs.stored().iter().any(holds_unsorted),
+        Value::Rec(fs, _) => fs.stored().iter().any(|(_, x)| holds_unsorted(x)),
+        Value::Fun(kv, _) => {
+            (kv.stored().iter()).any(|(k, x)| holds_unsorted(k) || holds_unsorted(x))
+        }
         Value::Lazy(l) => match &**l {
             Lazy::Unreduced(_, _, Origin::Enum) => l
                 .sorted_literal()
@@ -241,8 +315,9 @@ fn listing_failure<'a, T>(v: &'a Value, check: &impl Fn(&'a LazySet) -> Option<T
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) | Value::LazyFun(_) => {
             None
         }
+        Value::Misread(m) => visit(m.look()),
         Value::Set(xs) | Value::Seq(xs, _) => xs.iter().find_map(visit),
-        Value::Rec(fs, _) => fs.iter().find_map(|(_, x)| visit(x)),
+        Value::Rec(fs, _) => fs.stored().iter().find_map(|(_, x)| visit(x)),
         Value::Fun(kv, _) => kv.iter().find_map(|(k, x)| visit(k).or_else(|| visit(x))),
         Value::Lazy(l) if l.is_model_union() => None,
         Value::Lazy(l) => match &**l {

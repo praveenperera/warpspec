@@ -10,6 +10,7 @@
 pub(crate) mod split;
 
 use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::ops::Deref;
 use std::rc::Rc;
 
@@ -435,6 +436,20 @@ pub(crate) fn enumerate_named<'p>(
     enumerate_counting(m, s, next, sink, &Cell::new(0))
 }
 
+/// [`enumerate_named`] from TLC's action `first` on. An error comes with the index of the
+/// action it was raised in
+pub(crate) fn enumerate_from(
+    m: &Machine<'_>,
+    s: &[Value],
+    next: &mut Vec<Option<Value>>,
+    sink: &mut Sink<'_>,
+    first: usize,
+) -> Result<u64, (usize, NextFault)> {
+    let at = Cell::new(first);
+    enumerate_actions(m, s, next, sink, Actions::From(&at), &Cell::new(0))
+        .map_err(|e| (at.get(), e))
+}
+
 /// [`enumerate_named`], with the intermediate states counted so far in `composed`: all of a
 /// composition's before its first successor, so the sink reads how many TLC has generated where
 /// the search stops
@@ -445,7 +460,7 @@ pub(crate) fn enumerate_counting(
     sink: &mut Sink<'_>,
     composed: &Cell<u64>,
 ) -> Result<u64, NextFault> {
-    enumerate_actions(m, s, next, sink, None, composed)
+    enumerate_actions(m, s, next, sink, Actions::All, composed)
 }
 
 /// Collect one StateVec before ModelChecker.doNext starts checking it
@@ -462,7 +477,7 @@ pub(crate) fn diagnostic_action(
         s,
         next,
         &mut Sink::Recovery(&boundary, emit),
-        Some(index),
+        Actions::One(index),
         &Cell::new(0),
     )
 }
@@ -477,7 +492,15 @@ pub(crate) fn action_states(
     index: usize,
     sink: &mut Sink<'_>,
 ) -> Result<u64, NextFault> {
-    enumerate_actions(m, s, next, sink, Some(index), &Cell::new(0))
+    enumerate_actions(m, s, next, sink, Actions::One(index), &Cell::new(0))
+}
+
+/// Which of the actions Next splits into an enumeration runs
+enum Actions<'a> {
+    All,
+    One(usize),
+    /// From this one on, left at the one that runs
+    From(&'a Cell<usize>),
 }
 
 fn enumerate_actions(
@@ -485,12 +508,13 @@ fn enumerate_actions(
     s: &[Value],
     next: &mut Vec<Option<Value>>,
     sink: &mut Sink<'_>,
-    index: Option<usize>,
+    actions: Actions<'_>,
     composed: &Cell<u64>,
 ) -> Result<u64, NextFault> {
     composed.set(0);
     // only the search's own enumeration asks the CONSTRAINT as it builds a successor
-    let batched = matches!(sink, Sink::Recovery(..) | Sink::Batch(..)) || index.is_some();
+    let batched =
+        matches!(sink, Sink::Recovery(..) | Sink::Batch(..)) || matches!(actions, Actions::One(_));
     let mut e = Enum {
         m,
         s: St::Full(s),
@@ -515,10 +539,18 @@ fn enumerate_actions(
             split::SplitFailure::Refused(f) => f,
             split::SplitFailure::Startup(m) => Fault::unsupported(m),
         })
-        .and_then(|actions| {
+        .and_then(|all| {
             s.iter().try_for_each(|v| m.clear_sources(v))?;
-            let selected = index.map_or(actions, |i| &actions[i..=i]);
-            for action in selected {
+            let selected = match actions {
+                Actions::All => 0..all.len(),
+                Actions::One(i) => i..i + 1,
+                Actions::From(at) => at.get()..all.len(),
+            };
+            for i in selected {
+                if let Actions::From(at) = actions {
+                    at.set(i);
+                }
+                let action = &all[i];
                 if !e.go(action.pred, &action.env, None, &action.act)? {
                     break;
                 }
@@ -605,6 +637,51 @@ pub(crate) fn enumerate_init<'p, 's, 'k>(
             extra_generated: 0,
             in_compose: false,
         }),
+    }
+}
+
+/// Whether Init may reject a candidate whose variables all have a value, or cannot be told not
+/// to without walking it: it takes a conjunct after the last variable got its value
+pub(crate) fn init_may_reject(prog: &crate::load::Program, init: &Expr) -> bool {
+    let mut bound = BTreeSet::new();
+    binds(prog, init, &mut bound, 64).is_none()
+}
+
+/// Adds the variables `e` gives a value to `bound`, or None where it may be taken with all of
+/// them bound already or is of a form that is not followed
+fn binds(
+    prog: &crate::load::Program,
+    e: &Expr,
+    bound: &mut BTreeSet<u32>,
+    depth: u32,
+) -> Option<()> {
+    let depth = depth.checked_sub(1)?;
+    if bound.len() >= prog.hir.vars.len() {
+        return None;
+    }
+    match &e.kind {
+        ExprKind::And(xs) => xs.iter().try_for_each(|x| binds(prog, x, bound, depth)),
+        ExprKind::Or(xs) => {
+            let (first, rest) = xs.split_first()?;
+            let before = bound.clone();
+            binds(prog, first, bound, depth)?;
+            rest.iter().try_for_each(|x| {
+                let mut other = before.clone();
+                binds(prog, x, &mut other, depth)?;
+                (other == *bound).then_some(())
+            })
+        }
+        ExprKind::Quant(false, _, body) | ExprKind::Label(body) => binds(prog, body, bound, depth),
+        ExprKind::Call(id, _) => binds(prog, &prog.hir.ops[*id].body, bound, depth),
+        ExprKind::Eq(lhs, _) | ExprKind::In(lhs, _) => match &lhs.kind {
+            ExprKind::Var(v) => {
+                bound.insert(v.slot());
+                Some(())
+            }
+            _ => None,
+        },
+        ExprKind::Neq(..) | ExprKind::NotIn(..) | ExprKind::Not(..) => Some(()),
+        _ => None,
     }
 }
 
@@ -1002,10 +1079,14 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             return Err(Fault::eval(message));
         }
         if value.as_bool()? {
-            self.proceed(k, act)
-        } else {
-            Ok(true)
+            return self.proceed(k, act);
         }
+        if self.walk == Walk::Init
+            && self.walk.entry(self.next, Option::is_some) == Entry::BoundInit
+        {
+            self.m.output.regenerated.reject();
+        }
+        Ok(true)
     }
 
     /// Decides the instance `x` of a `\A` where that takes a guard alone, so a quantifier over

@@ -67,7 +67,7 @@ fn verify_storage(
     want: Answer,
 ) {
     let name = tla.file_stem().unwrap().to_str().unwrap();
-    for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
+    for backend in crate::harness::active_backends(&[AUTO_COLD, "interp", "jit", "rustc"]) {
         for (i, mode) in modes(tla.parent().unwrap(), name).iter().enumerate() {
             if i > 0 && backend == "interp" {
                 continue;

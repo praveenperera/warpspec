@@ -25,6 +25,7 @@ roxmltree = "0.20"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 warpspec-abi = { path = "../crates/abi", features = ["wire"] }
+warpspec-cuda = { path = "../crates/cuda" }
 warpspec-lir = { path = "../crates/lir" }
 warpspec-ptx = { path = "../crates/ptx" }
 warpspec-pcal = { path = "../crates/pcal" }
@@ -39,3 +40,15 @@ yaml-rust2 = { version = "0.13", default-features = false }
 url = "2"
 zip = { version = "2.4", default-features = false, features = ["deflate-flate2", "flate2"] }
 strum_macros = "0.27"
+
+# Optimize xtask dependencies (syn, regex, sha2, rayon) in dev builds so check-arch,
+# check-internal-ids, kept-tests and select-audit run in seconds locally and in CI.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.ci-test]
+inherits = "test"
+opt-level = 2
+debug = "line-tables-only"
+debug-assertions = true
+overflow-checks = true

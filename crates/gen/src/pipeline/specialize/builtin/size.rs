@@ -13,6 +13,7 @@ use warpspec_value::canon::{CanonValue, Node, RankedFields};
 use super::super::env::Env;
 use super::super::sets::ranked_fields;
 use super::super::{Halt, R, Spec, St, static_int, unsupported};
+use crate::pipeline::DeclineRule;
 use crate::pipeline::analysis::SetForm;
 use crate::pipeline::core_ir::CoreVal;
 use crate::pipeline::types::DeclineReason;
@@ -184,7 +185,9 @@ impl<'a> Spec<'a> {
     fn parts(&mut self, form: SetForm<'a, Env<'a>>, st: &St) -> R<Parts> {
         self.charge(1)?;
         Ok(match form {
-            SetForm::Sourced(inner) => self.parts(*inner, st)?,
+            SetForm::Sourced(inner) | SetForm::KeptDomain { source: inner, .. } => {
+                self.parts(*inner, st)?
+            }
             SetForm::Interval(lo, hi, env) => {
                 let lo = self.bound_of(lo, &env, st)?;
                 let hi = self.bound_of(hi, &env, st)?;
@@ -235,7 +238,10 @@ impl<'a> Spec<'a> {
 }
 
 fn unknown_parts<T>() -> R<T> {
-    unsupported("the size of a set whose parts only the run knows")
+    unsupported(
+        DeclineRule::RuntimeOperand,
+        "the size of a set whose parts only the run knows",
+    )
 }
 
 fn listed(v: &CanonValue) -> Parts {

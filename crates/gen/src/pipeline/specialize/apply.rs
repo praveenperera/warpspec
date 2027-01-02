@@ -10,21 +10,30 @@
 
 #![deny(clippy::wildcard_enum_match_arm)]
 
+use crate::pipeline::DeclineRule;
 use warpspec_abi::FaultCause;
 use warpspec_sema::evaluation::FunctionTarget;
 use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind, OpDef, OpId};
+use warpspec_sema::startup::Definition;
 
 use super::env::{Bound, Callable, Env, lookup};
 use super::sets::{SetVal, TupleWidth};
 use super::value::Demand;
-use super::{Halt, MAX_UNFOLD, R, Spec, St, unsupported};
-use crate::pipeline::analysis::{LoopShape, RecursionPlan, kept_domain};
+use super::{Halt, MAX_UNFOLD, R, Spec, St, static_bool, unsupported};
+use crate::pipeline::analysis::{Held, LoopShape, RecursionPlan, kept, kept_domain};
 use crate::pipeline::core_ir::{ArenaOp, CoreBinOp, CoreExpr, CoreUnOp, CoreVal, Sort};
 use crate::pipeline::types::DeclineReason;
 
-enum TupleUse {
+pub(super) enum TupleUse {
     SingleFormal,
-    MultipleFormals,
+    /// The formals take the first parts of a longer key
+    FirstParts,
+    /// The graph of a built function has no longer key
+    WholeKey,
+    /// The formals or the graph read the key, as the function is built or not
+    Unsettled,
+    /// An update TLC keeps for a function it has not built
+    Clause,
     Binding(TupleWidth),
 }
 
@@ -35,6 +44,8 @@ pub(super) struct Constructor<'a> {
     pub env: Env<'a>,
     /// Whether TLC constructs it where it is applied, so that no earlier use built it
     pub anew: bool,
+    /// The definition startup evaluated it for, where the expression names one
+    kept: Option<OpId>,
     /// How the definition that holds it recurses
     plan: Option<RecursionPlan>,
     /// A recursive constructor stays lazy independently of its unfolding plan
@@ -47,6 +58,15 @@ impl<'a> Constructor<'a> {
             || matches!(&expr.kind, ExprKind::Local(slot)
             if matches!(lookup(env, *slot), Some((Bound::Let(def), Some(frame)))
                 if frame.evaluates_per_use() && matches!(def.body.kind, ExprKind::FuncCons(..))))
+    }
+
+    /// This where a tuple, record or name holds the function for more than one use
+    pub(super) fn shared(self) -> Self {
+        Self {
+            anew: false,
+            kept: None,
+            ..self
+        }
     }
 
     /// A lowered LET function calls its own private helper with the checked key.
@@ -107,6 +127,15 @@ impl<'a> Spec<'a> {
         self.constructor_at(f, env, None, 32)
     }
 
+    /// What TLC holds of the function of `c` at the operation `at`
+    pub(super) fn held(&self, c: &Constructor<'a>, at: Option<ExprId>) -> Held {
+        match c.kept {
+            _ if c.anew => Held::Unbuilt,
+            Some(op) => self.facts.held_functions.at(op, at),
+            None => Held::Either,
+        }
+    }
+
     fn constructor_at(
         &mut self,
         f: &'a Expr,
@@ -121,6 +150,7 @@ impl<'a> Spec<'a> {
                 body,
                 env: env.clone(),
                 anew: true,
+                kept: None,
                 plan,
                 recursive: self.facts.recursion.recursive_function(f.id()),
             });
@@ -152,8 +182,7 @@ impl<'a> Spec<'a> {
             });
         }
         if let ExprKind::Call(op, args) = &f.kind
-            && (!args.is_empty()
-                || !matches!(self.input.startup.memos.get(op.index()), Some(Some(_))))
+            && (!args.is_empty() || !kept(self.input, *op))
             && !self.facts.effects.op(*op).any()
         {
             let def = &self.input.program.ops[*op];
@@ -167,9 +196,31 @@ impl<'a> Spec<'a> {
             let c = self.constructor_at(body, &outer, plan, next)?;
             // TLC evaluates a constant once, at startup
             let anew = c.anew && (!args.is_empty() || (!def.constant && !def.startup_reads_state));
-            return Some(Constructor { anew, ..c });
+            let kept = args.is_empty().then_some(*op);
+            return Some(Constructor { anew, kept, ..c });
         }
         None
+    }
+
+    /// The domain of each bound of `c`, none where a name shares the set of the one before it
+    pub(super) fn bound_domains(
+        &mut self,
+        c: &Constructor<'a>,
+        target: FunctionTarget,
+        st: &St,
+    ) -> R<Vec<Option<SetVal<'a>>>> {
+        let mut domains = Vec::with_capacity(c.binds.len());
+        for b in c.binds {
+            if b.shares_set && !domains.is_empty() {
+                domains.push(None);
+                continue;
+            }
+            domains.push(Some(match self.kept_domains.get(&b.set.id()) {
+                Some(kept) => SetVal::Value(CoreVal::Static(kept.clone())),
+                None => self.with_target(target, |s| s.set_val(&b.set, &c.env, st))?,
+            }));
+        }
+        Ok(domains)
     }
 
     /// The entry of `c` at `args`, written in `env`: TLC's domains first, then the key, then
@@ -183,19 +234,7 @@ impl<'a> Spec<'a> {
         st: &St,
         id: Option<ExprId>,
     ) -> R<Entry<'a>> {
-        let mut domains = Vec::with_capacity(c.binds.len());
-        for b in c.binds {
-            // names bound over one set share the bound
-            if !b.shares_set || domains.is_empty() {
-                let domain = match self.kept_domains.get(&b.set.id()) {
-                    Some(kept) => SetVal::Value(CoreVal::Static(kept.clone())),
-                    None => self.with_target(target, |s| s.set_val(&b.set, &c.env, st))?,
-                };
-                domains.push(Some(domain));
-            } else {
-                domains.push(None);
-            }
-        }
+        let mut domains = self.bound_domains(&c, target, st)?;
         let key = self.key(args, env, st, id)?;
         let key = if let [arg] = args
             && (c.recursive || (c.anew && target == FunctionTarget::KeepLazy))
@@ -216,9 +255,16 @@ impl<'a> Spec<'a> {
             };
             inner = self.push_env(&inner, slots);
         } else {
+            let usage = match self.held(&c, id) {
+                Held::Unbuilt => TupleUse::FirstParts,
+                Held::Built => TupleUse::WholeKey,
+                Held::Either => TupleUse::Unsettled,
+            };
+            self.check_tuple_width(&key.value, c.binds.len(), usage, id)?;
             let mut parts = Vec::with_capacity(c.binds.len());
             for (i, domain) in domains.into_iter().enumerate() {
-                let part = self.part(&key.value, i, c.binds.len(), id)?;
+                let at = self.int(i + 1)?;
+                let part = self.apply(key.value.clone(), at, id)?;
                 last = domain.or(last);
                 let domain = last.as_ref().expect("the first bound has a domain");
                 self.in_domain(part.clone(), domain, st, id)?;
@@ -270,7 +316,12 @@ impl<'a> Spec<'a> {
                 } if params.is_empty() && binds.len() == 1 && !binds[0].tuple => {
                     self.set_val(&binds[0].set, &None, st)?
                 }
-                _ => return unsupported("a recursive function without one constant domain"),
+                _ => {
+                    return unsupported(
+                        DeclineRule::UnsupportedSyntax,
+                        "a recursive function without one constant domain",
+                    );
+                }
             },
         };
         let evaluated = self.evaluated(key, env, st, Demand::Value)?;
@@ -285,7 +336,7 @@ impl<'a> Spec<'a> {
 
     /// Only a member that converts to a tuple of the wrong width produces
     /// Java null. Nonmembers and failed tuple conversions raise ordinary errors.
-    fn check_tuple_width(
+    pub(super) fn check_tuple_width(
         &mut self,
         key: &CoreVal,
         width: usize,
@@ -307,22 +358,35 @@ impl<'a> Spec<'a> {
             CoreVal::Dynamic(_, Sort::Dynamic) => {
                 self.on_arena(ArenaOp::TupleLen, [key.clone()], id)?
             }
-            CoreVal::Dynamic(..) => return unsupported("a key of parts that is no tuple"),
+            CoreVal::Dynamic(..) => {
+                return unsupported(DeclineRule::OperandSort, "a key of parts that is no tuple");
+            }
         };
         let want = self.int(width)?;
         let extra = match usage {
-            TupleUse::MultipleFormals => {
-                Some("a lazy function applied to a tuple with extra arguments")
-            }
-            TupleUse::Binding(TupleWidth::Unsettled) => {
-                Some("a tuple of names bound to more parts, which TLC reads or refuses by its form")
-            }
-            TupleUse::SingleFormal | TupleUse::Binding(TupleWidth::Exact | TupleWidth::AtLeast) => {
-                None
-            }
+            TupleUse::Unsettled => Some((
+                self.compare(CoreBinOp::Le, len.clone(), want.clone(), id)?,
+                "a key longer than the bounds of a function that another operation may have built",
+            )),
+            TupleUse::Clause => Some((
+                self.eq(len.clone(), want.clone(), id)?,
+                "an EXCEPT at a tuple of another width than the function's bounds",
+            )),
+            TupleUse::Binding(TupleWidth::Unsettled) => Some((
+                self.compare(CoreBinOp::Le, len.clone(), want.clone(), id)?,
+                "a tuple of names bound to more parts, which TLC reads or refuses by its form",
+            )),
+            TupleUse::SingleFormal
+            | TupleUse::FirstParts
+            | TupleUse::WholeKey
+            | TupleUse::Binding(TupleWidth::Exact | TupleWidth::AtLeast) => None,
         };
-        if let Some(why) = extra {
-            let fits = self.compare(CoreBinOp::Le, len.clone(), want.clone(), id)?;
+        if let Some((fits, why)) = extra {
+            if static_bool(&fits) == Some(false)
+                && matches!(usage, TupleUse::Unsettled | TupleUse::Clause)
+            {
+                return unsupported(DeclineRule::LazyValue, why);
+            }
             self.trap_unless(
                 fits,
                 crate::pipeline::types::TrapReason::Unsupported,
@@ -331,9 +395,13 @@ impl<'a> Spec<'a> {
             )?;
         }
         let valid = match usage {
-            TupleUse::Binding(TupleWidth::AtLeast) => self.compare(CoreBinOp::Ge, len, want, id)?,
+            TupleUse::FirstParts | TupleUse::Binding(TupleWidth::AtLeast) => {
+                self.compare(CoreBinOp::Ge, len, want, id)?
+            }
             TupleUse::SingleFormal
-            | TupleUse::MultipleFormals
+            | TupleUse::WholeKey
+            | TupleUse::Unsettled
+            | TupleUse::Clause
             | TupleUse::Binding(TupleWidth::Exact | TupleWidth::Unsettled) => {
                 self.eq(len, want, id)?
             }
@@ -345,25 +413,12 @@ impl<'a> Spec<'a> {
                 "a tuple member of the wrong width makes a lazy function return Java null",
                 id,
             ),
-            TupleUse::Binding(_) | TupleUse::MultipleFormals => {
-                self.check(valid, FaultCause::EvalError, wrong.into(), id)
-            }
+            TupleUse::Binding(_)
+            | TupleUse::FirstParts
+            | TupleUse::WholeKey
+            | TupleUse::Clause
+            | TupleUse::Unsettled => self.check(valid, FaultCause::EvalError, wrong.into(), id),
         }
-    }
-
-    /// Part `i` of the key of a function of `n` bounds, TLC's error for no tuple of that many
-    pub(super) fn part(
-        &mut self,
-        key: &CoreVal,
-        i: usize,
-        n: usize,
-        id: Option<ExprId>,
-    ) -> R<CoreVal> {
-        if i == 0 {
-            self.check_tuple_width(key, n, TupleUse::MultipleFormals, id)?;
-        }
-        let at = self.int(i + 1)?;
-        self.apply(key.clone(), at, id)
     }
 
     /// The names bound `b` gives the member `x`, a tuple bound's one per part
@@ -417,7 +472,7 @@ impl<'a> Spec<'a> {
         self.recurse(plan, body, &inner, st, f)
     }
 
-    fn recursion_plan(&self, c: &Callable<'a>) -> Option<RecursionPlan> {
+    pub(super) fn recursion_plan(&self, c: &Callable<'a>) -> Option<RecursionPlan> {
         match c {
             Callable::Global(op) => self.facts.recursion.op(*op),
             Callable::Let(def, _) => self.facts.recursion.local(def),
@@ -442,6 +497,17 @@ impl<'a> Spec<'a> {
         r
     }
 
+    /// The operator most of the calls now open belong to
+    pub(super) fn most_nested(&self) -> Option<Definition> {
+        let calls = |body| self.levels.iter().filter(|l| l.body == body).count();
+        let most = self
+            .levels
+            .iter()
+            .map(|l| l.body)
+            .max_by_key(|&b| calls(b))?;
+        self.input.definitions.definition(most)
+    }
+
     /// Counts the call that enters the body `id` with the arguments in `env`
     fn enter_level(&mut self, plan: RecursionPlan, id: ExprId, env: &Env<'a>, st: &St) -> R<()> {
         let left = self.next_level(plan, id, env, st)?;
@@ -459,7 +525,7 @@ impl<'a> Spec<'a> {
     ) -> R<Option<u32>> {
         let deep = |why: &str| {
             Err(Halt::from(DeclineReason::UnboundedRecursion {
-                scc: Vec::new(),
+                operator: self.input.definitions.definition(id),
                 why: why.into(),
             }))
         };

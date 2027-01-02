@@ -86,6 +86,8 @@ pub enum AstStep {
     Child(usize),
     /// The body of the LET definition named `String`
     LetDef(String),
+    /// The name of the LET definition named `String`, where a path ends
+    LetName(String),
     /// The body of a [`Ast::Let`] expression
     LetBody,
 }
@@ -142,15 +144,28 @@ pub fn ast_path(root: &Ast, target: *const Ast) -> Option<Vec<AstStep>> {
 /// The source range of the subexpression at `path` inside definition `def_name` of parsed
 /// `module`, matching SANY's `OpApplNode.getLocation()` (outer parentheses and labels stripped)
 pub fn expr_range(module: &ast::Module, def_name: &str, path: &[AstStep]) -> Option<Range> {
-    expr_at(module, def_name, path).map(|e| e.range)
+    expr_at(module, def_name, path).map(|node| match node {
+        Node::Expr(e) => e.range,
+        Node::Name(range) => range,
+    })
 }
 
 /// How TLC names the subexpression at `path` inside definition `def_name` of the parsed `module`
 pub fn expr_text(module: &ast::Module, def_name: &str, path: &[AstStep]) -> Option<String> {
-    expr_at(module, def_name, path).map(|e| node_text(module, e))
+    expr_at(module, def_name, path).map(|node| match node {
+        Node::Expr(e) => node_text(module, e),
+        Node::Name(range) => format!("{range} of module {}", module.name.name),
+    })
 }
 
-fn expr_at<'a>(module: &'a ast::Module, def_name: &str, path: &[AstStep]) -> Option<&'a ast::Expr> {
+/// What a path of [`AstStep`]s leads to
+enum Node<'a> {
+    Expr(&'a ast::Expr),
+    /// The name of a LET definition
+    Name(Range),
+}
+
+fn expr_at<'a>(module: &'a ast::Module, def_name: &str, path: &[AstStep]) -> Option<Node<'a>> {
     walk_expr(find_def_body(module, def_name)?, path)
 }
 
@@ -205,7 +220,18 @@ fn find_def_body<'a>(module: &'a ast::Module, def_name: &str) -> Option<&'a ast:
     found
 }
 
-fn walk_op_or_expr<'a>(arg: &'a OpOrExpr, path: &[AstStep]) -> Option<&'a ast::Expr> {
+/// The definitions of `def_name` a LET holds
+fn let_defs<'a>(
+    items: &'a [LetItem],
+    def_name: &str,
+) -> impl DoubleEndedIterator<Item = &'a ast::Def> {
+    items.iter().filter_map(move |item| match item {
+        LetItem::Def(d) if name(&d.name.name) == def_name => Some(d),
+        _ => None,
+    })
+}
+
+fn walk_op_or_expr<'a>(arg: &'a OpOrExpr, path: &[AstStep]) -> Option<Node<'a>> {
     match arg {
         OpOrExpr::Expr(e) => walk_expr(e, path),
         OpOrExpr::Lambda(l) => match path {
@@ -217,26 +243,27 @@ fn walk_op_or_expr<'a>(arg: &'a OpOrExpr, path: &[AstStep]) -> Option<&'a ast::E
     }
 }
 
-fn walk_expr<'a>(mut e: &'a ast::Expr, path: &[AstStep]) -> Option<&'a ast::Expr> {
+fn walk_expr<'a>(mut e: &'a ast::Expr, path: &[AstStep]) -> Option<Node<'a>> {
     while let ExprKind::Paren(inner) = &e.kind {
         e = inner;
     }
     let Some((first, rest)) = path.split_first() else {
-        return Some(e);
+        return Some(Node::Expr(e));
     };
     match (&e.kind, first) {
         (ExprKind::Let(_, body), AstStep::LetBody) => walk_expr(body, rest),
         (ExprKind::Let(items, _), AstStep::LetDef(def_name)) => {
-            let mut found = None;
-            for item in items {
-                if let LetItem::Def(d) = item
-                    && name(&d.name.name) == *def_name
-                    && let DefKind::Op { body, .. } = &d.kind
-                {
-                    found = Some(body);
-                }
-            }
-            walk_expr(found?, rest)
+            let body = let_defs(items, def_name)
+                .rev()
+                .find_map(|d| match &d.kind {
+                    DefKind::Op { body, .. } => Some(body),
+                    _ => None,
+                })?;
+            walk_expr(body, rest)
+        }
+        (ExprKind::Let(items, _), AstStep::LetName(def_name)) => {
+            let d = let_defs(items, def_name).next_back()?;
+            rest.is_empty().then_some(Node::Name(d.name.range))
         }
         (kind, &AstStep::Child(idx)) => match kind {
             ExprKind::Name(id) => {

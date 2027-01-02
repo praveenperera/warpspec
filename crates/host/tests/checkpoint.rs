@@ -3,17 +3,21 @@
 //! end with TLC's counts and verdicts; a recovered run that fails must print the full trace
 //! from Init; and `--recover` must refuse another model's checkpoint or a damaged one
 
+#[path = "support/runner.rs"]
+mod runner;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
+use runner::warpspec_host;
 use serde_json::Value;
 
 /// A checkpoint at this depth or deeper pauses the run, as SIGINT would
 const PAUSE_AT: &str = "TLAGPU_PAUSE_AT_DEPTH";
 
 fn host(args: &[&str], pause_at: Option<u64>) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec-host"));
+    let mut cmd = warpspec_host();
     cmd.args(args).env_remove(PAUSE_AT);
     if let Some(d) = pause_at {
         cmd.env(PAUSE_AT, d.to_string());
@@ -88,8 +92,13 @@ fn run(model: &str, m: Mode, extra: &[&str], pause_at: Option<u64>) -> Output {
 /// Pauses `model` at `at` under `save`, checking the paused report and the directory, and
 /// returns the directory
 fn pause(model: &str, save: Mode, at: u64, name: &str) -> PathBuf {
+    pause_under(model, save, &[], at, name).0
+}
+
+/// [`pause`] with more `flags`, returning the paused report beside the directory
+fn pause_under(model: &str, save: Mode, flags: &[&str], at: u64, name: &str) -> (PathBuf, Value) {
     let dir = fresh(name);
-    let o = run(model, save, &["--checkpoint", s(&dir), "--checkpoint-interval", "0"], Some(at));
+    let o = run(model, save, &[flags, &["--checkpoint", s(&dir), "--checkpoint-interval", "0"]].concat(), Some(at));
     assert_eq!(o.status.code(), Some(3), "{model} {save:?} should pause: {}", stderr(&o));
     let v = json(&o);
     assert_eq!(v["status"], "paused");
@@ -98,7 +107,7 @@ fn pause(model: &str, save: Mode, at: u64, name: &str) -> PathBuf {
     assert_eq!(v["checkpoint"]["saves"].as_u64(), Some(at), "{v}");
     assert_eq!(v["checkpoint"]["depth"].as_u64(), Some(at));
     assert_eq!(listing(&dir), [format!("ckpt-{}", at - 1), "lock".into(), "manifest.json".into()], "{model} {save:?}");
-    dir
+    (dir, v)
 }
 
 /// German's protocol under SYMMETRY, in the counts the CPU gencheck gate holds it to
@@ -157,6 +166,59 @@ fn a_checkpoint_past_the_memory_budget_resumes_in_memory_and_in_files() {
         assert_eq!(v["checkpoint"]["recovered_depth"].as_u64(), Some(14), "{extra:?}");
     }
     // each run's spill directory goes when it ends
+    assert_eq!(std::fs::read_dir(&sp).unwrap().count(), 0, "files left in {}", sp.display());
+}
+
+/// The Lamport mutex of `results/tlc/lm-c6-w24.log`
+const LM: (u64, u64, u64) = (724_274, 2_729_079, 61);
+
+/// Resumes the `LM` checkpoint in `dir` under `flags`, to TLC's counts, in `mode`
+fn resume_lm(flags: &[&str], dir: &Path, mode: &str) {
+    let o = run("lm_c6", Mode::Plain, &[flags, &["--recover", s(dir)]].concat(), None);
+    assert!(o.status.success(), "{flags:?}: {}", stderr(&o));
+    let v = json(&o);
+    assert_eq!(counts(&v), LM, "{flags:?}");
+    assert_eq!(v["checkpoint"]["mode"], mode, "{flags:?}: {v}");
+}
+
+#[test]
+fn an_auto_sized_table_grows_and_resumes_at_the_size_it_holds() {
+    let (dir, v) = pause_under("lm_c6", Mode::Plain, &["--no-dense-bitmap"], 30, "auto-grow");
+    assert_eq!(v["checkpoint"]["mode"], "plain", "{v}");
+    let held = v["distinct"].as_u64().unwrap();
+    assert!(held > 4096 && held < LM.0, "{v}");
+    resume_lm(&["--no-dense-bitmap"], &dir, "plain");
+}
+
+#[test]
+fn an_auto_sized_table_checkpoints_on_past_its_spill_point() {
+    let sp = fresh("auto-spill-dir");
+    std::fs::create_dir_all(&sp).unwrap();
+    let budget = ["--no-dense-bitmap", "--auto-ram", "2M", "--auto-spill-dir", s(&sp)];
+    // the search moves to files partway through and goes on saving every level from there, and
+    // its checkpoint resumes in files under the same budget and in memory without one
+    for (name, extra, mode) in
+        [("auto-spill-same", &budget[..], "spill"), ("auto-spill-plain", &[], "plain"), ("auto-spill-fixed", &["--slots", "2097152"], "plain")]
+    {
+        let (dir, v) = pause_under("lm_c6", Mode::Plain, &budget, 40, name);
+        assert_eq!(v["checkpoint"]["mode"], "spill", "{v}");
+        assert_eq!(v["extra"]["index"]["kind"], "spill", "{v}");
+        resume_lm(extra, &dir, mode);
+    }
+    // each run's spill directory goes when it ends
+    assert_eq!(std::fs::read_dir(&sp).unwrap().count(), 0, "files left in {}", sp.display());
+}
+
+#[test]
+fn a_full_table_whose_keys_went_into_the_hot_tier_checkpoints_and_resumes() {
+    let sp = fresh("auto-hot-spill-dir");
+    std::fs::create_dir_all(&sp).unwrap();
+    // the table fills with the budget free, so its keys go into memory and each save flushes
+    // them into the saved runs
+    let flags = ["--compact", "16", "--spill", s(&sp), "--spill-ram", "1G"];
+    let (dir, v) = pause_under("lm_c6", Mode::Plain, &flags, 40, "auto-hot");
+    assert_eq!(v["checkpoint"]["mode"], "spill", "{v}");
+    resume_lm(&flags, &dir, "spill");
     assert_eq!(std::fs::read_dir(&sp).unwrap().count(), 0, "files left in {}", sp.display());
 }
 
@@ -393,7 +455,7 @@ fn an_interrupted_save_leaves_the_last_checkpoint() {
     // a run killed at any moment, mid-save included, leaves a checkpoint that resumes exactly
     for wait_ms in [40, 150, 400] {
         let dir = fresh(&format!("killed-{wait_ms}"));
-        let mut child = Command::new(env!("CARGO_BIN_EXE_warpspec-host"))
+        let mut child = warpspec_host()
             .args(["gen-cpu-bfs", "--model", "pc_r2", "--threads", "2", "--skip-liveness", "--compact", "262144", "--checkpoint", s(&dir), "--checkpoint-interval", "0"])
             .env_remove(PAUSE_AT)
             .stdout(Stdio::null())
@@ -417,7 +479,7 @@ fn an_interrupted_save_leaves_the_last_checkpoint() {
 #[test]
 fn sigterm_pauses_at_the_next_level() {
     let dir = fresh("sigterm");
-    let child = Command::new(env!("CARGO_BIN_EXE_warpspec-host"))
+    let child = warpspec_host()
         .args(["gen-cpu-bfs", "--model", "pc_r2", "--threads", "1", "--skip-liveness", "--checkpoint", s(&dir), "--checkpoint-interval", "0"])
         .env_remove(PAUSE_AT)
         .stdout(Stdio::piped())

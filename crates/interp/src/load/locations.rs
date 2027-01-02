@@ -1,7 +1,8 @@
 //! Bind source ranges while the lowered and resolved trees are both available
 
 use std::{collections::HashMap, fmt};
-use warpspec_sema::hir::{Expr, ExprId, ExprKind};
+use warpspec_sema::hir::{Expr, ExprId, ExprKind, OpDef};
+use warpspec_sema::startup::{Definition, Definitions};
 use warpspec_syntax::{
     Range,
     ast::{DefKind, Module, Unit},
@@ -50,6 +51,10 @@ pub(crate) struct Locations {
     primed: HashMap<ExprId, SpecLoc>,
     /// Where each function constructor and filter is written, by its body
     constructors: HashMap<ExprId, ConstructorSource>,
+    /// The name of each definition and where it is written, by its body
+    definitions: HashMap<ExprId, (String, Option<SpecLoc>)>,
+    /// The file name of each loaded module, by the module's name
+    files: HashMap<String, String>,
 }
 
 /// What TLC writes of a function constructor or filter it cannot list
@@ -60,7 +65,40 @@ pub(crate) struct ConstructorSource {
     pub(crate) body: String,
 }
 
+impl Definitions for Locations {
+    fn definition(&self, body: ExprId) -> Option<Definition> {
+        let (name, at) = self.definitions.get(&body)?;
+        let place = at.as_ref().and_then(|at| {
+            let file = self.files.get(&at.module)?;
+            Some(format!("{file}:{}:{}", at.begin_line, at.begin_col))
+        });
+        Some(Definition {
+            name: name.clone(),
+            place,
+        })
+    }
+}
+
 impl Locations {
+    /// No range yet, for modules written in `files`
+    pub(super) fn new(files: HashMap<String, String>) -> Self {
+        Self {
+            files,
+            ..Self::default()
+        }
+    }
+
+    /// Names the operator `op`, which `written` of `module` defines
+    pub(super) fn define(&mut self, op: &OpDef, module: Option<&Module>, written: &str) {
+        let at = module.and_then(|m| Some(SpecLoc::of(m, definition_name(m, written)?)));
+        self.name(&op.body, &op.name, at);
+    }
+
+    fn name(&mut self, body: &Expr, name: &str, at: Option<SpecLoc>) {
+        let name = name.strip_suffix(lower::FUNCTION_APP).unwrap_or(name);
+        self.definitions.insert(body.id(), (name.into(), at));
+    }
+
     /// Drops the ranges of the nodes around an initial predicate of the SPECIFICATION:
     /// `SpecProcessor.processConfigSpec` keeps the body of the definition or LET it names, so
     /// neither reaches TLC's call stack
@@ -99,6 +137,15 @@ impl Locations {
     pub(crate) fn constructor(&self, id: &ExprId) -> Option<&ConstructorSource> {
         self.constructors.get(id)
     }
+}
+
+/// Where the module writes the name of its last definition of `name`
+fn definition_name(module: &Module, name: &str) -> Option<Range> {
+    let name = name.strip_suffix(lower::FUNCTION_APP).unwrap_or(name);
+    module.units.iter().rev().find_map(|unit| match unit {
+        Unit::Def(d) if *d.name.name == *name => Some(d.name.range),
+        _ => None,
+    })
 }
 
 fn spec_loc(module: &Module, name: &str, path: &[AstStep]) -> Option<SpecLoc> {
@@ -167,7 +214,15 @@ pub(super) fn record(
             _ => AstStep::Child(i),
         });
         record(module, name, a, e, path, out);
-        path.pop();
+        if let Some(AstStep::LetDef(defined)) = path.pop() {
+            let written = defined
+                .strip_suffix(lower::FUNCTION_APP)
+                .unwrap_or(&defined);
+            path.push(AstStep::LetName(written.into()));
+            let at = spec_loc(module, name, path);
+            path.pop();
+            out.name(e, &defined, at);
+        }
     }
     // `FcnParams.toString` brackets the names of a tuple, `SetPredValue.toString` does not
     let (names, body) = match (ast, &expr.kind) {

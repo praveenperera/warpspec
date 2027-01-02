@@ -120,7 +120,7 @@ Inv == /\ IsPrefix(x,x)
         } else {
             &[AUTO_COLD, "interp", "jit", "rustc"]
         };
-        for &backend in backends {
+        for backend in crate::harness::active_backends(backends) {
             for (at, (code, report)) in check_modes(&spec, CFG, &[], backend) {
                 let context = format!("{call} on {at}: {report}");
                 assert_eq!(code, Some(75), "{context}");
@@ -144,7 +144,7 @@ Inv == /\ IsPrefix(x,x)
 }
 
 fn assert_compiled_override_stop(spec: &str) {
-    for backend in ["jit", "rustc"] {
+    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
         for (at, (code, report)) in check_modes(spec, CFG, &[], backend) {
             assert_eq!(code, Some(1), "{at}: {report}");
             assert_eq!(report["result"], "stopped", "{at}: {report}");

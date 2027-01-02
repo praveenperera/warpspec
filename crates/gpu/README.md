@@ -26,19 +26,23 @@ decisions themselves.
 | The first state of each SYMMETRY orbit or VIEW class | `crates/gpu/src/symmetry.rs` |
 | A failure kept across a retry of an ordered level | `Failures` in `crates/gpu/src/bfs/ordered.rs` |
 | Whether a stop is a capacity or a failure to replay | `LevelStop` in `crates/gpu/src/lib.rs` |
+| How any breadth-first search ended, and which counts are totals | `Ended` in `crates/gpu/src/outcome.rs` |
 | The first failing initial state, in Init's order | `resolve_init_stop` in `crates/gpu/src/lib.rs` |
 | Error bits, and which capacity outranks which | `crates/gpu/src/abi.rs`, from `warpspec-abi` |
 | Launch grids and checked buffer sizes | `crates/gpu/src/launch.rs` |
 | When the table is a dense bitmap | `crates/gpu/src/dense.rs` |
 | A candidate or frontier count past its buffer | `span_full` in `crates/gpu/src/abi.rs` |
 
-A stop that filled a buffer has no verdict, whatever failures it also met, since
-the states it lost were never checked. A search that can grow the buffer does so
-and keeps the failures it had already found.
+A stop that filled a buffer has no verdict here, whatever failures it also met,
+since the states it lost were never checked. `SearchEnd::Capacity` says whether a
+check had failed too, and the caller's ordered walk decides whether that failure
+stands. A search that can grow the buffer does so and keeps the failures it had
+already found.
 
 ## Modules
 
-- `bfs.rs`: the plain search's device trait and its outcome. `bfs/unordered.rs`
+- `outcome.rs`: how a breadth-first search ended, in every storage mode.
+- `bfs.rs`: the plain search's device trait. `bfs/unordered.rs`
   is the loop where equal keys are equal states, `bfs/ordered.rs` the loop under
   SYMMETRY or VIEW, and `bfs/run.rs` what both keep while they run.
 - `compact.rs`: bucket bounds and reports. The two searches are
