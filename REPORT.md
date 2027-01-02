@@ -134,23 +134,25 @@ Each restored process test was shown to fail with its behavior removed (six muta
 | `cargo xtask check-arch`, `check-internal-ids`, `package-check`, `scripts/ci_tests.py validate`, `scripts/test_*.py` | passed |
 | `warpspec` unit tests | 193 passed |
 | `check` | 226 tests: 219 passed at first, 3 more after I fixed my own edits to them, 4 fail (below) |
-| `removed_cpu_backend` 3, `cache_eviction` 14, `code_cache` 18, `cache_doctor` 3, `cli_surface` 44, `handles` 4, `schema` 26, `compiled_stop` 2, `action_plan_parity` 3, `backend_contract` 25, `baseline_wide_quant_lowering` 7, `compiler_growth` 2, `conform` 44, `runner_wire` 17, `rustc_package` 16, `effect_grants` 4, `dispatch_faults` 3 | passed |
+| `removed_cpu_backend` 3, `cache_eviction` 14, `code_cache` 18, `cache_doctor` 3, `cli_surface` 44, `handles` 4, `schema` 26, `compiled_stop` 2, `action_plan_parity` 3, `backend_contract` 25, `baseline_wide_quant_lowering` 7, `compiler_growth` 2, `conform` 44, `dfid` 42, `progress` 20, `tier0` 41, `tlc` 126, `trap_reasons` 4, `varying_maps` 19, `runner_wire` 23, `rustc_package` 22, `effect_grants` 4, `dispatch_faults` 3 | passed |
 | `upgrade` | 20 of 21 passed, 1 fails (below) |
 | `single_binary` | 2 passed, one of them not on every run (below) |
 | `warpspec-lir` with `diff_fuzz`, `warpspec-gen --lib`, `warpspec-reference`, and the intern, value, abi, store, tableau, trace and modules crates | passed |
-| `warpspec-gen` `finite_domains` 13, `io_replay` 6 | passed |
+| `tool_frames` | 71 of 72 passed; the one failure was a call I had not moved to the reference, fixed, rerun queued |
+| `warpspec-gen` `finite_domains` 13, `io_replay` 6, `perf_builtins` 3, `perf_cdot_mccrdt` 8, `perf_fast_symmetry` 4, `perf_small_shapes` 16, `pipeline_e2e` 18 | passed |
+| `crates/host`: clippy and 229 unit tests, as CI runs them | passed |
 | `xtask --lib` | passed but for 3 `tlc_cache` tests, which fail only because this machine sets `_JAVA_OPTIONS`; all 30 pass without it |
 
 Tests that fail here:
 - `check::a_model_value_key_on_an_initial_tuple_is_tlcs_error` and `check::random_walks_check_several_temporal_properties`: the base stops on both inputs where v0.4.0 gives TLC's answer. `666dc3ab`, already on the branch, expects the answers so that these losses show. They have nothing to do with rustc; see Open points.
 - `check::dump_dot_and_coverage_match_tlc` and `check::interned_corpus_models_check_without_a_rust_toolchain`: they need `corpus/`, which `cargo fetch-corpus` takes from other repositories. My access is limited to this one, so they are **not verified**.
 - `upgrade::release_without_a_working_binary_is_refused`: `tar` on this machine unpacks a link to `/bin/true` as a plain file, so the test never gets its link. **Not verified** here; the code it tests is unchanged, and the unit test `non_file_archive_entries_are_refused` passes.
-- `single_binary::single_binary_without_cargo_or_path_checks_all_modes`: fails about one time in six on this loaded machine, when the JIT answers a four-state model before tier 0 does. Both answers are right. I am checking that the base does the same.
+- `single_binary::single_binary_without_cargo_or_path_checks_all_modes`: failed 2 of 14 runs here and 2 of 14 runs of the unchanged base, side by side under load, when the JIT answers a four-state model before tier 0 does. Both answers are right; the test was already unstable.
 
-Running now: the remaining root suites, the 62 `soundness_audit` modules `select-audit` names, the host crate, the changed `warpspec-gen` suites and the `xtask` integration tests.
+Running now: every remaining root suite (`cross_product` included), the host crate's chaos tests, the `xtask` integration tests, then the 62 `soundness_audit` modules `select-audit` names. The rustc builds of these tests run one at a time, which is what takes the time. Nothing blocks me.
 
 ## Left
-Those results, binary size after, `cross_product`, final fmt, clippy and architecture check, last review of the diff.
+Those results, binary size after, final fmt, clippy and architecture check, last review of the diff.
 
 ## Open points
 - **Losses against v0.4.0 already in the base, for their owner:** `specs/regress/RuntimeTupleModelKey` (v0.4.0 and TLC: exit 75; base: stops, "a value whose source the interpreter does not track") and `--simulate` or `--generate` with several temporal properties (`LiveCounter` with `ReachesN InfOftenZero ZeroLeadsToN Steps`; v0.4.0: ok; base: stops, "needs TLC's joint violation report").
