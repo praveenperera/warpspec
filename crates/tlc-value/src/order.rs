@@ -16,6 +16,7 @@
 #![deny(clippy::wildcard_enum_match_arm)]
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 use std::hash::Hash;
 use std::rc::{Rc, Weak};
 
@@ -412,6 +413,12 @@ impl Order {
         }
     }
 
+    /// Whether TLC reads another value than its own for some field of the record
+    #[inline]
+    pub(crate) fn is_misread(&self) -> bool {
+        matches!(self, Order::Written(w) if w.sorted_under().is_some_and(|share| !share.apart.is_empty()))
+    }
+
     /// Notes a read of every field, which [`SharedNames::check`] refuses where a value is not
     /// its field's own
     #[inline]
@@ -444,6 +451,15 @@ impl Order {
         match self {
             Order::Written(_) => true,
             Order::Sorted | Order::Unbuilt | Order::Unsortable(_) => false,
+        }
+    }
+
+    /// Whether a normalization would change the order TLC visits the entries in
+    pub(crate) fn may_move(&self) -> bool {
+        match self {
+            Order::Written(w) => !w.normalized() && !w.slots.is_identity(),
+            Order::Unsortable(_) => true,
+            Order::Sorted | Order::Unbuilt => false,
         }
     }
 
@@ -552,9 +568,48 @@ impl OrderSlot {
 /// The normalizations nested speculative evaluations made, each scope's undone when it fails
 /// or is isolated, as the comparison that made it never happened in TLC
 #[derive(Debug, Default)]
-pub(crate) struct OrderLog(RefCell<Vec<Vec<Weak<NormFlag>>>>);
+pub struct OrderLog(RefCell<Vec<Vec<Weak<NormFlag>>>>);
+
+/// The lists an evaluation normalized, as [`OrderLog::watch`] gives them
+#[must_use = "an enclosing scope sees the normalizations only once they are kept"]
+pub struct Normalized(Vec<Weak<NormFlag>>);
+
+impl Normalized {
+    /// Puts each list back as it was built
+    pub fn undo(&self) {
+        for flag in self.0.iter().filter_map(Weak::upgrade) {
+            flag.0.set(false);
+        }
+    }
+
+    /// Whether the two normalized the same lists, of those something still holds
+    pub fn same(&self, other: &Self) -> bool {
+        let held = |log: &Self| -> BTreeSet<*const NormFlag> {
+            (log.0.iter().filter_map(Weak::upgrade))
+                .map(|flag| Rc::as_ptr(&flag))
+                .collect()
+        };
+        held(self) == held(other)
+    }
+}
 
 impl OrderLog {
+    /// Runs `evaluate` and gives what it normalized apart, which the caller either undoes or
+    /// keeps in the enclosing scope
+    pub fn watch<T>(&self, evaluate: impl FnOnce() -> T) -> (T, Normalized) {
+        self.0.borrow_mut().push(Vec::new());
+        let value = evaluate();
+        let log = self.0.borrow_mut().pop().expect("active normalization");
+        (value, Normalized(log))
+    }
+
+    /// Keeps what an evaluation normalized, which an enclosing scope may still undo
+    pub fn keep(&self, normalized: Normalized) {
+        if let Some(scope) = self.0.borrow_mut().last_mut() {
+            scope.extend(normalized.0);
+        }
+    }
+
     /// Runs `evaluate` and undoes every normalization it made
     pub(crate) fn isolated<T>(&self, evaluate: impl FnOnce() -> T) -> T {
         let Err(value) = self.try_order(|| Err::<std::convert::Infallible, T>(evaluate()));

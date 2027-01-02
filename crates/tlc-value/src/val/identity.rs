@@ -4,12 +4,15 @@
 //! `compare`
 
 use crate::list::{List, Part, mix};
+use crate::order::{Order, Reading};
 use std::cmp::Ordering;
 use std::hash::Hash;
 use std::hash::Hasher;
 use warpspec_sema::Atom;
+use warpspec_value::R;
 
 use super::Value;
+use super::budget::Budget;
 use super::items::{Items, no_values};
 use super::lazy::{Lazy, LazySet};
 
@@ -162,22 +165,25 @@ impl Value {
 }
 
 impl Value {
-    /// Whether nothing tells `self` from `other`: equal scalars, sets that list equal members
-    /// and intervals alike, or a compound value both hold. Reads no entry as TLC does, so a
-    /// record [`crate::order::SharedNames`] sorted the names of may be either
+    /// Whether nothing tells `self` from `other`: equal scalars and intervals, lists of such
+    /// entries held in one order, or a compound value both hold. Reads no entry as TLC does, so
+    /// a record [`crate::order::SharedNames`] sorted the names of may be either
     pub fn is_one_with(&self, other: &Value) -> bool {
         match (self, other) {
             (Value::Bool(a), Value::Bool(b)) => a == b,
             (Value::Int(a), Value::Int(b)) => a == b,
             (Value::Str(a), Value::Str(b)) | (Value::Model(a), Value::Model(b)) => a == b,
-            (Value::Set(a), Value::Set(b)) => {
-                Items::ptr_eq(a, b)
-                    || (a.len() == b.len()
-                        && (a.stored().iter().zip(b.stored())).all(|(x, y)| x.is_one_with(y)))
+            (Value::Set(a), Value::Set(b)) => entries_are_one(a, b, Value::is_one_with),
+            (Value::Seq(a, d), Value::Seq(b, e)) => {
+                d == e && entries_are_one(a, b, Value::is_one_with)
             }
-            (Value::Seq(a, d), Value::Seq(b, e)) => d == e && Items::ptr_eq(a, b),
-            (Value::Rec(a, f), Value::Rec(b, g)) => f == g && Items::ptr_eq(a, b),
-            (Value::Fun(a, d), Value::Fun(b, e)) => d == e && Items::ptr_eq(a, b),
+            (Value::Rec(a, f), Value::Rec(b, g)) => {
+                f == g && entries_are_one(a, b, |(k, x), (l, y)| k == l && x.is_one_with(y))
+            }
+            (Value::Fun(a, d), Value::Fun(b, e)) => {
+                d == e
+                    && entries_are_one(a, b, |(k, x), (l, y)| k.is_one_with(l) && x.is_one_with(y))
+            }
             (Value::LazyFun(a), Value::LazyFun(b)) => a == b,
             (Value::Lazy(a), Value::Lazy(b)) => {
                 LazySet::ptr_eq(a, b)
@@ -185,6 +191,55 @@ impl Value {
             }
             _ => false,
         }
+    }
+
+    /// Whether TLC reads another value than its own for this value or a part of it
+    #[inline]
+    pub fn holds_misread(&self) -> bool {
+        match self {
+            Value::Misread(_) => true,
+            Value::Set(xs) | Value::Seq(xs, _) => xs.0.holds_misread_within(),
+            Value::Rec(fs, _) => fs.0.holds_misread_within() || fs.order().is_misread(),
+            Value::Fun(kv, _) => kv.0.holds_misread_within(),
+            Value::Bool(_)
+            | Value::Int(_)
+            | Value::Str(_)
+            | Value::Model(_)
+            | Value::Lazy(_)
+            | Value::LazyFun(_) => false,
+        }
+    }
+
+    /// The value with each [`Value::Misread`] in it read as `reading` has it, every one but
+    /// those in a list a normalization has yet to sort, as it would pass the copy by
+    pub fn under(&self, reading: Reading, b: Budget<'_>) -> R<Value> {
+        if !self.holds_misread() {
+            return Ok(self.clone());
+        }
+        let under = |x: &Value| x.under(reading, b);
+        Ok(match self {
+            Value::Misread(read) => under(read.under(reading))?,
+            Value::Seq(xs, dom) if !xs.order().may_move() => {
+                let entries = b.try_collect(xs.stored().iter().map(under))?;
+                Value::Seq(xs.updated(entries, b)?, *dom)
+            }
+            // a record whose names were sorted under it stands as a normalized one does
+            Value::Rec(fs, form) if fs.order().is_misread() || !fs.order().may_move() => {
+                let fields = (fs.stored().iter().enumerate())
+                    .map(|(slot, (name, _))| Ok((name.clone(), under(&fs.field(slot))?)));
+                let order = match fs.order().is_misread() {
+                    true => Order::Sorted,
+                    false => fs.order().copied(),
+                };
+                let fields = b.entries(b.try_collect(fields)?, order)?;
+                Value::Rec(fields.noting_misread(), *form)
+            }
+            Value::Fun(kv, dom) if !kv.order().may_move() => {
+                let entries = kv.stored().iter().map(|(k, x)| Ok((k.clone(), under(x)?)));
+                Value::Fun(kv.updated(b.try_collect(entries)?, b)?, *dom)
+            }
+            pending => pending.clone(),
+        })
     }
 
     /// Whether two values are equal and built alike: the same kind, the same domain form,
@@ -246,11 +301,26 @@ impl Part for Value {
     }
 
     #[inline]
+    fn holds_part_misread(&self) -> bool {
+        self.holds_misread()
+    }
+
+    #[inline]
     fn look_into(list: &List<Self>) {
         if list.holds_misread() {
             look_at(list.iter());
         }
     }
+}
+
+/// Whether two lists are one list, or hold entries `one` tells to be one and no
+/// normalization moves those of either
+fn entries_are_one<T>(a: &Items<T>, b: &Items<T>, one: impl Fn(&T, &T) -> bool) -> bool {
+    Items::ptr_eq(a, b)
+        || (a.len() == b.len()
+            && !a.order().may_move()
+            && !b.order().may_move()
+            && (a.stored().iter().zip(b.stored())).all(|(x, y)| one(x, y)))
 }
 
 /// Notes a look into each misread value directly among `xs`
@@ -281,6 +351,11 @@ impl Part for (Atom, Value) {
         self.1.part_misread()
     }
 
+    #[inline]
+    fn holds_part_misread(&self) -> bool {
+        self.1.holds_misread()
+    }
+
     // a record alone can hold names TLC sorted without its values
     #[inline]
     fn look_into(list: &List<Self>) {
@@ -307,6 +382,11 @@ impl Part for (Value, Value) {
     #[inline]
     fn part_misread(&self) -> bool {
         self.1.part_misread()
+    }
+
+    #[inline]
+    fn holds_part_misread(&self) -> bool {
+        self.1.holds_misread()
     }
 
     #[inline]
