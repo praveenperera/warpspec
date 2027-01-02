@@ -313,7 +313,7 @@ impl<'a> Spec<'a> {
     /// enumerates distinct members, or TLC computes `e`, it enumerates normalized either way
     fn narrows_lazily(
         &mut self,
-        st: &St,
+        st: &St<'a>,
         e: &'a Expr,
         base: &'a Expr,
         class: SetClass,
@@ -324,6 +324,8 @@ impl<'a> Spec<'a> {
         }
         match class.reduces() {
             Some(false) => Ok(true),
+            // `base`'s own stream is then the order the built set has too
+            Some(true) | None if self.meets_once(st, base, env, 32)? => Ok(true),
             Some(true) | None => Err(Halt::from(DeclineReason::IdentitySensitive {
                 op: None,
                 expr: Some(e.id()),
@@ -425,6 +427,50 @@ impl<'a> Spec<'a> {
         }
     }
 
+    /// Whether a walk of `e` meets each member once and in the order the built set lists them,
+    /// so that it makes no difference whether a use has built it: a set that enumerates
+    /// distinct members, a union of parts that never overlap, or a filter of either
+    fn meets_once(&mut self, st: &St<'a>, e: &'a Expr, env: &Env<'a>, depth: usize) -> R<bool> {
+        let Some(next) = depth.checked_sub(1) else {
+            return Ok(false);
+        };
+        self.charge(1)?;
+        let Some((e, env)) = self.unwrap_set_tracked(st, e, env) else {
+            return Ok(false);
+        };
+        if self.enumerates_distinct(st, e, &env) {
+            return Ok(true);
+        }
+        match &e.kind {
+            ExprKind::SetFilter(b, _) => self.meets_once(st, &b.set, &env, next),
+            ExprKind::Builtin(BuiltinId::BigUnion, args) => match args.as_slice() {
+                [inner] => {
+                    let parts = self.separated_big_union(inner, &env, st, Some(e.id()))?;
+                    Ok(parts.is_some())
+                }
+                _ => Ok(false),
+            },
+            ExprKind::Call(_, args) if !args.is_empty() => {
+                match application(self.input, e, Entry::Value)? {
+                    Application::Operator(OperatorCall::Global(op, args)) => {
+                        self.called(&Callable::Global(op), args, &env, st, |s, body, env| {
+                            s.meets_once(st, body, env, next)
+                        })
+                    }
+                    Application::Operator(OperatorCall::Local(..))
+                    | Application::Kept(_)
+                    | Application::KeptDomain { .. }
+                    | Application::Function(..)
+                    | Application::Builtin(..)
+                    | Application::Walk
+                    | Application::Predicate
+                    | Application::Value => Ok(false),
+                }
+            }
+            _ => Ok(false),
+        }
+    }
+
     /// The constant definition a walk of `e` reaches through the wrappers
     /// [`unwrap_set`](crate::pipeline::analysis::unwrap_set) follows, where its value may enumerate repeats. TLC computes such a definition once and
     /// shares its value, and any use that converts it in place (`Cardinality`, an equality, a
@@ -433,7 +479,7 @@ impl<'a> Spec<'a> {
     /// use, so no use builds another's value
     fn shared_repeats(
         &mut self,
-        st: &St,
+        st: &St<'a>,
         e: &'a Expr,
         env: &Env<'a>,
         depth: usize,
@@ -465,7 +511,8 @@ impl<'a> Spec<'a> {
         {
             let def = &self.input.program.ops[*op];
             if def.startup == Startup::Value && !self.enumerates_distinct(st, e, env) {
-                return Ok(Some(*op));
+                let once = self.meets_once(st, &def.body, &None, next)?;
+                return Ok((!once).then_some(*op));
             }
             if def.params.is_empty() && !def.rec_fn {
                 return self.shared_repeats(st, &def.body, &None, next);
