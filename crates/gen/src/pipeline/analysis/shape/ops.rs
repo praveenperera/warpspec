@@ -514,20 +514,7 @@ impl<C: Claim> Shapes<'_, C> {
                 elem: self.join(elem, new),
                 len,
             },
-            Shape::Tuple(xs) => {
-                let span = self.span(key).unwrap_or(Span::OPEN);
-                let one = span.lo.filter(|_| span.lo == span.hi);
-                Shape::Tuple(
-                    (1i64..)
-                        .zip(xs.iter())
-                        .map(|(i, x)| match one {
-                            Some(k) if k == i => new,
-                            Some(_) => *x,
-                            None => self.join(*x, new),
-                        })
-                        .collect(),
-                )
-            }
+            Shape::Tuple(xs) => self.updated_tuple(&xs, key, new),
             Shape::Records(rows) => {
                 let at = self.known(key).and_then(text);
                 let rows = rows.iter().map(|row| {
@@ -582,7 +569,9 @@ impl<C: Claim> Shapes<'_, C> {
                         return self.join_values(&out);
                     }
                 }
-                if self.is_seq_like(f) {
+                if let Some(xs) = self.uniform_tuple(f) {
+                    self.updated_tuple(&xs, key, new)
+                } else if self.is_seq_like(f) {
                     let (elem, len) = self.run(f);
                     Shape::Seq {
                         elem: self.join(elem, new),
@@ -596,6 +585,21 @@ impl<C: Claim> Shapes<'_, C> {
             _ => Shape::Dynamic,
         };
         self.add(shape)
+    }
+
+    /// [`Self::updated`] of sequences that all have the elements `xs`
+    fn updated_tuple(&mut self, xs: &[ShapeId<C>], key: ShapeId<C>, new: ShapeId<C>) -> Shape<C> {
+        let one = self.span(key).and_then(Span::one);
+        Shape::Tuple(
+            (1i64..)
+                .zip(xs)
+                .map(|(i, x)| match one {
+                    Some(k) if k == i => new,
+                    Some(_) => *x,
+                    None => self.join(*x, new),
+                })
+                .collect(),
+        )
     }
 
     /// The same bounds size the state layout and describe values in registers

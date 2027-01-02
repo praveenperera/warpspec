@@ -288,9 +288,14 @@ fn choose(
     } = hint;
     let input = program.input();
     let tree = &input.startup.tree;
-    // a bound moved out past what the rounds made holds sequences of other lengths, and so may a
-    // successor the CONSTRAINT prunes
-    if proof != BoundProof::Settled || constrained {
+    // rounds that came to rest cover every state's lengths, even where they moved an integer's
+    // bound out to get there. Rounds cut off do not, and a successor a CONSTRAINT prunes may have
+    // another length
+    let settled = match proof {
+        BoundProof::Settled | BoundProof::Widened => true,
+        BoundProof::CutOff | BoundProof::Stated => false,
+    };
+    if !settled || constrained {
         bounds.vary_lengths();
     }
     let mut whole_sequences = false;

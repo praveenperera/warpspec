@@ -19,6 +19,11 @@ impl Span {
         }
     }
 
+    /// The one integer of the range, where it holds no other
+    pub(super) fn one(self) -> Option<i64> {
+        self.lo.filter(|_| self.lo == self.hi)
+    }
+
     /// This range within the values TLC's integers have, a side past them left open
     pub(super) fn admitted(self) -> Self {
         let kept = |x: Option<i64>| x.filter(|&x| i32::try_from(x).is_ok());
