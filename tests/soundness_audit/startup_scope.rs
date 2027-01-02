@@ -1525,3 +1525,234 @@ fn parameterized_instance_false_assumes_match_tlc() {
         }
     }
 }
+
+#[test]
+fn draws_registers_and_paths_match_tlc() {
+    let draw_fails: &[(&str, &str, &str, &str)] = &[
+        (
+            "drawtwice",
+            "---- MODULE Main ----\nEXTENDS Naturals, TLC\nCONSTANT C\nVARIABLE x\nR == RandomElement(1 .. 1000000)\nASSUME C = C\nInit == x = 0\nNext == x' = x\nInv == TRUE\n====\n",
+            "CONSTANT C <- R\n",
+            "Assumption line 6, col 8 to line 6, col 12 of module Main is false",
+        ),
+        (
+            "drawvia",
+            "---- MODULE Main ----\nEXTENDS Naturals, TLC\nCONSTANT C\nVARIABLE x\nQ == RandomElement(1 .. 1000000)\nR == Q\nASSUME C = C /\\ C = Q\nASSUME C = R\nInit == x = 0\nNext == x' = x\nInv == TRUE\n====\n",
+            "CONSTANT C <- R\n",
+            "Assumption line 8, col 8 to line 8, col 12 of module Main is false",
+        ),
+        (
+            "drawhops",
+            "---- MODULE Main ----\nEXTENDS Naturals, TLC\nCONSTANT C\nVARIABLE x\nQ == RandomElement(1 .. 1000000)\nP == Q\nR == P\nASSUME C = C /\\ C = P /\\ C = Q\nASSUME C = R\nInit == x = 0\nNext == x' = x\nInv == TRUE\n====\n",
+            "CONSTANT C <- R\n",
+            "Assumption line 9, col 8 to line 9, col 12 of module Main is false",
+        ),
+    ];
+
+    for &(name, tla, extra_cfg, want) in draw_fails {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (spec, conf) = write_spec(dir.path(), "Main", tla, &format!("{extra_cfg}{INV_CFG}"));
+        for backend in ["interp", AUTO_COLD, "jit"] {
+            let (code, v) =
+                crate::support::check(&spec, &conf, backend, &["--no-cache".to_string()]);
+            assert_eq!(code, Some(10), "{name} on {backend}: {v}");
+            assert_eq!(v["error"]["kind"], "assumption", "{name} on {backend}: {v}");
+            let msg = v["error"]["message"].as_str().expect("error message");
+            assert!(msg.contains(want), "{name} on {backend}: {msg}");
+        }
+    }
+
+    let ok_cases: &[(&str, &str, &str)] = &[
+        (
+            "drawstate",
+            "---- MODULE Main ----\nEXTENDS Naturals, TLC\nCONSTANT C\nVARIABLE x\nQ == RandomElement(1 .. 1000000)\nP == Q\nR == P\nASSUME C = C /\\ C = P /\\ C = Q\nInit == x = C\nNext == x' = C\nInv == x = Q\n====\n",
+            "CONSTANT C <- R\n",
+        ),
+        (
+            "sortreg",
+            "---- MODULE Main ----\nEXTENDS Naturals, TLC\nVARIABLE x\nCmp(a, b) == IF TLCGet(1) = 0 THEN a < b ELSE a > b\nASSUME TLCSet(1, 0) /\\ SortSeq(<<2, 1>>, Cmp) = <<1, 2>> /\\ TLCSet(1, 1) /\\ SortSeq(<<2, 1>>, Cmp) = <<2, 1>>\nInit == x = 0\nNext == x' = x\nInv == TRUE\n====\n",
+            "",
+        ),
+    ];
+    for &(name, tla, extra_cfg) in ok_cases {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (spec, conf) = write_spec(dir.path(), "Main", tla, &format!("{extra_cfg}{INV_CFG}"));
+        for backend in ["interp", AUTO_COLD, "jit"] {
+            let (code, v) =
+                crate::support::check(&spec, &conf, backend, &["--no-cache".to_string()]);
+            assert_eq!(code, Some(0), "{name} on {backend}: {v}");
+            assert_eq!(v["result"], "ok", "{name} on {backend}: {v}");
+            assert_eq!(counts(&v), (1, 2, 1), "{name} on {backend}: {v}");
+        }
+    }
+
+    #[cfg(unix)]
+    for backend in ["interp", AUTO_COLD, "jit"] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("real/sub")).unwrap();
+        std::fs::write(root.join("real/data.json"), "[3]").unwrap();
+        std::os::unix::fs::symlink(root.join("real/sub"), root.join("link")).unwrap();
+        let linked = root.join("link/../data.json").display().to_string();
+        let made = root.join("new/a.json").display().to_string();
+        let back = root.join("new/../c.csv").display().to_string();
+        let tla = format!(
+            "---- MODULE Main ----\nEXTENDS Naturals, Json, CSV\nVARIABLE x\nASSUME JsonDeserialize({linked:?}) = <<3>>\nASSUME JsonSerialize({made:?}, <<1>>) /\\ CSVWrite(\"%s\", <<1>>, {back:?})\nInit == x = 0\nNext == x' = x\nInv == TRUE\n====\n"
+        );
+        let (spec, conf) = write_spec(&root, "Main", &tla, INV_CFG);
+        let (code, v) = crate::support::check(&spec, &conf, backend, &["--no-cache".to_string()]);
+        assert_eq!(code, Some(0), "links on {backend}: {v}");
+        assert_eq!(counts(&v), (1, 2, 1), "links on {backend}: {v}");
+        assert!(root.join("new/a.json").is_file(), "a.json on {backend}");
+        assert!(root.join("c.csv").is_file(), "c.csv on {backend}");
+    }
+
+    for backend in ["interp", AUTO_COLD, "jit"] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let bin = dir.path().join("bin.json");
+        std::fs::write(&bin, [0xffu8, 0xfe]).unwrap();
+        let path = bin.display().to_string();
+        let tla = format!(
+            "---- MODULE Main ----\nEXTENDS Naturals, Json\nVARIABLE x\nASSUME JsonSerialize({path:?}, <<1>>)\nInit == x = 0\nNext == x' = x\nInv == TRUE\n====\n"
+        );
+        let (spec, conf) = write_spec(dir.path(), "Main", &tla, INV_CFG);
+        let (code, v) = crate::support::check(&spec, &conf, backend, &["--no-cache".to_string()]);
+        assert_eq!(code, Some(0), "binary overwrite on {backend}: {v}");
+        assert_eq!(counts(&v), (1, 2, 1), "binary overwrite on {backend}: {v}");
+        assert_eq!(
+            std::fs::read_to_string(&bin).unwrap(),
+            "[1]",
+            "binary overwrite content on {backend}"
+        );
+    }
+}
+
+#[test]
+fn random_subset_false_assume_matches_tlc() {
+    let tla = "---- MODULE Main ----\nEXTENDS FiniteSets, Randomization\nVARIABLE x\nASSUME Cardinality(RandomSubset(1, {1, 2})) = 0\nInit == x = 0\nNext == x' = x\nInv == TRUE\n====\n";
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (spec, conf) = write_spec(dir.path(), "Main", tla, INV_CFG);
+    for backend in ["interp", AUTO_COLD, "jit"] {
+        let (code, v) = crate::support::check(&spec, &conf, backend, &["--no-cache".to_string()]);
+        assert_eq!(code, Some(10), "random_subset assume on {backend}: {v}");
+        assert_eq!(v["error"]["kind"], "assumption", "{backend}: {v}");
+        let msg = v["error"]["message"].as_str().expect("error message");
+        assert!(
+            msg.contains("Assumption line 4, col 8 to line 4, col 47 of module Main is false"),
+            "{backend}: {msg}"
+        );
+    }
+}
+
+#[test]
+fn failed_startup_assumptions_and_preceding_writes_match_tlc() {
+    let cases = [
+        (
+            "missing_json",
+            "EXTENDS Naturals, Json\nVARIABLE x\nASSUME JsonDeserialize(\"/nonexistent/m.json\") = 1",
+        ),
+        (
+            "sortrec",
+            "EXTENDS Naturals, TLC\nVARIABLE x\nASSUME SortSeq([a |-> 1], <) = <<>>",
+        ),
+        (
+            "sortint",
+            "EXTENDS Naturals, TLC\nVARIABLE x\nASSUME SortSeq(<<2, 1>>, LAMBDA a, b: 1) = <<>>",
+        ),
+        (
+            "csvdir",
+            "EXTENDS Naturals, CSV\nVARIABLE x\nASSUME CSVWrite(\"%s\", <<1>>, \"/nonexistent/c.csv\")",
+        ),
+        (
+            "csvconv",
+            "EXTENDS Naturals, CSV\nVARIABLE x\nASSUME CSVWrite(\"%d\", <<1>>, \"c.csv\")",
+        ),
+        (
+            "csvwidth",
+            "EXTENDS Naturals, CSV\nVARIABLE x\nASSUME CSVWrite(\"%99999999999999999999s\", <<1>>, \"c.csv\")",
+        ),
+        (
+            "csvdot",
+            "EXTENDS Naturals, CSV\nVARIABLE x\nASSUME CSVWrite(\"%.s\", <<1>>, \"c.csv\")",
+        ),
+    ];
+
+    for (name, body) in cases {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let tla = format!(
+            "---- MODULE Main ----\n{body}\nInit == x = 0\nNext == x' = x\nInv == TRUE\n====\n"
+        );
+        let (spec, conf) = write_spec(dir.path(), "Main", &tla, INV_CFG);
+        for backend in ["interp", AUTO_COLD, "jit"] {
+            let (code, v) =
+                crate::support::check(&spec, &conf, backend, &["--no-cache".to_string()]);
+            assert_eq!(code, Some(10), "{name} on {backend}: {v}");
+            assert_eq!(v["error"]["kind"], "assumption", "{name} on {backend}: {v}");
+            let msg = v["error"]["message"].as_str().expect("error message");
+            assert!(
+                msg.starts_with("ASSUME at line 4, col 8 to line 4, col "),
+                "{name} on {backend}: {msg}"
+            );
+        }
+    }
+
+    for backend in ["interp", AUTO_COLD, "jit"] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let kept = dir.path().join("kept.json");
+        let kept_s = kept.display().to_string();
+        let tla = format!(
+            "---- MODULE Main ----\nEXTENDS Naturals, Json\nVARIABLE x\nASSUME JsonSerialize({kept_s:?}, <<1>>)\nASSUME FALSE\nInit == x = 0\nNext == x' = x\nInv == TRUE\n====\n"
+        );
+        let (spec, conf) = write_spec(dir.path(), "Main", &tla, INV_CFG);
+        let (code, v) = crate::support::check(&spec, &conf, backend, &["--no-cache".to_string()]);
+        assert_eq!(code, Some(10), "falseafter on {backend}: {v}");
+        assert_eq!(v["error"]["kind"], "assumption", "{backend}: {v}");
+        assert_eq!(
+            std::fs::read_to_string(&kept).unwrap(),
+            "[1]",
+            "preceding write persisted on {backend}"
+        );
+    }
+}
+
+#[test]
+fn tlcfp_eval_errors_and_unreproducible_values_match_tlc() {
+    let eval_cases = [
+        ("mixed", r#"TLCFP({1, "zeta"}) = 0"#),
+        ("nat", "TLCFP(Nat) = 0"),
+        ("seq", "TLCFP(Seq({1})) = 0"),
+    ];
+    for (name, expr) in eval_cases {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let tla = format!(
+            "---- MODULE Main ----\nEXTENDS Naturals, Sequences, TLCExt\nVARIABLE x\nASSUME {expr}\nInit == x = 0\nNext == x' = x\nInv == TRUE\n====\n"
+        );
+        let (spec, conf) = write_spec(dir.path(), "Main", &tla, INV_CFG);
+        for backend in ["interp", AUTO_COLD, "jit"] {
+            let (code, v) =
+                crate::support::check(&spec, &conf, backend, &["--no-cache".to_string()]);
+            assert_eq!(code, Some(10), "tlcfp {name} on {backend}: {v}");
+            assert_eq!(v["error"]["kind"], "assumption", "{name} on {backend}: {v}");
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let model_tla = "---- MODULE Main ----\nEXTENDS Naturals, TLCExt\nCONSTANT m\nVARIABLE x\nASSUME TLCFP({m}) = 0\nInit == x = 0\nNext == x' = x\nInv == TRUE\n====\n";
+    let (spec, conf) = write_spec(
+        dir.path(),
+        "Main",
+        model_tla,
+        &format!("CONSTANT m = m\n{INV_CFG}"),
+    );
+    for backend in ["interp", AUTO_COLD, "jit"] {
+        let (code, v) = crate::support::check(&spec, &conf, backend, &["--no-cache".to_string()]);
+        assert_eq!(code, Some(1), "tlcfp model on {backend}: {v}");
+        assert_eq!(v["result"], "stopped", "{backend}: {v}");
+        assert_eq!(v["error"]["reason"], "unsupported", "{backend}: {v}");
+        let msg = v["error"]["message"].as_str().expect("error message");
+        assert!(
+            msg.contains("fingerprinting model value m"),
+            "{backend}: {msg}"
+        );
+    }
+}

@@ -16701,3 +16701,145 @@ fn only_a_pass_without_effects_leaves_a_warm_startup_entry() {
         }
     }
 }
+
+#[test]
+fn startup_prints_and_unseeded_random_element_bypass_warm_cache() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let cfg = dir.path().join("Main.cfg");
+    std::fs::write(&cfg, "INIT Init\nNEXT Next\n").expect("write cfg");
+    let walks = [
+        "--simulate",
+        "--traces",
+        "2",
+        "--depth",
+        "4",
+        "--seed",
+        "42",
+    ];
+
+    for (name, assume, flags, want_prints, want_hit_second) in [
+        (
+            "printt",
+            r#"ASSUME PrintT("hi")"#,
+            &[][..],
+            &["\"hi\""][..],
+            true,
+        ),
+        (
+            "print2",
+            r#"ASSUME Print("a", 1) = 1"#,
+            &[],
+            &["\"a\"  1"],
+            true,
+        ),
+        (
+            "unseeded",
+            r"ASSUME RandomElement({1, 2}) \in {1, 2}",
+            &[],
+            &[],
+            true,
+        ),
+        (
+            "seeded",
+            r"ASSUME RandomElement({1, 2}) \in {1, 2}",
+            &walks,
+            &[],
+            true,
+        ),
+    ] {
+        let spec = dir.path().join(format!("{name}.tla"));
+        std::fs::write(
+            &spec,
+            format!(
+                "---- MODULE {name} ----\nEXTENDS Naturals, TLC\nVARIABLE x\n{assume}\n\
+                 Init == x = 0\nNext == x' = x\n====\n"
+            ),
+        )
+        .expect("write spec");
+        let cache = dir.path().join(format!("cache_{name}"));
+        let warm_entries = || std::fs::read_dir(cache.join("v1/warm")).map_or(0, |d| d.count());
+        let mut keys = Vec::new();
+        for pass in 0..2 {
+            let out = warpspec(&["check", spec.to_str().unwrap(), cfg.to_str().unwrap()])
+                .args(["--cpu", "--cpu-backend", "auto", "--threads", "1", "--json"])
+                .arg("--cache-dir")
+                .arg(&cache)
+                .args(flags)
+                .env("WARPSPEC_TIER0", "off")
+                .output()
+                .expect("run warpspec");
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(0), "{name} pass {pass}: {v}");
+            assert_eq!(v["result"], "ok", "{name} pass {pass}: {v}");
+            assert_eq!(printed(&v), want_prints, "{name} pass {pass}: {v}");
+            assert_eq!(warm_entries(), 0, "{name} pass {pass}: {v}");
+            let key = v["cache"]["key"].as_str().expect("cache key").to_string();
+            assert_eq!(
+                v["cache"]["hit"],
+                pass == 1 && want_hit_second,
+                "{name} pass {pass}: {v}"
+            );
+            keys.push(key);
+        }
+        assert_eq!(keys[0], keys[1], "{name}: code key");
+
+        if flags.is_empty() {
+            for backend in ["interp", harness::AUTO_COLD, "jit"] {
+                let out = run(&[
+                    "check",
+                    spec.to_str().unwrap(),
+                    cfg.to_str().unwrap(),
+                    "--cpu",
+                    "--cpu-backend",
+                    backend,
+                    "--threads",
+                    "1",
+                    "--no-cache",
+                    "--json",
+                ]);
+                let v = json(&out);
+                assert_eq!(out.status.code(), Some(0), "{name} on {backend}: {v}");
+                assert_eq!(counts(&v), (1, 2, 1), "{name} on {backend}: {v}");
+                assert_eq!(printed(&v), want_prints, "{name} on {backend}: {v}");
+            }
+        }
+    }
+
+    let draw_spec = dir.path().join("DrawInit.tla");
+    std::fs::write(
+        &draw_spec,
+        "---- MODULE DrawInit ----\nEXTENDS Naturals, TLC\nVARIABLE x\n\
+         C == RandomElement(1..1000000)\nInit == x = C\nNext == x' = x\n====\n",
+    )
+    .expect("write DrawInit");
+    let draw_cache = dir.path().join("cache_draw");
+    let mut draw_keys = Vec::new();
+    for pass in 0..2 {
+        let out = warpspec(&["check", draw_spec.to_str().unwrap(), cfg.to_str().unwrap()])
+            .args(["--cpu", "--cpu-backend", "auto", "--threads", "1", "--json"])
+            .arg("--cache-dir")
+            .arg(&draw_cache)
+            .env("WARPSPEC_TIER0", "off")
+            .output()
+            .expect("run DrawInit");
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "DrawInit pass {pass}: {v}");
+        assert_eq!(counts(&v), (1, 2, 1), "DrawInit pass {pass}: {v}");
+        assert_eq!(v["cache"]["hit"], false, "DrawInit pass {pass}: {v}");
+        assert_eq!(
+            std::fs::read_dir(draw_cache.join("v1/warm")).map_or(0, |d| d.count()),
+            0,
+            "DrawInit warm entries: {v}"
+        );
+        draw_keys.push(
+            v["cache"]["key"]
+                .as_str()
+                .expect("DrawInit cache key")
+                .to_string(),
+        );
+    }
+    assert_ne!(
+        draw_keys[0], draw_keys[1],
+        "unseeded RandomElement in Init must redraw a distinct code cache key"
+    );
+}

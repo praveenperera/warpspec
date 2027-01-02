@@ -677,3 +677,59 @@ fn warpspec_java_stages_disabled_cdot_behind_runtime_guard() {
         );
     }
 }
+
+#[test]
+fn typed_jvm_property_policy_refuses_tlc_and_jvm_keys_and_enables_native_cdot() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let refused = [
+        ("tlc2.TLC.bar", "TLC may set"),
+        ("jdk.debug", "JVM owns"),
+        ("native.encoding", "JVM owns"),
+        ("stdin.encoding", "JVM owns"),
+        ("java.vendor", "JVM owns"),
+        ("sun.java.command", "JVM owns"),
+        ("os.name", "JVM owns"),
+    ];
+    for (i, (key, reason)) in refused.into_iter().enumerate() {
+        let name = format!("Prop{i}");
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS TLC\nVARIABLE x\nInit == x = TLCGet(\"-D{key}\")\nNext == UNCHANGED x\nInv == x = \"sentinel\"\n====\n"
+        );
+        let (spec, conf) = write_spec(
+            dir.path(),
+            &name,
+            &tla,
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        );
+        for backend in ["interp", crate::harness::AUTO_COLD, "jit"] {
+            let (code, v) =
+                crate::support::check(&spec, &conf, backend, &["--no-cache".to_string()]);
+            assert_eq!(code, Some(1), "{key} on {backend}: {v}");
+            assert_eq!(v["result"], "stopped", "{key} on {backend}: {v}");
+            assert_eq!(
+                v["error"]["reason"], "unsupported",
+                "{key} on {backend}: {v}"
+            );
+            let msg = v["error"]["message"].as_str().expect("error message");
+            assert!(msg.contains(reason), "{key} on {backend}: {msg}");
+        }
+    }
+
+    let cdot_tla = "---- MODULE NativeCdot ----\nEXTENDS TLC\nVARIABLE x\nInit == x = TLCGet(\"-Dtlc2.tool.impl.Tool.cdot\")\nNext == UNCHANGED x\nInv == x = \"true\"\n====\n";
+    let (spec, conf) = write_spec(
+        dir.path(),
+        "NativeCdot",
+        cdot_tla,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    );
+    for backend in ["interp", crate::harness::AUTO_COLD, "jit"] {
+        let (code, v) = crate::support::check(&spec, &conf, backend, &["--no-cache".to_string()]);
+        assert_eq!(code, Some(0), "native cdot on {backend}: {v}");
+        assert_eq!(v["result"], "ok", "native cdot on {backend}: {v}");
+        assert_eq!(
+            crate::harness::counts(&v),
+            (1, 2, 1),
+            "native cdot on {backend}: {v}"
+        );
+    }
+}
