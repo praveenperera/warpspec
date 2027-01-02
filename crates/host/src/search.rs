@@ -199,12 +199,9 @@ pub(crate) fn run_sized<P: Spec>(
 }
 
 /// Why random walks of a model that calls TLC's runtime are left to the interpreter
-fn unwalked_effects<P: Spec>(properties: &LiveMeta) -> Option<&'static str> {
-    if properties.checks_temporal() || !properties.init.is_empty() || !properties.action.is_empty() {
-        return Some("PROPERTIES on random walks of a model that calls TLC's runtime");
-    }
-    (P::meta().init_generated != P::init().len() as u64)
-        .then_some("random walks of a model that calls TLC's runtime and prunes initial states")
+fn unwalked_effects(properties: &LiveMeta) -> Option<&'static str> {
+    (properties.checks_temporal() || !properties.init.is_empty() || !properties.action.is_empty())
+        .then_some("PROPERTIES on random walks of a model that calls TLC's runtime")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -338,7 +335,7 @@ fn begin<P: Spec>(
             return Ok(SearchExit::Simulate(SimulationExit { stats, end: WalkEnd::EmptyInit }));
         }
         if meta.runtime.is_some()
-            && let Some(why) = unwalked_effects::<P>(checked)
+            && let Some(why) = unwalked_effects(checked)
         {
             return Ok(refusal(why, Progress::Unavailable));
         }

@@ -364,3 +364,58 @@ fn a_repeated_walk_reports_its_temporal_checks() {
         assert_eq!(walked(run), interpreted, "{run}");
     }
 }
+
+/// Initial states a constraint prunes still print, and set registers, before the first
+/// behavior: TLC 2026.12.27 computes all of Init, then checks and constrains each state
+#[test]
+fn a_walk_has_the_effects_of_pruned_initial_states() {
+    let defs = "Shown == x \\in 0..3 /\\ PrintT(<<\"n\", x>>)\nSet == x' = (x + 1) % 4 /\\ TLCSet(1, x)\nKeep == x < 3\nKeepShown == PrintT(<<\"c\", x>>) /\\ x < 3\nKeepSet == TLCSet(2, x) /\\ x < 3\nFine == x < 9\nSeen == PrintT(<<\"i\", x>>)\nLow == PrintT(<<\"i\", x>>) /\\ x < 3\nAny == x \\in 0..3";
+    let next = "x' = (x + 1) % 4 /\\ PrintT(x)";
+    let each = |name: &str| (0..4).map(|x| format!("<<\"{name}\", {x}>>")).collect();
+    let (n, c, i): (Vec<String>, Vec<String>, Vec<String>) = (each("n"), each("c"), each("i"));
+    let pairs: Vec<String> = i
+        .iter()
+        .zip(&c)
+        .flat_map(|(i, c)| [i.clone(), c.clone()])
+        .collect();
+    for (init, next_name, constraint, invariant, exit, before) in [
+        ("Any", "Next", "Keep", "Fine", 0, vec![]),
+        ("Any", "Set", "Keep", "Fine", 0, vec![]),
+        ("Any", "Set", "KeepShown", "Fine", 0, c.clone()),
+        ("Any", "Set", "KeepShown", "Seen", 0, pairs),
+        ("Shown", "Next", "Keep", "Seen", 0, [&n[..], &i].concat()),
+        ("Shown", "Next", "KeepSet", "Seen", 0, [&n[..], &i].concat()),
+        ("Shown", "Next", "KeepSet", "Low", 12, [&n[..], &i].concat()),
+    ] {
+        let dir = spec("PrunedShown", next, defs, "");
+        let file = |ext: &str| dir.path().join(format!("PrunedShown.{ext}"));
+        let cfg = format!(
+            "INIT {init}\nNEXT {next_name}\nCONSTRAINT {constraint}\nINVARIANT {invariant}\nCHECK_DEADLOCK FALSE\n"
+        );
+        std::fs::write(file("cfg"), &cfg).expect("cfg");
+        for mode in ["--simulate", "--generate"] {
+            let args = [mode, "--num-traces", "4", "--depth", "3", "--seed", "1"].map(String::from);
+            let walked = |backend: &str| {
+                let (code, report) = check(&file("tla"), &file("cfg"), backend, &args);
+                assert_eq!(code, Some(exit), "{backend} {mode} {cfg}: {report}");
+                let prints = report["prints"].as_array().expect("prints").clone();
+                let init = &report["simulation"];
+                assert_eq!(init["init_generated"], 4, "{backend} {mode} {cfg}");
+                (prints, init["states_generated"].clone())
+            };
+            let interpreted = walked("interp");
+            assert!(
+                interpreted.0.len() >= before.len()
+                    && interpreted
+                        .0
+                        .iter()
+                        .zip(&before)
+                        .all(|(got, want)| got == want),
+                "{mode} {cfg}: {interpreted:?}"
+            );
+            for b in BACKENDS {
+                assert_eq!(walked(b), interpreted, "{b} {mode} {cfg}");
+            }
+        }
+    }
+}
