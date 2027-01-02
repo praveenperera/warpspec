@@ -158,6 +158,43 @@ fn a_violated_spec_that_prints_answers_under_every_option() {
     );
 }
 
+/// The state graph and the coverage of a spec the compiler declines come from the interpreter's
+/// own search, so an option on the compiled search's storage changes neither
+#[test]
+fn a_dump_of_a_spec_that_prints_is_the_same_under_every_option() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (spec, conf) = write_spec(dir.path(), "M", &chain(2), CHAIN_CFG);
+    let (file, spill) = (dir.path().join("states"), dir.path().join("spill"));
+    for dump in ["--dump-states", "--dump-dot", "--coverage"] {
+        let mut plain = None;
+        for extra in [
+            &[][..],
+            &["--spill", arg(&spill)],
+            &["--spill", arg(&spill), "--spill-ram", "0"],
+            &["--frontier", "64"],
+        ] {
+            let at = format!("{dump} {extra:?}");
+            let mut args = vec!["check", arg(&spec), arg(&conf), "--cpu", "--json", dump];
+            if dump != "--coverage" {
+                args.push(arg(&file));
+            }
+            args.extend(extra);
+            let v = json(&run(&args));
+            assert_eq!(v["cpu_backend"], "interp", "{at}: {v}");
+            let stats = ["generated", "distinct", "depth"].map(|k| v["stats"][k].as_u64());
+            assert_eq!(stats, [3, 3, 3].map(Some), "{at}: {v}");
+            assert_eq!(v["prints"].as_array().map(Vec::len), Some(6), "{at}: {v}");
+            let wrote = match dump {
+                "--coverage" => v["coverage"].to_string(),
+                _ => std::fs::read_to_string(&file).expect("the dump"),
+            };
+            assert!(wrote.len() > 20, "{at}: {wrote}");
+            assert_eq!(*plain.get_or_insert_with(|| wrote.clone()), wrote, "{at}");
+            let _ = std::fs::remove_file(&file);
+        }
+    }
+}
+
 /// Each step writes a register and reads it back on the worker that wrote it, so TLC prints the
 /// same values with one worker and with four. A compact set that dropped or repeated a state
 /// would drop or repeat its print
