@@ -1319,7 +1319,7 @@ pub fn parse_warpspec(json: &str, code: Option<i32>, backend: CpuBackend) -> Run
 }
 
 fn parse_native_mode(raw: &Value, code: Option<i32>, mode: WsMode) -> Run {
-    let mut run = parse_report_value(raw, code, mode.backend());
+    let mut run = parse_report_as(raw, code, mode.backend(), matches!(mode, WsMode::Exact(_)));
     let expected = if matches!(mode, WsMode::Dfid(_)) {
         "dfid"
     } else {
@@ -1345,12 +1345,16 @@ fn parse_native_mode(raw: &Value, code: Option<i32>, mode: WsMode) -> Run {
 }
 
 fn parse_report_value(raw: &Value, code: Option<i32>, backend: CpuBackend) -> Run {
+    parse_report_as(raw, code, backend, false)
+}
+
+fn parse_report_as(raw: &Value, code: Option<i32>, backend: CpuBackend, exact: bool) -> Run {
     let mut report = match Report::deserialize(raw) {
         Ok(r) => r,
         Err(e) => return Run::new(Outcome::Fault, format!("no JSON report: {e}")),
     };
     let cache = report.cache.take();
-    let mut run = native_result(raw, report, code, backend);
+    let mut run = native_result(raw, report, code, backend, exact);
     run.exit = code;
     if let Some(cache) = cache {
         use super::diff::CacheState;
@@ -1364,7 +1368,13 @@ fn parse_report_value(raw: &Value, code: Option<i32>, backend: CpuBackend) -> Ru
     run
 }
 
-fn native_result(raw: &Value, report: Report, code: Option<i32>, backend: CpuBackend) -> Run {
+fn native_result(
+    raw: &Value,
+    report: Report,
+    code: Option<i32>,
+    backend: CpuBackend,
+    exact: bool,
+) -> Run {
     if code != Some(report.exit_code) {
         return Run::new(
             Outcome::Fault,
@@ -1458,9 +1468,16 @@ fn native_result(raw: &Value, report: Report, code: Option<i32>, backend: CpuBac
         && report.cpu_backend.as_deref() == Some("interp")
         && raw["runner"].is_null()
         && raw["compiled_bfs"].is_null();
+    // the interpreter checks the initial states alone where the compiler declined
+    let initial_only = exact
+        && report.result == "violation"
+        && report.cpu_backend.is_none()
+        && raw["runner"].is_null()
+        && evidence.trace_len() == 1;
     if report.result != "stopped"
         && !unbuilt_error
         && !init_probe
+        && !initial_only
         && !match backend {
             CpuBackend::Auto => matches!(report.cpu_backend.as_deref(), Some("interp" | "jit")),
             _ => report.cpu_backend.as_deref() == Some(backend.name()),

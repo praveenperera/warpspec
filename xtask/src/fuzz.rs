@@ -12,6 +12,7 @@ pub mod diff;
 pub mod matrix;
 pub mod minimize;
 pub mod oracle;
+pub mod promoted;
 pub mod setup;
 pub mod soundness_oracles;
 pub mod spec;
@@ -57,6 +58,8 @@ pub enum FuzzCommand {
     DiffPlan(diff::shards::PlanArgs),
     /// Combine the ranges' specs.tsv files, and fail unless they hold exactly the campaign's cases
     DiffCases(diff::shards::CasesArgs),
+    /// Compare five uncached engines with TLC on sets and functions TLC keeps unbuilt
+    Promoted(promoted::PromotedArgs),
     /// Shrink a module and cfg on which a `fuzz diff` check fails, keeping that failure
     Minimize(diff::MinimizeArgs),
     /// Emit a deterministic sharded GitHub Actions matrix plan JSON for stock FuzzTLA
@@ -321,6 +324,11 @@ pub fn run(root_override: Option<&Path>, command: FuzzCommand) -> Result<std::pr
         FuzzCommand::Setup(t) => setup::setup(&t.dir()?)?,
         FuzzCommand::Diff(a) => {
             if !diff::diff(&checkout()?, &a)? {
+                return Ok(std::process::ExitCode::FAILURE);
+            }
+        }
+        FuzzCommand::Promoted(a) => {
+            if !promoted::run(&checkout()?, &a)? {
                 return Ok(std::process::ExitCode::FAILURE);
             }
         }

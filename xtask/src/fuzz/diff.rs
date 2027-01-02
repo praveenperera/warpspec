@@ -790,6 +790,11 @@ fn unanswered(why: Unanswered, run: &Run) -> CheckResult {
     }
 }
 
+#[cfg(test)]
+pub(super) fn compare_exact(check: Check, reference: &Run, ws: &Run) -> CheckResult {
+    compare(check, &Rules::for_check(check), reference, ws)
+}
+
 /// Compares a reference run with a warpspec run under `rules`
 fn compare(check: Check, rules: &Rules, reference: &Run, ws: &Run) -> CheckResult {
     let mismatch = |field, r: String, w: String| {
