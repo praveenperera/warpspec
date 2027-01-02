@@ -16,8 +16,8 @@ use crate::pipeline::analysis::{
     Application, FuncKind, LazyForm, OperatorCall, SetClass, ShapeFrames, application,
     private_union,
 };
-use crate::pipeline::core_ir::{Collect, CoreVal, Domain};
-use crate::pipeline::types::DeclineReason;
+use crate::pipeline::core_ir::{Collect, CoreVal, Domain, FaultSite, SiteCause};
+use crate::pipeline::types::{DeclineReason, Sort, TrapReason};
 
 /// Most members a register has room for of a set no stored form bounds
 pub(super) const UNSIZED_ROOM: u32 = 64;
@@ -269,15 +269,29 @@ impl<'a> Spec<'a> {
                 Err(h @ (Halt::Fails(_) | Halt::Halted(_))) => Err(h),
             };
         }
-        match self.attempt(|s| s.whole_stream(e, env, st)) {
+        let first = self.b.sites().len();
+        let mut listed = false;
+        let whole = self.attempt(|s| {
+            let stream = s.whole_stream(e, env, st)?;
+            // a test that may fail does so only once the walk reaches its member, and a set held in
+            // the arena would be built again for each successor
+            if s.b.sites()[first..].iter().any(stops_for_order) || held_whole(&stream) {
+                listed = true;
+                return Err(LazyDecline::RuntimeTest.at(e.id()));
+            }
+            Ok(stream)
+        });
+        match whole {
             // Init knows what each test gives, so only one that fails leaves its members unlisted
             Err(Halt::Decline(whole))
-                if st.mode == super::super::Mode::Init && !loses_order(&whole) =>
+                if !listed && st.mode == super::super::Mode::Init && !loses_order(&whole) =>
             {
                 Err(Halt::Decline(whole))
             }
             Err(Halt::Decline(whole)) => match self.attempt(|s| parts(s).map(tested)) {
                 Ok(stream) => Ok(stream),
+                // a set listed whole still answers where no test fails
+                Err(Halt::Decline(_)) if listed => self.whole_stream(e, env, st),
                 Err(Halt::Decline(_)) => Err(Halt::Decline(whole)),
                 Err(h @ (Halt::Fails(_) | Halt::Halted(_))) => Err(h),
             },
@@ -693,6 +707,19 @@ impl<'a> Spec<'a> {
 /// The members of `base` that pass `test`, tested as each is reached
 fn tested<'a>((base, test): (Stream<'a>, MemberTest<'a>)) -> Stream<'a> {
     Stream::Tested(Box::new(base), test)
+}
+
+/// Whether `stream` walks a set the run first builds in the arena
+fn held_whole(stream: &Stream<'_>) -> bool {
+    matches!(
+        stream,
+        Stream::Walked(Domain::Set(CoreVal::Dynamic(_, Sort::Dynamic)))
+    )
+}
+
+/// Whether `site` stops the run because TLC may meet another member first
+fn stops_for_order(site: &FaultSite) -> bool {
+    matches!(site.cause, SiteCause::Trap { reason, .. } if reason == TrapReason::SetOrder)
 }
 
 /// Whether `whole` declines because TLC may raise another member's error first
