@@ -1,5 +1,8 @@
 WORKING
 
+A fresh review found four wrong answers in the pushed change (key sort of a nested unbuilt function, a right operand that cannot be sorted, a forced function's sort error, and a function returned by `{} \cup f`). Being fixed; do not merge yet.
+
+
 Branch `cloud/init-error-totals`, based on `7e32ce302`.
 
 # What changed
@@ -81,5 +84,3 @@ Cases that only the forced JIT refuses, each for a rule of its own (values TLC c
 
 **Fuzzing:** 48 `init-order` cases with the new function errors, four modes: 187 comparisons matched, 0 mismatched, 5 unsupported.
 
-
-The checks section follows when the suites end.
