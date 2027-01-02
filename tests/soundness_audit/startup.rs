@@ -12,7 +12,8 @@ use crate::evaluation_order::{self as audit, Decline as Stop};
 use crate::gen_error_class::{Answer, Decline, EVERY_BACKEND, forced};
 use crate::harness::{counts, json, run};
 use crate::support::{
-    BACKENDS, Verdict, arg, assert_verdict, assert_verdicts, check_modes, write_spec,
+    BACKENDS, Tlc, Verdict, arg, assert_report, assert_verdict, assert_verdicts, check_every_run,
+    check_modes, write_spec,
 };
 
 /// The exit code and report of checking module `M` with `tla` and `cfg` beside `helper`
@@ -808,25 +809,25 @@ fn a_prime_in_init_fails_where_tlc_reaches_it() {
 fn init_control_distinguishes_level_zero_from_the_initial_state() {
     use InitResult::{Pass, ViolatesAt};
 
-    let prime = "unsupported feature: a primed expression outside an action";
+    let level = "unsupported effect: the named TLC register \"level\"";
     let compose = EFFECTFUL_COMPOSITION;
     let enabled = "unsupported feature: an ENABLED outside a predicate over a stored state";
     for (init, want, decline) in [
         (
             r#"x = 0 \/ (x = 1 /\ (TLCGet("level") = 0)')"#,
             ViolatesAt("1", 2),
-            prime,
+            level,
         ),
         (
             r#"x = 0 \/ (x = 1 /\ (TLCGet("level") = 1)')"#,
             Pass(&[]),
-            prime,
+            level,
         ),
-        (r#"(TLCGet("level") = 0)' /\ x = 0"#, Pass(&[]), prime),
+        (r#"(TLCGet("level") = 0)' /\ x = 0"#, Pass(&[]), level),
         (
             r#"x = 0 /\ UNCHANGED (IF TLCGet("level") = 0 THEN 0 ELSE 1)"#,
             Pass(&[]),
-            prime,
+            level,
         ),
         (
             r#"x = 0 \/ (x = 1 /\ ((TLCGet("level") = 1 /\ x' = 2) \cdot (TLCGet("level") = 0 /\ x = 2)))"#,
@@ -847,7 +848,7 @@ fn init_control_distinguishes_level_zero_from_the_initial_state() {
         (
             r#"x = 0 \/ (x = 1 /\ (ENABLED (TLCGet("level") = 1 /\ x' = 2))')"#,
             ViolatesAt("1", 2),
-            prime,
+            enabled,
         ),
         // splitting the initial choice across workers must preserve level 1
         (
@@ -1258,12 +1259,6 @@ fn init_evaluates_action_operators_as_guards() {
             "unsupported feature: no state the search generates gives variable x a value",
         ),
         (
-            "x",
-            r"x = 0 /\ <<TRUE>>_<<>>",
-            Empty,
-            "unsupported feature: a primed expression outside an action",
-        ),
-        (
             "x, y",
             r"x = 0 /\ <<y = 1>>_<<>> /\ y = 1",
             undefined,
@@ -1284,6 +1279,21 @@ Next == UNCHANGED x
 ====";
     let decline = "unsupported feature: no state the search generates gives variable x a value";
     check_init_modes(compose, cfg, Pass(&[]), decline, decline);
+}
+
+/// `<<TRUE>>_<<>>` asks for a step that changes `<<>>`, which none does
+#[test]
+fn an_action_step_in_init_that_changes_nothing_gives_no_state() {
+    let tla = r"---- MODULE M ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0 /\ <<TRUE>>_<<>>
+Next == UNCHANGED x
+====
+";
+    for (run, code, report) in check_every_run(tla, "INIT Init\nNEXT Next\n", &[], &[]) {
+        assert_report(&format!("{run:?}"), code, report, &Tlc::Passed((0, 0, 0)));
+    }
 }
 
 /// A value read under ENABLED keeps Enabled when primed. The witness

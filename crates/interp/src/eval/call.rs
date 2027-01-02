@@ -253,8 +253,20 @@ impl<'p> Machine<'p> {
                 }
                 let key = self.function_key(args, env, cx)?;
                 if let Value::LazyFun(id) = fv {
+                    let graph = self.lazy.funs.borrow()[id.0 as usize].graph().cloned();
                     return self
                         .lazy_fun_apply(id, &key, cx.control)
+                        .inspect_err(|fault| {
+                            if let Some(graph) = &graph
+                                && self.in_diagnostic()
+                            {
+                                let built = self.operand(f, &fv, env, cx);
+                                let source = self.lookup_source(&built, graph, &key.value);
+                                let of_key = key.built.as_deref().cloned();
+                                let of_key = of_key.unwrap_or(Provenance::UNKNOWN);
+                                self.raised_on(source, &[Shown::new(&key.value, of_key)], fault);
+                            }
+                        })
                         .map(|v| Callable::Val(v, ValueSource::Unknown));
                 }
                 let Key { value: k, built } = key;

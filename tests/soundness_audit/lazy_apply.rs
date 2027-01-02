@@ -534,13 +534,9 @@ fn applying_a_function_first_can_leave_it_unbuilt() {
     let name = "SharedMulti";
     let inv = r"LET f == [i \in {1}, j \in {2} |-> x] IN f[1,2] = x /\ [f EXCEPT ![m] = 0] = f";
     let tla = shared_model(name, "", "x = 0", "x' = 1", inv);
-    let key = "EXCEPT at the key m, no tuple as long as its keys";
-    Refusals {
-        interp: Decline::Runner(key),
-        cold: Decline::Runner(key),
-        compiled: UNBUILT,
-    }
-    .check(dir.path(), name, &tla, SHARED_CFG);
+    let trace = [json!({"x":"0"})];
+    let error = Answer::invariant_error(75, "Inv", (1, 1, 1), &trace);
+    check_conversion(dir.path(), name, &tla, SHARED_CFG, UNBUILT, error);
 
     let name = "TooLong";
     let inv = r"[a \in {1}, b \in {2} |-> x][1,2,3] = x";
@@ -3593,7 +3589,6 @@ Next == UNCHANGED x
     }
 
     // a stored or nested constructor must keep all the action's alternatives
-    let action = Decline::Runner("an action through a stored unbuilt function");
     let stored_unbuilt_cases = [
         (
             "NestedUnbuilt",
@@ -3606,13 +3601,8 @@ Next == G[1][{}] /\ y' = y
 ====
 ",
             "INIT Init\nNEXT Next\n",
-            Refusals {
-                interp: action,
-                cold: Decline::Generation(
-                    "an action through a stored unbuilt function. Compilation stopped because startup kept a lazy function or filter",
-                ),
-                compiled: OPAQUE,
-            },
+            OPAQUE,
+            (1, 3, 1),
         ),
         (
             "StoredUnbuilt",
@@ -3625,15 +3615,12 @@ Next == x = 0 /\ F[{1}] /\ x' = 1
 ====
 ",
             "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
-            Refusals {
-                interp: action,
-                cold: action,
-                compiled: Decline::SetOrder,
-            },
+            Decline::SetOrder,
+            (2, 3, 2),
         ),
     ];
-    for (name, tla, cfg, why) in stored_unbuilt_cases {
-        why.check(dir.path(), name, tla, cfg);
+    for (name, tla, cfg, why, totals) in stored_unbuilt_cases {
+        check_conversion(dir.path(), name, tla, cfg, why, Answer::passed(totals));
     }
 }
 

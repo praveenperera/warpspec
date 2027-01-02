@@ -13,7 +13,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-use crate::evaluation_order::{Decline, assert_declined, forces_compiled};
+use crate::evaluation_order::forces_compiled;
 use crate::harness::{counts, json, run};
 use crate::support::{BACKENDS, arg, write_spec};
 

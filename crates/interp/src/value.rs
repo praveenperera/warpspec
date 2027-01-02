@@ -183,16 +183,12 @@ pub(crate) fn changes_when_read_back(v: &Value) -> bool {
         }
 }
 
-/// Whether `v` holds a filter TLC has not listed, which it tests by its predicate until then
-pub(crate) fn holds_unlisted_filter(v: &Value) -> bool {
+/// Whether `v` holds a filter kept as its predicate, as listing it may fail or have effects
+pub(crate) fn holds_filter_closure(v: &Value) -> bool {
     let mut found = false;
     if v.has_model() {
         visit_lazy_values(v, &mut |l| {
-            found |= match &**l {
-                Lazy::Filter(_) | Lazy::FailedFilter(..) => true,
-                Lazy::Unreduced(_, _, Origin::Filter(_, listed)) => !listed.known(),
-                _ => false,
-            };
+            found |= matches!(&**l, Lazy::Filter(_) | Lazy::FailedFilter(..));
         });
     }
     found

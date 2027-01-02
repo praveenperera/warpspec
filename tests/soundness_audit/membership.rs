@@ -1440,19 +1440,20 @@ fn except_observes_the_selected_domain() {
     check_every_mode(dir.path(), case.name, &tla, &cfg, |at, code, v| {
         audit::assert_answer(at, code, v, &audit::Answer::passed((2, 3, 2)))
     });
-    declined_step(
-        dir.path(),
-        Step {
-            f: Some(("<<>>", "f")),
-            ..Step::new(
-                "ExceptStateEmpty",
-                r"DOMAIN [f EXCEPT ![m] = 3] = {}",
-                Tlc::Errs,
-            )
-        },
-        MIXED,
-        &[json!({"f":"<<>>","v":"0"}), json!({"f":"<<>>","v":"1"})],
-    );
+    let case = Step {
+        f: Some(("<<>>", "f")),
+        ..Step::new(
+            "ExceptStateEmpty",
+            r"DOMAIN [f EXCEPT ![m] = 3] = {}",
+            Tlc::Errs,
+        )
+    };
+    let (tla, cfg) = case.spec();
+    let trace = [json!({"f":"<<>>","v":"0"}), json!({"f":"<<>>","v":"1"})];
+    let error = audit::Answer::invariant_error(76, "Inv", (2, 2, 2), &trace);
+    check_every_mode(dir.path(), case.name, &tla, &cfg, |at, code, v| {
+        audit::assert_answer(at, code, v, &error)
+    });
 }
 
 #[test]

@@ -190,3 +190,62 @@ Next == x < 3 /\ x' = x + 1 /\ UNCHANGED f
         }
     }
 }
+
+/// An error certain on the first initial state, out of a value that leaves open whether TLC's
+/// second pass built it. Every engine that answers reports the error with no totals, not its
+/// own count or 0
+#[test]
+fn an_error_whose_later_states_are_undecided_has_no_totals() {
+    for (s, view, held, generated) in [
+        ("<<1>>", "UNION {1, s}", json!([1]), 2),
+        ("<<1>>", "{s, {1, s}}", json!([1]), 2),
+        (
+            "{1}",
+            r"\E S \in {{s}, {s, <<2>>}} : 1 \in S",
+            json!([1]),
+            1,
+        ),
+    ] {
+        let tla = format!(
+            r"---- MODULE M ----
+EXTENDS Integers
+CONSTANTS A, B
+VARIABLES k, s
+Init == k \in {{A, B}} /\ s = {s}
+Next == UNCHANGED <<k, s>>
+Shown == <<k, {view}>>
+====
+"
+        );
+        let cfg = "INIT Init\nNEXT Next\nVIEW Shown\nCHECK_DEADLOCK FALSE\n\
+                   CONSTANTS A = A B = B\n";
+        for (run, code, report) in check_every_run(&tla, cfg, &[], &[]) {
+            let at = format!("{view} on {run:?}, where TLC generates {generated}");
+            let compiled = match run {
+                Run::Interp | Run::AutoCold | Run::AutoWarm => false,
+                Run::Jit | Run::JitCompact | Run::JitSpill | Run::Rustc => true,
+            };
+            assert_eq!(code, Some(if compiled { 1 } else { 75 }), "{at}: {report}");
+            let result = if compiled { "stopped" } else { "error" };
+            assert_eq!(report["result"], result, "{at}: {report}");
+            for totals in ["stats", "stopped_bfs", "compiled_bfs"] {
+                assert!(report[totals].is_null(), "{totals} on {at}: {report}");
+            }
+            if compiled {
+                assert!(report["trace"].is_null(), "{at}: {report}");
+                continue;
+            }
+            assert_eq!(report["error"]["kind"], "init_evaluation", "{at}: {report}");
+            assert_eq!(report["trace"].as_array().map(Vec::len), Some(1), "{at}");
+            assert_eq!(
+                report["trace"][0]["vars"],
+                json!({"k": "A", "s": held}),
+                "{at}"
+            );
+            let notes = report["notes"].as_array().expect("notes");
+            let said = (notes.iter().filter_map(|note| note.as_str()))
+                .any(|note| note.starts_with("State counts are unknown."));
+            assert!(said, "{at}: {report}");
+        }
+    }
+}

@@ -3824,13 +3824,14 @@ fn stored_function(rng: &mut Rng, case: u64) -> TextSpec {
         ),
         2 | 10 => ("", r"{} \in DOMAIN f", "stored_domain"),
         3 => ("VIEW ViewKey\n", "n # 1", "continued_function"),
-        4 | 12 => ("", "n # 1", "stored_witness"),
+        4 => ("", "n # 1", "stored_witness"),
         5 => (
             "ACTION_CONSTRAINT Step\n",
             r"[f EXCEPT ![m] = 5] = f",
             "pruned_action_function",
         ),
         6 | 14 => ("", r"f[{}] <= n /\ {} \in DOMAIN f", "stored_lookup_domain"),
+        12 => return stored_page(rng),
         7 => (
             "VIEW ViewKey\nCONSTRAINT Keep\n",
             "n < 1",
@@ -3860,6 +3861,40 @@ Inv == {observation}
         module: wrap("", &body),
         cfg: cfg(&["m = m".into()], &["Inv".into()], extra, false),
         features: BTreeSet::from([feature]),
+    }
+}
+
+/// TLC lists a stored lazy set once its queue has written the page holding it, which the state
+/// past the page's last makes it do. A test that fails on the lazy set can pass on the listed one
+fn stored_page(rng: &mut Rng) -> TextSpec {
+    const PAGE: i64 = 8192;
+    let queued = PAGE + rng.range(-1, 2);
+    let key = rng.range(1, 1000);
+    let set = match rng.below(7) {
+        0 => format!(r"(SUBSET {{{key}}}) \cup {{{{0}}}}"),
+        1 => format!(r"(SUBSET {{{key}}}) \ {{{{0}}}}"),
+        2 => format!("UNION {{SUBSET {{{key}}}}}"),
+        3 => format!(r"{{e \in SUBSET {{{key}}} : TRUE}}"),
+        4 => format!("[{{{key}}} -> {{{key}}}]"),
+        _ => format!("SUBSET {{{key}}}"),
+    };
+    let (stored, read) = match rng.below(3) {
+        0 => (format!("<<{set}>>"), "f[1]"),
+        1 => (format!("[a |-> {set}]"), "f.a"),
+        _ => (set, "f"),
+    };
+    let tested = *rng.pick(&[r#"{"a", "b"}"#, r#"[i \in {1} |-> "a"]"#, "{}"]);
+    let body = format!(
+        r"VARIABLES f, n
+Init == n \in 1..{queued} /\ f = {stored}
+Next == n = 1 /\ ({tested} \in {read} \/ TRUE) /\ n' = 0 /\ f' = f
+Inv == n < 1000000
+"
+    );
+    TextSpec {
+        module: wrap("", &body),
+        cfg: cfg(&[], &["Inv".into()], "", false),
+        features: BTreeSet::from(["stored_page"]),
     }
 }
 
@@ -7238,6 +7273,7 @@ mod tests {
                     "stored_domain",
                     "stored_lookup",
                     "stored_witness",
+                    "stored_page",
                     "stored_lookup_domain",
                     "pruned_lookup",
                     "pruned_action_lookup",

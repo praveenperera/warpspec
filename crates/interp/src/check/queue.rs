@@ -107,10 +107,10 @@ impl<'p, E: Evidence> Search<'_, 'p, E> {
             self.written(before)?;
             for &id in &self.queue.as_ref().expect("the queue just read").writing {
                 for v in self.nodes[id as usize].state.iter() {
-                    if value::holds_unlisted_filter(v) {
+                    if value::holds_filter_closure(v) {
                         return Err(Fault::unsupported(
-                            "a stored filter VIEW omits, which TLC lists on a thread of its own \
-                             as its state queue writes it to disk",
+                            "a stored filter VIEW omits whose listing may fail or have effects, \
+                             which TLC lists as its state queue writes it to disk",
                         ));
                     }
                     for function in value::lazy_functions(v) {
@@ -125,17 +125,19 @@ impl<'p, E: Evidence> Search<'_, 'p, E> {
     /// Takes the next state to expand, node `id`, from the queue, which holds from now on what
     /// TLC read back
     pub(super) fn dequeued(&mut self, id: u32) -> R<()> {
-        let Some((written, taken)) = self.queue.as_mut().map(StateQueue::take) else {
+        let Some(queue) = &mut self.queue else {
             return Ok(());
         };
+        let (written, taken) = queue.take();
+        let changes = queue.can_change_states();
         if let Written::Done(page) = written
             && self.prog.plan.view.is_some()
         {
             self.written(page)?;
         }
         match taken {
-            Taken::Queued => Ok(()),
-            Taken::ReadBack => self.read_back(id),
+            Taken::ReadBack if changes => self.read_back(id),
+            Taken::ReadBack | Taken::Queued => Ok(()),
         }
     }
 

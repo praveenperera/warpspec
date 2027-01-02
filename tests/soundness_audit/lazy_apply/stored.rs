@@ -191,7 +191,7 @@ Init == x = 0 /\ y = 0
 Next == y = 0 /\ y' = 1 /\ x' = F([i \in 1..2 |-> 0])"#,
         "",
         &[],
-        Refuse,
+        Interpreted(holds(2, 2, 2)),
     );
     exercise(
         r#"VARIABLES x, y
@@ -244,7 +244,7 @@ Init == x = 0 /\ y = 0
 Next == y = 0 /\ y' = 1 /\ x' = LET f == [i \in 1..2 |-> [j \in 1..2 |-> 0]] IN IF f[1][1] = 0 THEN [f EXCEPT ![1][m] = 3] ELSE f"#,
         "",
         &[],
-        Refuse,
+        Interpreted(holds(2, 2, 2)),
     );
     exercise(
         r#"VARIABLES x, y
@@ -252,7 +252,7 @@ Init == x = 0 /\ y = 0
 Next == y = 0 /\ y' = 1 /\ x' = LET f == [i \in 1..2 |-> 0] IN <<IF f[1] = 0 THEN f ELSE f, [f EXCEPT ![m] = 1]>>"#,
         "",
         &[],
-        Refuse,
+        Interpreted(holds(2, 2, 2)),
     );
     exercise(
         r#"VARIABLES x, y
@@ -469,7 +469,7 @@ Next == y < 3 /\ y' = y + 1 /\ x' = [x EXCEPT ![m] = 1]
 Inv == y < 2"#,
         "VIEW W\nINVARIANT Inv",
         &[],
-        Refuse,
+        Interpreted(Search(255, (2, 1, 1), path(&[ZERO]))),
     );
     exercise(
         r#"VARIABLES x, y
@@ -693,7 +693,7 @@ Init == y = 0 /\ x = [s \in SUBSET {1} |-> 0]
 Next == y < 2 /\ y' = y + 1 /\ x' = [s \in SUBSET {1} |-> y] /\ [x EXCEPT ![m] = 5] = x"#,
         "VIEW W",
         &[],
-        Refuse,
+        Interpreted(Search(255, (2, 1, 1), path(&[ZERO]))),
     );
     exercise(
         r#"VARIABLES x, y
@@ -788,7 +788,7 @@ Init == Apply([i \in SUBSET {1} |-> x = 0 \/ x = 1])
 Next == UNCHANGED x"#,
         "",
         &[],
-        Refuse,
+        Interpreted(Search(75, (0, 0, 0), vec![])),
     );
     exercise(
         r#"VARIABLE x
@@ -839,9 +839,18 @@ Next == UNCHANGED x"#,
 #[test]
 fn successor_action_arguments_do_not_reuse_partial_bindings() {
     for (defs, expected) in [
-        (r"A(f) == LET g == f IN g[{}] /\ f[{}]", Refuse),
-        ("B(g) == g[{}]\nA(f) == B(f) /\\ B(f)", Refuse),
-        (r"A(f) == (IF TRUE THEN f ELSE f)[{}] /\ f[{}]", Refuse),
+        (
+            r"A(f) == LET g == f IN g[{}] /\ f[{}]",
+            Interpreted(Search(75, (1, 1, 1), vec![json!({"x": "0"})])),
+        ),
+        (
+            "B(g) == g[{}]\nA(f) == B(f) /\\ B(f)",
+            Interpreted(Search(75, (1, 1, 1), vec![json!({"x": "0"})])),
+        ),
+        (
+            r"A(f) == (IF TRUE THEN f ELSE f)[{}] /\ f[{}]",
+            Interpreted(Search(75, (1, 1, 1), vec![json!({"x": "0"})])),
+        ),
         (
             r"A(f) == (IF TRUE THEN f ELSE f)[{}]",
             Interpreted(holds(2, 3, 2)),
@@ -863,7 +872,7 @@ Init == x = 0
 Next == A([i \in SUBSET {1} |-> x' = 1])"#,
         "",
         &[],
-        Refuse,
+        Interpreted(Search(75, (1, 1, 1), vec![json!({"x": "0"})])),
     );
     exercise(
         r#"VARIABLE x
@@ -890,7 +899,7 @@ Init == A([i \in SUBSET {1} |-> x = 0])
 Next == UNCHANGED <<x, y>>"#,
         "",
         &[],
-        Refuse,
+        Interpreted(holds(1, 2, 1)),
     );
     exercise(
         r#"VARIABLE x
@@ -899,7 +908,7 @@ Init == A([i \in SUBSET {1} |-> x = 0])
 Next == UNCHANGED x"#,
         "",
         &[],
-        Refuse,
+        Interpreted(Search(75, (0, 0, 0), vec![])),
     );
     exercise(
         r#"VARIABLE x
@@ -975,7 +984,7 @@ Init == y = 0 /\ x = [s \in SUBSET {1} |-> 0]
 Next == y < 3 /\ y' = y + 1 /\ x' = [x EXCEPT ![m] = 1]"#,
         "VIEW W",
         &[],
-        Refuse,
+        Interpreted(Search(255, (2, 1, 1), path(&[ZERO]))),
     );
     exercise(
         r#"VARIABLES x, y
@@ -1031,7 +1040,13 @@ Init == y = 0 /\ x = [s \in SUBSET {1} |-> IF s = {} THEN 1 ELSE Assert(FALSE, "
 Next == y < 3 /\ y' = y + 1 /\ x' = [x EXCEPT ![m] = 1]"#,
         "VIEW W",
         &[],
-        Refuse,
+        Interpreted(Search(
+            75,
+            (1, 1, 1),
+            path(&[
+                "[s \\in {{}, {1}} |-> <expression line 6, col 44 to line 6, col 84 of module Stored>]",
+            ]),
+        )),
     );
 }
 
@@ -1142,7 +1157,11 @@ Next == y < 3 /\ y' = y + 1 /\ x' = x
 Inv == y < 2"#,
         "VIEW W\nSYMMETRY Sym\nCONSTANTS a = a\nINVARIANT Inv",
         &[],
-        Refuse,
+        Interpreted(Search(
+            75,
+            (0, 1, 1),
+            path(&[r"[s \in Nat |-> <expression 0>]"]),
+        )),
     );
     exercise(
         r#"VARIABLES x, y
@@ -1322,4 +1341,45 @@ Next == ctl < 2 /\ ctl' = ctl + 1 /\ cache' = [cache EXCEPT ![1][2] = vm[1]] /\ 
         &[],
         All(holds(3, 3, 3)),
     );
+}
+
+/// TLC evaluates the entries of an unbuilt function under the control that made it. One made to
+/// be applied leaves a function inside it unbuilt too, and so does a recursive one. An update
+/// at a key of another kind is then dropped, where a built function refuses it
+#[test]
+fn a_function_inside_one_made_for_an_application_stays_unbuilt() {
+    let dropped = || Interpreted(holds(2, 2, 2));
+    let refused = || Interpreted(Search(75, (1, 1, 1), path(&["0"])));
+    let nested = r"[i \in 1..2 |-> [j \in 1..2 |-> 0]]";
+    let in_let = |body: &str| format!("LET f == {nested} IN {body}");
+    for (definitions, next, want) in [
+        ("", in_let("<<f[1][1], [f EXCEPT ![1][m] = 3]>>"), dropped()),
+        ("", in_let("<<[f EXCEPT ![1][m] = 3], f[1][1]>>"), refused()),
+        (
+            "",
+            in_let("<<f[1][1], [f EXCEPT ![1] = [@ EXCEPT ![m] = 3]]>>"),
+            dropped(),
+        ),
+        (
+            "F(f) == <<f[1][1], [f EXCEPT ![1][m] = 3]>>",
+            format!("F({nested})"),
+            dropped(),
+        ),
+        (
+            r"h[n \in 0..1] == IF n = 0 THEN [j \in 1..2 |-> 0] ELSE h[0]",
+            "[h EXCEPT ![1][m] = 3]".into(),
+            dropped(),
+        ),
+        (
+            r"h[n \in 0..1] == [j \in 1..2 |-> 0]",
+            "<<h[1][1], [h EXCEPT ![0][m] = 3]>>".into(),
+            All(Search(75, (1, 1, 1), path(&["0"]))),
+        ),
+    ] {
+        let body = format!(
+            "VARIABLES x, y\n{definitions}\nInit == x = 0 /\\ y = 0\n\
+             Next == y = 0 /\\ y' = 1 /\\ x' = {next}"
+        );
+        exercise(&body, "", &[], want);
+    }
 }

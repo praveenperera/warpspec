@@ -285,3 +285,27 @@ fn a_use_that_compares_the_function_builds_it_for_every_later_step() {
         );
     }
 }
+
+/// TLC's queue keeps its first 8,192 states as they are and writes a full page to disk once
+/// another comes, where it lists the stored set. `{"a", "b"} \in SUBSET {1}` fails until then
+#[test]
+fn a_stored_set_is_listed_once_the_queue_wrote_its_page() {
+    for (set, part, value) in [
+        ("SUBSET {1}", "s", json!([[], [1]])),
+        ("<<SUBSET {1}>>", "s[1]", json!([[[], [1]]])),
+    ] {
+        let initial = [json!({"x": 0, "b": 0, "s": value})];
+        for (last, want) in [
+            ("", Tlc::Successor(75, "next_evaluation", &initial)),
+            (r" \/ (x = 4096 /\ b = 0)", Tlc::Passed((8194, 8194, 2))),
+        ] {
+            let spec = format!(
+                "---- MODULE M ----\nEXTENDS Naturals\nVARIABLES x, b, s\n\
+                 Init == ((x \\in 0..4095 /\\ b \\in 0..1){last}) /\\ s = {set}\n\
+                 Next == x = 0 /\\ b = 0 /\\ ~({{\"a\", \"b\"}} \\in {part})\n\
+                 \x20       /\\ x' = 5000 /\\ b' = b /\\ s' = s\n====\n"
+            );
+            every_run(&format!("{set}{last}"), &spec, CFG, &want);
+        }
+    }
+}

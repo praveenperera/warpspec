@@ -44,6 +44,8 @@ This release replaces the compiler. Every compiled backend now runs the same typ
 - A local copy of a module whose operators TLC computes in Java, such as a `Bags.tla` that defines only `IsABag`, keeps TLC's Java operators. A copy that defines none of them runs as written.
 - The first `IOUtils` call fixes the order of the environment's names against strings made later, as in TLC, even from a constant definition nothing uses.
 - An action that applies a stored function takes a step for each way the function's body holds, as TLC does where a `VIEW` leaves the variable out. Checks of recursive functions, and of functions first read through a `LET` name or an operator argument, could miss steps or report success where TLC stops with an error.
+- A stored set that TLC keeps lazy, such as `s = SUBSET {1}`, is listed once TLC's state queue has written its page of 8,192 states to disk, as in TLC. A test such as `{"a", "b"} \in s` could report an error where TLC passes, or pass where TLC reports one.
+- A function built inside another function keeps TLC's unbuilt form where the outer one was made for an application, as in `LET f == [i \in 1..2 |-> [j \in 1..2 |-> 0]] IN <<f[1][1], [f EXCEPT ![1][m] = 3]>>`. The check stopped before.
 - `SYMMETRY` with a `VIEW` that leaves out a stored function gives TLC's counts, which depend on the order TLC compares variables in.
 - A step that fails in a function TLC has not built yet exits 255, as in TLC, if running the step again to report the error succeeds.
 - `--continue` past a violation builds the same stored functions TLC builds as it prints the trace, so later actions take the same steps.

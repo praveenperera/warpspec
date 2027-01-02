@@ -2677,6 +2677,7 @@ fn formatting_an_operand_can_change_the_initial_state_count() {
             r"F == [i \in SUBSET {1}, j \in SUBSET {1} |-> i]",
             r#"F[{1, "a"}] = 1"#,
         ),
+        ("", r#"[i \in {1}, j \in {1} |-> i][{1, "a"}] = 1"#),
         ("R == [a |-> 1]", r#"R[{1, "a"}] = 1"#),
         ("T == <<1>>", r#"T[{1, "a"}] = 1"#),
         ("", r#"<<1>>[{1, "a"}] = 1"#),
@@ -2694,26 +2695,8 @@ fn formatting_an_operand_can_change_the_initial_state_count() {
         ("R == [a |-> UNION {1}]", r#"R["b"] = 1"#),
     ] {
         let spec = initial_formatting_case(dir.path(), definitions, expr);
-        let out = run(&["tlc", "-tool", "-workers", "1", &spec]);
-        let text = String::from_utf8(out.stdout).unwrap();
-        assert_eq!(out.status.code(), Some(1), "{definitions} {expr}: {text}");
-        assert!(!events(&text).contains(&"2103:1"), "{text}");
-        assert!(!text.contains("states generated"), "{text}");
-        let report = json_check(&spec, 1);
-        assert_eq!(report["result"], "stopped", "{report}");
-        assert_eq!(report["error"]["reason"], "unsupported", "{report}");
-        for field in ["stats", "verdict", "trace", "violation"] {
-            assert!(report[field].is_null(), "{expr}: {report}");
-        }
+        placed_failure(&spec, "2147:1", (2, 1, 1));
     }
-    // a function on the pairs of two bounds formats its key, a set it built, where the pass
-    // built the function too, so either source gives TLC's count
-    let spec = initial_formatting_case(
-        dir.path(),
-        "",
-        r#"[i \in {1}, j \in {1} |-> i][{1, "a"}] = 1"#,
-    );
-    placed_failure(&spec, "2147:1", (2, 1, 1));
 }
 
 /// TLC lists `UNION S` by asking each member it kept whether it equals the next, outside any
@@ -2978,8 +2961,8 @@ fn non_concrete_sets_and_unions_follow_tlc_printing_rules() {
     }
 
     // unprintable multi-element, nested, UNION, filter and lazy-function domain cases:
-    // TLC fails while printing the formatted value and replaces the original error, so
-    // WarpSpec stops without an answer on both interp and auto
+    // TLC raises the error of printing the value in place of the one it was printing, out of
+    // the same value
     for inv in [
         "<<1>>[{Nat, 1}] = 1",
         "<<1>>[{1, 2, Nat}] = 1",
@@ -2996,26 +2979,7 @@ fn non_concrete_sets_and_unions_follow_tlc_printing_rules() {
         r#"<<1>>[[y \in Nat \cup {1, "a"} |-> y]] = 1"#,
         r#"[a |-> [y \in Nat \cup {1, "a"} |-> y]]["b"] = 1"#,
     ] {
-        let spec = spec_for("", inv);
-        for backend in ["auto", "interp"] {
-            let out = command()
-                .env("WARPSPEC_CPU_BACKEND", backend)
-                .args(["tlc", "-tool", "-workers", "1", "-fp", "0", &spec])
-                .output()
-                .unwrap();
-            let text = String::from_utf8(out.stdout).unwrap();
-            assert_eq!(out.status.code(), Some(1), "{backend} {inv}: {text}");
-            assert!(
-                !text.contains("states generated"),
-                "{backend} {inv}: {text}"
-            );
-        }
-        let report = json_check(&spec, 1);
-        assert_eq!(report["result"], "stopped", "{inv}: {report}");
-        assert_eq!(report["error"]["reason"], "unsupported", "{inv}: {report}");
-        for field in ["stats", "verdict", "trace", "violation"] {
-            assert!(report[field].is_null(), "{inv}: {report}");
-        }
+        placed_failure(&spec_for("", inv), "2147:1", (2, 1, 1));
     }
 }
 

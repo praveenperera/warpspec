@@ -1010,14 +1010,7 @@ fn a_lazy_filter_stops_at_the_first_witness() {
         ),
         "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
     );
-    verify(
-        &tla,
-        &cfg,
-        Some(Decline::Generation(
-            "unsupported feature: a lazy set whose member test fails as it enumerates",
-        )),
-        Answer::passed((1, 2, 1)),
-    );
+    verify(&tla, &cfg, None, Answer::passed((1, 2, 1)));
 }
 
 #[test]
@@ -1038,29 +1031,7 @@ fn a_lazy_filter_tests_only_the_candidate() {
         ),
         "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
     );
-    // the compiled member test needs only the candidate. The interpreter
-    // retains a failed filter without enough information to replay that test
-    for backend in crate::gen_error_class::EVERY_BACKEND {
-        for mode in modes(dir.path(), "FilterRightMember") {
-            if backend == "interp" && !mode.is_empty() {
-                continue;
-            }
-            let (code, v) = check(&tla, &cfg, backend, &mode);
-            let at = format!("{backend} {mode:?}");
-            if backend == "interp" {
-                assert_declined(
-                    &at,
-                    code,
-                    &v,
-                    Decline::Runner(
-                        r"testing membership in {x \in {<<0, 0>>, <<1, 1>>} : P}, whose predicate fails on a member",
-                    ),
-                );
-            } else {
-                assert_answer(&at, code, &v, &Answer::passed((2, 2, 2)));
-            }
-        }
-    }
+    verify(&tla, &cfg, None, Answer::passed((2, 2, 2)));
 }
 
 /// Repeated operator calls through constant or non-constant `IF` branches stay linear via
