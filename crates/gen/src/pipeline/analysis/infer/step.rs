@@ -110,8 +110,11 @@ impl<'a> Infer<'a, '_> {
                         Some(next(at))
                     }
                     None => {
+                        // the sets may be empty, which asks nothing of the body
                         let env = self.bind(binds, cx, site);
-                        self.act(body, Cx { env, ..cx }).map(next)
+                        let mut made = vec![cx.next];
+                        made.extend(self.act(body, Cx { env, ..cx }));
+                        self.either(made).map(next)
                     }
                 }
             }

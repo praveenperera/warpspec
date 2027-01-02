@@ -2858,3 +2858,147 @@ Next == x < 2 /\ x' = x + 1 /\ y' = y /\ y \in Seq(Seq(Nat))"#,
         want: Want::Stops(255, "next_evaluation", (2, 2, 1), &[r#"{"x":"0","y":"<<1, 2>>"}"#]),
     },
 }
+
+crate::support::case_tests! {
+    /// The member of a tuple bound is taken apart only in a context that TLC reaches
+    a_tuple_bound_no_context_reaches, agrees;
+    first => Case {
+        body: r#"VARIABLES x, y
+Init == x = 0 /\ (y = {<<1, 2>>} \/ y = {<<1, 2, 3>>})
+Next == x < 2 /\ x' = x + 1 /\ y' = y /\ \A c \in {}, <<a, b>> \in y : a = 7"#,
+        cfg: "",
+        want: Want::Passes((6, 6, 3)),
+    },
+    last => Case {
+        body: r#"VARIABLES x, y
+Init == x = 0 /\ (y = {<<1, 2>>} \/ y = {<<1, 2, 3>>})
+Next == x < 2 /\ x' = x + 1 /\ y' = y /\ \A <<a, b>> \in y, c \in {} : a = 7"#,
+        cfg: "",
+        want: Want::Passes((6, 6, 3)),
+    },
+    runtime => Case {
+        body: r#"VARIABLES x, y
+Init == x = 0 /\ (y = {<<1, 2>>} \/ y = {<<1, 2, 3>>})
+Next == x < 2 /\ x' = x + 1 /\ y' = y /\ \A c \in {z \in {x} : z > 5}, <<a, b>> \in y : a = 7"#,
+        cfg: "",
+        want: Want::Passes((6, 6, 3)),
+    },
+    reached => Case {
+        body: r#"VARIABLES x, y
+Init == x = 0 /\ (y = {<<1, 2>>} \/ y = {<<1, 2, 3>>})
+Next == x < 2 /\ x' = x + 1 /\ y' = y /\ \A <<a, b>> \in y : a = 7 \/ TRUE"#,
+        cfg: "",
+        want: Want::Stops(75, "next_evaluation", (3, 3, 2), &[r#"{"x":"0","y":"{<<1, 2, 3>>}"}"#]),
+    },
+}
+
+crate::support::case_tests! {
+    /// `\A x \in S : P` holds of an empty `S`, whatever `P` says of the variables
+    an_empty_set_asks_nothing_of_the_body, agrees;
+    initial => Case {
+        body: r#"VARIABLES x, y
+Init == x = 0 /\ y = 3 /\ \A c \in {z \in {x} : z > 5} : y = 2
+Next == x < 2 /\ x' = x + 1 /\ y' = y"#,
+        cfg: "",
+        want: Want::Passes((3, 3, 3)),
+    },
+    initial_member => Case {
+        body: r#"VARIABLES x, y
+Init == x = 0 /\ y \in {2, 3} /\ \A c \in {z \in {y} : z > 2} : x = 2
+Next == x < 2 /\ x' = x + 1 /\ y' = y"#,
+        cfg: "",
+        want: Want::Passes((3, 3, 3)),
+    },
+    sometimes => Case {
+        body: r#"VARIABLES x, y
+Init == x = 0 /\ y = 3
+Next == x < 6 /\ x' = x + 1 /\ y' = y /\ \A c \in {z \in {x} : z > 3} : y = 2"#,
+        cfg: "",
+        want: Want::Passes((5, 5, 5)),
+    },
+    nested => Case {
+        body: r#"VARIABLES x, y
+Init == x = 0 /\ y = 3
+Next == x < 2 /\ x' = x + 1 /\ y' = y /\ (\A c \in {z \in {x} : z > 5} : \E d \in {1} : y = 2)"#,
+        cfg: "",
+        want: Want::Passes((3, 3, 3)),
+    },
+    applied => Case {
+        body: r#"VARIABLES x, y
+Init == x = 0 /\ y = 3
+All(S, P(_)) == \A c \in S : P(c)
+Next == x < 2 /\ x' = x + 1 /\ y' = y /\ All({z \in {x} : z > 5}, LAMBDA c : y = 2)"#,
+        cfg: "",
+        want: Want::Passes((3, 3, 3)),
+    },
+    branch => Case {
+        body: r#"VARIABLES x, y
+Init == x = 0 /\ y = 3
+Next == x < 2 /\ x' = x + 1 /\ (IF \A c \in {z \in {x} : z > 5} : y = 2 THEN y' = 4 ELSE y' = 5)"#,
+        cfg: "",
+        want: Want::Passes((3, 3, 3)),
+    },
+    assigns => Case {
+        body: r#"VARIABLES x, y
+Init == x = 0 /\ y = 3
+Next == x < 2 /\ x' = x + 1 /\ (\A c \in {z \in {x, 7} : z > 5} : y' = 2)"#,
+        cfg: "",
+        want: Want::Passes((3, 3, 3)),
+    },
+    symmetry => Case {
+        body: r#"CONSTANT S
+VARIABLES x, y
+Init == x = 0 /\ y = S
+Next == x < 2 /\ x' = x + 1 /\ y' = y /\ \A c \in {z \in y : x > 5} : y = {}
+Sym == Permutations(S)"#,
+        cfg: "CONSTANT S = {a, b}\nSYMMETRY Sym",
+        want: Want::Passes((3, 3, 3)),
+    },
+}
+
+crate::support::case_tests! {
+    /// The variables keep what the conjuncts beside such a `\A` give them
+    an_empty_set_leaves_the_state, agrees;
+    after => Case {
+        body: r#"VARIABLES x, y
+Init == x = 0 /\ y = 3
+Next == x < 2 /\ x' = x + 1 /\ y' = y /\ (\A c \in {z \in {x} : z > 5} : y = 2)"#,
+        cfg: "",
+        want: Want::Passes((3, 3, 3)),
+    },
+    before => Case {
+        body: r#"VARIABLES x, y
+Init == x = 0 /\ y = 3
+Next == x < 2 /\ x' = x + 1 /\ (\A c \in {z \in {x} : z > 5} : y = 2) /\ y' = y"#,
+        cfg: "",
+        want: Want::Passes((3, 3, 3)),
+    },
+    constant => Case {
+        body: r#"VARIABLES x, y
+Init == x = 0 /\ y = 3
+Next == x < 2 /\ x' = x + 1 /\ (\A c \in {z \in {x} : z > 5} : y = 2) /\ y' = 3"#,
+        cfg: "",
+        want: Want::Passes((3, 3, 3)),
+    },
+    primed => Case {
+        body: r#"VARIABLES x, y
+Init == x = 0 /\ y = 3
+Next == x < 2 /\ x' = x + 1 /\ y' = 3 /\ (\A c \in {z \in {x} : z > 5} : y' = 2)"#,
+        cfg: "",
+        want: Want::Passes((3, 3, 3)),
+    },
+    order => Case {
+        body: r#"VARIABLES x, y
+Init == x = 0 /\ y = 3
+Next == x < 2 /\ x' = x + 1 /\ y' = y /\ (\A c \in {z \in {x} : z > 5} : y < 2)"#,
+        cfg: "",
+        want: Want::Passes((3, 3, 3)),
+    },
+    set => Case {
+        body: r#"VARIABLES x, y
+Init == x = 0 /\ y = {3}
+Next == x < 2 /\ x' = x + 1 /\ y' = y /\ (\A c \in {z \in {x} : z > 5} : y = {2})"#,
+        cfg: "",
+        want: Want::Passes((3, 3, 3)),
+    },
+}
