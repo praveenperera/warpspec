@@ -154,6 +154,9 @@ fn printed(v: &Value, budget: Budget<'_>) -> R<()> {
         Value::Lazy(l) => match &**l {
             Lazy::Any | Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings => Ok(()),
             // TLC prints one of these as written where it is too large to list or infinite
+            // `SubsetValue.toString` sizes its base first, which a function answers with its
+            // length, and then lists the set with nothing to catch the failure
+            Lazy::Subset(s) if s.is_fcn() => v.members(budget).map(drop),
             Lazy::Subset(s) | Lazy::Seq(s) | Lazy::Perms(s) => print(s),
             Lazy::FunSet(s, t) => print(s).and_then(|()| print(t)),
             Lazy::RecSet(fs) => fs.iter().try_for_each(|(_, s)| print(s)),

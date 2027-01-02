@@ -29,6 +29,8 @@ use crate::value::{self, Dom, Items, Lazy, RecordForm, Value};
 pub(crate) struct Provenance {
     pub(crate) source: ValueSource,
     parts: Parts,
+    /// Whether the expression made the value as it was asked, so that nothing else holds it
+    anew: bool,
 }
 
 /// The sources of a value's parts
@@ -116,6 +118,7 @@ impl Provenance {
         Self {
             source,
             parts: Parts::Every(source),
+            anew: false,
         }
     }
 
@@ -124,7 +127,13 @@ impl Provenance {
         Self {
             source,
             parts: Parts::Every(ValueSource::Unknown),
+            anew: false,
         }
+    }
+
+    /// The same value, which an expression made as it was asked
+    fn made_anew(self) -> Self {
+        Self { anew: true, ..self }
     }
 
     /// A value TLC gives no source, with these parts
@@ -132,6 +141,7 @@ impl Provenance {
         Self {
             source: ValueSource::Unsourced,
             parts,
+            anew: false,
         }
     }
 
@@ -175,10 +185,14 @@ impl Provenance {
     /// The same value reached through names whose earlier uses did `uses` to it
     fn after(self, uses: SetUse) -> Self {
         match uses {
-            SetUse::Fresh | SetUse::Tested => self,
+            SetUse::Fresh | SetUse::Tested => Self {
+                anew: false,
+                ..self
+            },
             SetUse::Taken => self.kept(),
             SetUse::Sorted => Self {
                 source: self.source.sorted(),
+                anew: false,
                 ..self
             },
         }
@@ -188,6 +202,7 @@ impl Provenance {
     fn kept(self) -> Self {
         Self {
             source: self.source.kept(),
+            anew: false,
             ..self
         }
     }
@@ -573,8 +588,9 @@ impl<'p> Machine<'p> {
     /// tells of it, else what the expression does
     pub(crate) fn receiver(&self, e: &'p Expr, v: &Value, env: &Env<'p>, cx: &Ctx) -> ValueSource {
         match self.source_of(v) {
-            ValueSource::Unknown => self.operand(e, v, env, cx).source,
-            known => known,
+            closure @ ValueSource::Closure(_) => closure,
+            known if !self.in_diagnostic() && known != ValueSource::Unknown => known,
+            _ => self.operand(e, v, env, cx).source,
         }
     }
 
@@ -590,10 +606,7 @@ impl<'p> Machine<'p> {
         };
         let read = self.in_diagnostic().then(read).flatten();
         let mut from = read.unwrap_or_else(|| self.provenance(e, env, cx));
-        match self.source_of(v) {
-            ValueSource::Unknown => {}
-            known => from.source = known,
-        }
+        from.source = self.settled_source(v, &from);
         from
     }
 
@@ -635,7 +648,9 @@ impl<'p> Machine<'p> {
             ExprKind::If(..) | ExprKind::Case(..) => self.taken_branch(e, env, cx).map(of),
             ExprKind::SetEnum(items) => Some(self.enumerated(e, items, env, cx)),
             ExprKind::SetMap(body, binds) => Some(self.imaged(e, (binds, body), env, cx)),
-            ExprKind::FuncCons(binds, body) => Some(self.functional(e, (binds, body), env, cx)),
+            ExprKind::FuncCons(binds, body) => {
+                Some((self.functional(e, (binds, body), env, cx)).made_anew())
+            }
             ExprKind::App(f, args) => self.applied((f, args), env, cx),
             ExprKind::Field(r, a) => {
                 Some(of(r).part(&Value::Str(self.prog.atom(*a).clone()), budget))
@@ -669,6 +684,7 @@ impl<'p> Machine<'p> {
         Provenance {
             source,
             parts: base.parts.clone(),
+            anew: false,
         }
     }
 
@@ -677,6 +693,7 @@ impl<'p> Machine<'p> {
         Provenance {
             source: self.built_of(e, !parts.sourceless(), order),
             parts,
+            anew: false,
         }
     }
 
@@ -812,6 +829,7 @@ impl<'p> Machine<'p> {
                     Provenance {
                         source,
                         parts: from.parts,
+                        anew: false,
                     }
                 }
             },
@@ -861,8 +879,11 @@ impl<'p> Machine<'p> {
                 return Some(Provenance::alike(Provenance::function(from, entry)));
             }
             // sets of scalars that TLC gives no source
+            ExprKind::Builtin(BuiltinId::Range, _) => {
+                return Some(Provenance::UNSOURCED.made_anew());
+            }
             ExprKind::Builtin(
-                BuiltinId::Range | BuiltinId::Nat | BuiltinId::IntSet | BuiltinId::Strings,
+                BuiltinId::Boolean | BuiltinId::Nat | BuiltinId::IntSet | BuiltinId::Strings,
                 _,
             ) => return Some(Provenance::UNSOURCED),
             // a module's Java method gives what it makes no source, and neither does a set
@@ -889,10 +910,8 @@ impl<'p> Machine<'p> {
                 Parts::Listed(fields.iter().map(field).collect())
             }
             ExprKind::Builtin(BuiltinId::ColonGt, args) if args.len() == 2 => {
-                return Some(Provenance::function(
-                    Provenance::alike(item(&args[0])),
-                    item(&args[1]),
-                ));
+                let from = Provenance::function(Provenance::alike(item(&args[0])), item(&args[1]));
+                return Some(from.made_anew());
             }
             // these make each member as they list it, outside the evaluator, from their operands'
             ExprKind::FuncSet(domain, range) => Parts::Functions {
@@ -1508,6 +1527,42 @@ impl<'p> Machine<'p> {
         }
     }
 
+    /// The source an error sorting `keys`, those of a function built on sets from `from`, leaves
+    /// them through. Unknown where that depends on which two TLC compares first
+    pub(super) fn sorting_keys(&self, keys: &[&Value], from: &[Provenance]) -> ValueSource {
+        /// The most keys whose every pair is compared
+        const LIMIT: usize = 64;
+        if !self.in_diagnostic() || from.is_empty() || keys.len() > LIMIT {
+            return ValueSource::Unknown;
+        }
+        let budget = self.budget();
+        let placed = |k: &&Value| {
+            let listed = match (from, *k) {
+                ([_], k) => self.listed_key(std::slice::from_ref(k), from),
+                (_, Value::Seq(parts, _)) => self.listed_key(parts, from),
+                _ => return None,
+            };
+            Some((listed.value, listed.built?))
+        };
+        let Some(placed) = keys.iter().map(placed).collect::<Option<Vec<_>>>() else {
+            return ValueSource::Unknown;
+        };
+        let mut sources = (placed.iter().enumerate())
+            .flat_map(|(i, a)| placed.iter().skip(i + 1).map(move |b| (a, b)))
+            .filter(|((a, _), (b, _))| {
+                value::cmp(a, b, budget).is_err() || value::cmp(b, a, budget).is_err()
+            })
+            .flat_map(|(a, b)| [(a, b), (b, a)])
+            .map(|((a, of_a), (b, of_b))| match value::eq(a, b, budget) {
+                Ok(_) => ValueSource::Unknown,
+                Err(_) => self.equality_source((a, of_a), (b, of_b)),
+            });
+        match sources.next() {
+            Some(first) if sources.all(|source| source == first) => first,
+            _ => ValueSource::Unknown,
+        }
+    }
+
     /// Where the key `args` make was built. None outside a diagnostic pass, where nothing asks
     pub(super) fn key_provenance(
         &self,
@@ -1739,6 +1794,9 @@ impl<'p> Machine<'p> {
     /// its domain whether each equals it, `key.equals(k)`, in the order its lookup visits them
     pub(super) fn lookup_source(&self, built: &Provenance, v: &Value, k: &Value) -> ValueSource {
         self.unobserved(|| {
+            if let Some(gained) = self.gained(v, built) {
+                return gained;
+            }
             let of_value = self.source_of(v);
             let kv = match v {
                 _ if !holds_graph(v) && of_value == ValueSource::Unknown => {
@@ -1874,10 +1932,7 @@ impl<'p> Machine<'p> {
         let tests = |part: &Value, of_part: Provenance, at: &Operand, operand: &Value| {
             value::member(part, operand, budget).err()?;
             let of_operand = of_set.operand_at(at);
-            let source = match self.source_of(operand) {
-                ValueSource::Unknown => of_operand.source,
-                known => known,
-            };
+            let source = self.settled_source(operand, &of_operand);
             Some(self.tested_source(source, (part, operand), || [of_part, of_operand]))
         };
         if let Lazy::Subset(base) = &**l {
@@ -2020,19 +2075,35 @@ impl<'p> Machine<'p> {
         })
     }
 
-    /// The source of `v`, which came from `from`: what the value itself tells of it, else that
-    fn settled_source(&self, v: &Value, from: &Provenance) -> ValueSource {
-        match self.source_of(v) {
-            ValueSource::Unknown => from.source,
-            known => known,
+    /// The source of `v`, which came from `from`: the one an operator gave it as it returned it,
+    /// else what the value itself tells of it, else what `from` does
+    pub(super) fn settled_source(&self, v: &Value, from: &Provenance) -> ValueSource {
+        match (self.source_of(v), self.gained(v, from)) {
+            (closure @ ValueSource::Closure(_), _) => closure,
+            (_, Some(gained)) => gained,
+            (ValueSource::Unknown, None) => from.source,
+            (known, None) => known,
+        }
+    }
+
+    /// The source an operator gave `v`, which came from `from`, as it returned it, where no value
+    /// of its kind holds one otherwise or the pass noted the object ([`Self::adopt`])
+    fn gained(&self, v: &Value, from: &Provenance) -> Option<ValueSource> {
+        match from.source {
+            built @ ValueSource::Built(_) if is_scalar(v) || holds_graph(v) => Some(built),
+            ValueSource::Built(_) => None,
+            _ if from.anew => None,
+            _ => self.adopted(v),
         }
     }
 
     /// The source an error listing the set `v`, which came from `from`, leaves through
     pub(super) fn listing_source(&self, v: &Value, from: &Provenance) -> ValueSource {
-        let own = match self.source_of(v) {
-            ValueSource::Unknown | ValueSource::Unsourced => from.source,
-            known => known,
+        let own = match (self.source_of(v), self.gained(v, from)) {
+            (closure @ ValueSource::Closure(_), _) => closure,
+            (_, Some(gained)) => gained,
+            (ValueSource::Unknown | ValueSource::Unsourced, None) => from.source,
+            (known, None) => known,
         };
         match self.unobserved(|| self.part_unlisted(v, from)) {
             Some(inner) => leaves_part(Some(inner), own),
@@ -2050,10 +2121,7 @@ impl<'p> Machine<'p> {
         (y, of_y): (&Value, &Provenance),
     ) -> ValueSource {
         self.unobserved(|| {
-            let own = match self.source_of(x) {
-                ValueSource::Unknown => built.source,
-                known => known,
-            };
+            let own = self.settled_source(x, built);
             let budget = self.budget();
             let refuses = |(a, b): &(&Value, &Value)| value::eq(a, b, budget).is_err();
             let of_members = |(a, b): (&Value, &Value)| {
@@ -2253,10 +2321,7 @@ impl<'p> Machine<'p> {
         let in_members = |xs: &[Value]| {
             (xs.iter()).find_map(|x| self.refusing_part(x, &from.member(x, budget), by))
         };
-        let own = match self.source_of(v) {
-            ValueSource::Unknown => from.source,
-            known => known,
-        };
+        let own = self.settled_source(v, from);
         let of = |source| Refused {
             source,
             built: false,
@@ -2409,10 +2474,7 @@ impl<'p> Machine<'p> {
                     built.at_path(&keys[..depth], self.budget()),
                 )],
             };
-            let source = match self.source_of(whole) {
-                ValueSource::Unknown => built.source,
-                known => known,
-            };
+            let source = self.settled_source(whole, &built);
             let source = match held.is_fcn() {
                 true => source,
                 false => source.own(),

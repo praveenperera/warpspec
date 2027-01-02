@@ -11,6 +11,7 @@ use super::items::Items;
 use super::lazy::{Lazy, LazySet, Origin};
 use super::member::union_finite;
 use super::size::{tlc_is_empty, tlc_size};
+use crate::RuntimeClass;
 
 /// Whether TLC holds `v` as a `Reducible` set (`SetEnumValue` or `IntervalValue`)
 pub fn is_reducible(v: &Value) -> bool {
@@ -180,11 +181,13 @@ fn union_is_unlisted(s: &Value) -> bool {
     }
 }
 
-/// Whether `v` is a finite set, raising TLC's evaluation error if `v` is not a set
+/// Whether `v` is finite, as TLC's `isFinite` tells it of every value: each listed function,
+/// record and tuple is, and a function TLC keeps lazy or a scalar raises its evaluation error
 pub fn finite_val(v: &Value, budget: Budget<'_>) -> R<bool> {
     match v {
         Value::Set(_) => Ok(true),
         Value::Lazy(l) => finite(l, budget),
+        _ if v.is_fcn() && v.runtime_class() != RuntimeClass::FcnLambda => Ok(true),
         Value::LazyFun(_) => Err(Fault::eval(format!(
             "Attempted to check if the function:\n{}\nis a finite set.",
             crate::formats::ppr(&v.argument_text(budget)?)

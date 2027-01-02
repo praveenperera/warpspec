@@ -250,8 +250,8 @@ impl<'p> Machine<'p> {
                 | BuiltinId::Domain
                 | BuiltinId::Subset),
                 args,
-            ) => self.builtin(*bi, args, env, cx).map(Value::at_source),
-            ExprKind::Builtin(bi, args) => self.builtin(*bi, args, env, cx),
+            ) => self.builtin((e, *bi), args, env, cx).map(Value::at_source),
+            ExprKind::Builtin(bi, args) => self.builtin((e, *bi), args, env, cx),
             ExprKind::And(xs) => {
                 for x in xs {
                     if !self.bool(x, env, cx)? {
@@ -477,7 +477,8 @@ impl<'p> Machine<'p> {
                 };
                 // TLC's `OPCODE_rs` calls `toRcd()`, which materializes `FcnLambdaValue` via
                 // `toFcnRcd()` before field lookup
-                let rv = concrete_function(&rv, self.budget())?;
+                let rv = concrete_function(&rv, self.budget())
+                    .inspect_err(|f| self.raised_on(self.source_of(&rv), &[], f))?;
                 if rv.is_fcn() {
                     let field = rv.apply(&Value::Str(a.clone()), self.budget());
                     // `OPCODE_rs` selects from a tuple or record by a name, which it compares

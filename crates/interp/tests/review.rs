@@ -517,6 +517,7 @@ fn except_at_a_key_of_the_wrong_type_is_tlcs_error() {
                 verdict:
                     Verdict::InvariantError {
                         invariant,
+                        message,
                         at: InvariantErrorAt::Initial(found),
                         ..
                     },
@@ -525,6 +526,8 @@ fn except_at_a_key_of_the_wrong_type_is_tlcs_error() {
             }) => {
                 assert_eq!(invariant, "Inv", "{tuple}");
                 assert_eq!(found, totals, "{tuple}");
+                let cause = "Attempted to access tuple at a non integral index: A";
+                assert!(message.to_string().contains(cause), "{tuple}: {message}");
                 assert_eq!((stats.generated, stats.distinct), (1, 1), "{tuple}");
             }
             other => panic!("{tuple}: expected TLC's error, got {other:?}"),

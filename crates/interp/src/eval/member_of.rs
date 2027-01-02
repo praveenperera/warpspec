@@ -325,6 +325,7 @@ impl<'p> Machine<'p> {
                 let from = [self.operand(ea, &a, env, cx), self.operand(eb, &b, env, cx)];
                 let listed = [&a, &b].map(value::is_reducible);
                 let empty = [&a, &b].into_iter().any(value::is_empty_reducible);
+                self.adopt_operand(set, [&a, &b]);
                 if listed == [true; 2] || empty || !a.is_set() || !b.is_set() {
                     return self
                         .united(&a, &b)
@@ -432,10 +433,7 @@ impl<'p> Machine<'p> {
         (set, of_set): (&Value, Provenance),
         fault: &Fault,
     ) {
-        let source = match self.source_of(set) {
-            ValueSource::Unknown => of_set.source,
-            known => known,
-        };
+        let source = self.settled_source(set, &of_set);
         let source = self.tested_source(source, (x, set), || [of_x.clone(), of_set]);
         self.raised_on(source, &[Shown::new(x, of_x)], fault);
     }

@@ -126,7 +126,7 @@ impl<'p> Machine<'p> {
     }
 
     /// `S \cup T`
-    pub(super) fn union(&self, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
+    pub(super) fn union(&self, e: &Expr, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
         let a = self.eval(&args[0], env, cx)?;
         let b = match self.right_operand(&a, ModelUpdate::Add, args, env, cx)? {
             RightOperand::Updated(result) => return Ok(result),
@@ -138,8 +138,19 @@ impl<'p> Machine<'p> {
                 self.operand(&args[1], &b, env, cx),
             ]
         };
+        self.adopt_operand(e, [&a, &b]);
         self.united(&a, &b)
             .inspect_err(|f| self.cup_refused([&a, &b], from, f))
+    }
+
+    /// Notes that the `\cup` `e` of `a` and `b` returns one of them itself, where the other is
+    /// empty and TLC holds it listed
+    pub(crate) fn adopt_operand(&self, e: &Expr, [a, b]: [&Value; 2]) {
+        if is_empty_reducible(a) {
+            self.adopt(e, b);
+        } else if !is_reducible(a) && is_empty_reducible(b) {
+            self.adopt(e, a);
+        }
     }
 
     /// `S \cup T` on evaluated operands `a` and `b`

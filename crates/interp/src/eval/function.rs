@@ -261,11 +261,7 @@ impl<'p> Machine<'p> {
                         if recursive || self.lazy.keep.get() {
                             return Ok(false);
                         }
-                        // a function built outside the call-stack tool has no source to wrap with
-                        return Err(match self.untraced() {
-                            true => f,
-                            false => f.wrapped().sourced(),
-                        });
+                        return Err(self.leaves_constructor(f));
                     }
                     other => other?,
                 };
@@ -274,9 +270,12 @@ impl<'p> Machine<'p> {
                 Ok(true)
             },
         );
-        if !walked? {
+        let unbuilt = || {
             let entries = (self.constructor(binds, sets, body, env)).entries(self.target());
-            return self.hold_lambda(binds, sets.to_vec(), body, env.clone(), cx, entries);
+            self.hold_lambda(binds, sets.to_vec(), body, env.clone(), cx, entries)
+        };
+        if !walked? {
+            return unbuilt();
         }
         // a graph built before TLC needs it must still guard ambiguous misses
         // and action calls. Only a forced conversion establishes listed keys
@@ -285,10 +284,48 @@ impl<'p> Machine<'p> {
             [set] => Dom::of(set),
             _ => Dom::Listed,
         };
-        if single && warpspec_tlc_value::set_enum_items(&sets[0]).is_some() {
+        // a failed sort is placed by its keys, which building the function takes
+        let keys: Option<Vec<Value>> = (self.in_diagnostic()
+            && matches!(build, FunctionBuild::Force))
+        .then(|| kv.iter().map(|(k, _)| k.clone()).collect());
+        let built = if single && warpspec_tlc_value::set_enum_items(&sets[0]).is_some() {
             Value::on_normalized_domain(kv, dom, self.budget())
         } else {
             Value::fun(kv, dom, self.budget())
+        };
+        match built {
+            // TLC sorts the keys as it builds the function, which it does here only for one it
+            // does not hold unbuilt
+            Err(f)
+                if matches!(build, FunctionBuild::Construct(_)) && TlcError::of(&f).is_some() =>
+            {
+                let recursive = self
+                    .function_helper(body, env, binds.len())
+                    .is_some_and(|helper| helper.recursive);
+                if speculative || recursive || self.lazy.keep.get() {
+                    return unbuilt();
+                }
+                Err(self.leaves_constructor(f))
+            }
+            Err(f) => {
+                if let Some(keys) = keys {
+                    let keys: Vec<&Value> = keys.iter().collect();
+                    let source = self.unobserved(|| self.sorting_keys(&keys, &from));
+                    self.raised_on(source, &[], &f);
+                }
+                Err(f)
+            }
+            built => built,
+        }
+    }
+
+    /// The error `f`, met building a function (`FcnLambdaValue.toFcnRcd`), as it leaves the
+    /// unbuilt function TLC gives the constructor's source. One built outside the call-stack
+    /// tool has no source to wrap with
+    fn leaves_constructor(&self, f: Fault) -> Fault {
+        match self.untraced() {
+            true => f,
+            false => f.wrapped().sourced(),
         }
     }
 
@@ -833,8 +870,10 @@ impl<'p> Machine<'p> {
     ) -> R<Fault> {
         let budget = self.budget();
         let ppr = |v: &Value| -> R<String> { Ok(crate::formats::ppr(&v.argument_text(budget)?)) };
-        let function = match function {
-            Ok(f) => Some(f),
+        // TLC writes the constructor where it cannot build the function or print what it holds
+        let printed = function.and_then(|f| Ok((ppr(&f)?, f)));
+        let function = match printed {
+            Ok(printed) => Some(printed),
             Err(f) if f.is_refusal() => return Err(f),
             Err(_) => {
                 if self.may_have_effects(of.body, of.env) {
@@ -847,7 +886,7 @@ impl<'p> Machine<'p> {
             }
         };
         let text = match &function {
-            Some(f) => format!("\n{}", ppr(f)?),
+            Some((text, _)) => format!("\n{text}"),
             None => (self.constructor_text(of)?)
                 .map(|text| format!("\n{}", crate::formats::ppr(&text)))
                 .unwrap_or_default(),
@@ -899,7 +938,7 @@ impl<'p> Machine<'p> {
         };
         // A startup graph survives diagnostic replay. Application must still
         // fail on that graph, but selection can now skip the update entirely.
-        if let Some(Value::LazyFun(id)) = &function {
+        if let Some((_, Value::LazyFun(id))) = &function {
             let graph = self.lazy.funs.borrow()[id.0 as usize].graph().cloned();
             if let Some(graph) = graph
                 && self.startup_holds_function(*id)?
@@ -918,7 +957,7 @@ impl<'p> Machine<'p> {
         let message = format!("In applying the function{text},\n{reason}\n{place}");
         let key = Shown::new(key, of_key.map_or(Provenance::UNKNOWN, |of| (**of).clone()));
         Ok(match &function {
-            Some(f) => self.evaluator_fault_formatting(&[Shown::unplaced(f), key], message),
+            Some((_, f)) => self.evaluator_fault_formatting(&[Shown::unplaced(f), key], message),
             None => self.evaluator_fault_formatting(&[key], message),
         })
     }

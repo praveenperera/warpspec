@@ -594,6 +594,9 @@ const RULES: &[(&str, &[&str])] = &[
             "value_sources",
         ],
     ),
+    ("crates/interp/src/check/recovery", &["init_error_totals"]),
+    ("crates/interp/src/eval/lazy", &["init_error_totals"]),
+    ("crates/interp/src/eval/provenance", &["init_error_totals"]),
     (
         "crates/interp/src/finalize",
         &["startup_effects", "interacting_failures", "record_order"],
@@ -664,7 +667,11 @@ const RULES: &[(&str, &[&str])] = &[
     ),
     (
         "crates/interp/src/diagnostic",
-        &["assert_error_text", "tlc_module_errors"],
+        &[
+            "assert_error_text",
+            "init_error_totals",
+            "tlc_module_errors",
+        ],
     ),
     ("crates/interp/src/render", RECORDS),
     (
@@ -1234,6 +1241,16 @@ mod tests {
             ),
             ("src/cache/key.rs", &["continue_invariants", "warm_cache"]),
             ("crates/interp/src/check/store.rs", &["first_failure"]),
+            (
+                "crates/interp/src/check/recovery/init.rs",
+                &["init_error_totals"],
+            ),
+            ("crates/interp/src/diagnostic.rs", &["init_error_totals"]),
+            ("crates/interp/src/eval/lazy.rs", &["init_error_totals"]),
+            (
+                "crates/interp/src/eval/provenance.rs",
+                &["init_error_totals"],
+            ),
             (
                 "crates/interp/src/check/witness/path.rs",
                 &["first_failure"],

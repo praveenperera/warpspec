@@ -374,6 +374,9 @@ pub(crate) struct CallStack {
     registers: RefCell<HashMap<Register, Provenance>>,
     /// The functions built during the pass. What any other holds was built before it
     functions: RefCell<HashSet<LazyFunId>>,
+    /// Each value a `\cup` with an empty set or a `DOMAIN` returned as its result in this pass
+    /// without making it, with the object and the source that gave it
+    adopted: RefCell<HashMap<Value, Vec<(Value, BuildSite)>>>,
     /// What each `TLCGet` the pass ran read, named by its key's expression
     reads: RefCell<HashMap<ExprId, Reads>>,
     /// The frozen stack of a pass going past its failure
@@ -488,6 +491,7 @@ impl Machine<'_> {
         self.calls.built.borrow_mut().clear();
         self.calls.registers.borrow_mut().clear();
         self.calls.reads.borrow_mut().clear();
+        self.calls.adopted.borrow_mut().clear();
     }
 
     pub(crate) fn finish_diagnostic(&self) -> Option<EvaluationDiagnostic> {
@@ -1140,6 +1144,36 @@ impl Machine<'_> {
             },
             _ => ValueSource::Unknown,
         }
+    }
+
+    /// Notes that the operator `e`, whose result TLC gives a source, returned `v` without making
+    /// it, as a `\cup` with an empty set and a `DOMAIN` do. Everything that holds the object meets
+    /// that source from here on. A filter or a function kept lazy is copied as it is returned
+    pub(crate) fn adopt(&self, e: &Expr, v: &Value) {
+        if !self.in_diagnostic()
+            || self.lazy.unobserved.get()
+            || matches!(self.source_of(v), ValueSource::Closure(_))
+        {
+            return;
+        }
+        if let ValueSource::Built(site) = self.built_at(e) {
+            let mut adopted = self.calls.adopted.borrow_mut();
+            let objects = adopted.entry(v.clone()).or_default();
+            objects.retain(|(held, _)| !crate::value::shares(held, v));
+            objects.push((v.clone(), site));
+        }
+    }
+
+    /// The source an operator gave `v` as it returned it ([`Self::adopt`]), unknown for a value
+    /// only equal to one it returned, which may be the same object
+    pub(crate) fn adopted(&self, v: &Value) -> Option<ValueSource> {
+        let adopted = self.calls.adopted.borrow();
+        if adopted.is_empty() {
+            return None;
+        }
+        let objects = adopted.get(v)?;
+        let same = (objects.iter()).find(|(held, _)| crate::value::shares(held, v));
+        Some(same.map_or(ValueSource::Unknown, |(_, site)| ValueSource::Built(*site)))
     }
 
     /// Notes that `fault` leaves an operation on a receiver from `source`, which TLC's handler

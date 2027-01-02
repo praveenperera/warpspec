@@ -22,7 +22,7 @@ use crate::eval::node::Branch;
 use crate::eval::provenance::{made_alike, sorted_members};
 use crate::eval::recursion::EntryState;
 use crate::fingerprint::State;
-use crate::value::{self, Conversion, FunctionView, Items, Lazy, LazySet, Value};
+use crate::value::{self, Conversion, Dom, FunctionView, Items, Lazy, LazySet, Value};
 
 /// The result of evaluating the function target of `f[args]` with TLC's `EvalControl.KeepLazy`:
 /// either a materialized value or an unbuilt function constructor closure (`FcnLambdaValue`)
@@ -199,12 +199,19 @@ impl<'p> Machine<'p> {
     }
 
     /// TLC passes the caller's evaluation control to the operand of `DOMAIN`
-    pub(crate) fn eval_domain(&self, e: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Value> {
+    pub(crate) fn eval_domain(
+        &self,
+        (domain, e): (&Expr, &'p Expr),
+        env: &Env<'p>,
+        cx: &Ctx,
+    ) -> R<Value> {
         let _lazy = self.enter_lazy();
         match self.eval_lazy_mode(e, env, cx, self.target())? {
             Callable::Lambda { sets, .. } => {
                 if sets.len() == 1 {
-                    Ok(sets.into_iter().next().expect("one bound"))
+                    let set = sets.into_iter().next().expect("one bound");
+                    self.adopt(domain, &set);
+                    Ok(set)
                 } else {
                     Ok(Value::Lazy(LazySet::new(Lazy::Product(sets))))
                 }
@@ -212,7 +219,21 @@ impl<'p> Machine<'p> {
             Callable::Val(v, _) if !v.is_fcn() => {
                 v.domain(self.budget()).inspect_err(|f| self.raised_here(f))
             }
-            Callable::Val(v, _) => v.domain(self.budget()),
+            Callable::Val(v, _) => {
+                let keys = v.domain(self.budget())?;
+                // TLC hands out the interval or the bound the function was built on itself
+                let held = v.unbuilt()
+                    || matches!(
+                        v,
+                        Value::LazyFun(_)
+                            | Value::Fun(_, Dom::Interval)
+                            | Value::Seq(_, Dom::Interval)
+                    );
+                if held {
+                    self.adopt(domain, &keys);
+                }
+                Ok(keys)
+            }
         }
     }
 
@@ -342,10 +363,7 @@ impl<'p> Machine<'p> {
         env: &Env<'p>,
         cx: &Ctx,
     ) -> SetSource {
-        let source = match self.source_of(x) {
-            ValueSource::Unknown => self.traced(a, env, cx).source,
-            known => known,
-        };
+        let source = self.settled_source(x, &self.traced(a, env, cx));
         match source {
             ValueSource::Built(_) => SetSource::Expression,
             ValueSource::Viewed(_)
@@ -391,7 +409,7 @@ impl<'p> Machine<'p> {
     ) -> ValueSource {
         match x {
             Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => {
-                ValueSource::Unsourced
+                self.receiver(a, x, env, cx)
             }
             // an infinite set refuses any other value without asking it
             Value::Lazy(l) if matches!(**l, Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Any) => {
