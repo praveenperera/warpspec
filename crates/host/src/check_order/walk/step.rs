@@ -140,15 +140,19 @@ impl<St: Copy + AsRef<[u64]>> Tried<St> {
     /// [`Self::visit`] on the successor a walk just built, where the checks it ran as it did so
     /// use TLC's runtime as `uses` says
     fn visit_built<P: Spec<St = St>>(&mut self, mode: CheckMode, uses: CheckUses, c: Candidate<St>) -> Result<(), RowStop> {
-        let (shows, outcome) = (rt::last_checked(), c.outcome);
-        let constraint_raised = matches!(outcome, BuildOutcome::Failed { fault, .. } if raised_by_constraint(fault));
-        if shows && (matches!(outcome, BuildOutcome::Pruned { .. }) && uses.constraints && uses.invariants || constraint_raised)
-            || constraint_raised && uses.invariants
-        {
+        let pruned = matches!(c.outcome, BuildOutcome::Pruned { .. });
+        let constraint_raised = matches!(c.outcome, BuildOutcome::Failed { fault, .. } if raised_by_constraint(fault));
+        let invariants_ran = uses.invariants && pruned;
+        // the walk ran the constraints first, and TLC the invariants, and the two may see each other
+        let out_of_order = if constraint_raised {
+            uses.invariants || rt::last_checked()
+        } else {
+            invariants_ran && uses.constraints && rt::last_checked()
+        };
+        if out_of_order {
             return Err(RowStop::Refusal(PRUNED));
         }
         let checked = rt::checking(|| self.visit::<P>(mode, c));
-        let invariants_ran = matches!(outcome, BuildOutcome::Pruned { .. }) && uses.invariants;
         if checked.is_ok() || invariants_ran {
             rt::check_next();
         } else {
