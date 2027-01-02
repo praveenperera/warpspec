@@ -1341,7 +1341,7 @@ Pull requests run a focused part of that matrix, and pushes to `master` and manu
 
 - A file in a crate selects the jobs that run that crate’s tests and the tests of every crate built against it. When the change reaches the `warpspec` command only through a dependency, the first shard of the `cli`, `check` and `tlc` suites stands for the rest.
 - A file under `tests/` selects each shard that holds its suite. A spec or TLC log selects the suites that name it.
-- A package that picks code by operating system also selects the macOS and Windows `core` jobs. The full batch packs the unit tests, CLI suites and `tests/tlc.rs` of each system into jobs by recorded duration, beside a job for the generator.
+- A package that picks code by operating system also selects the macOS and Windows `core` jobs. The full batch packs the unit tests, CLI suites and `tests/tlc.rs` of each system into jobs by recorded duration, beside a job for the generator. These jobs start without waiting for the quick checks.
 - Shared test code in `tests/support/`, the report schemas, the toolchain and cargo settings, the planner and any path that nothing claims run the whole matrix. Paths that no pull request job can fail on, such as documentation, are listed with a reason in `UNTESTED`.
 
 `scripts/test_ci_tests.py` compares this model with the commands each job runs, then checks it for every tracked file. It also plants failures and checks that a planned job fails, and compares the crate graph with the lockfiles. [What CI skips](fast-feedback.md#what-ci-skips) lists every check a pull request can go without and where it runs instead.

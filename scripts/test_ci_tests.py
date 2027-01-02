@@ -1240,6 +1240,13 @@ class JobShards(unittest.TestCase):
                 self.assertEqual(variables.read_text(), "CACHE_ON_FAILURE=true\n" * kept)
                 self.assertEqual(runs[-1] == "failed", any(broken(args) for args in runs[:-1]))
 
+    def test_platform_jobs_wait_for_no_linux_job(self):
+        workflow = (ci.ROOT / ".github/workflows/ci.yml").read_text()
+        for system in ("macos", "windows"):
+            block = workflow.split(f"\n  {system}:\n")[1].split("\n    steps:\n")[0]
+            self.assertIn("    needs: [preflight, choose-runner, test-plan]\n", block)
+            self.assertIn(f"include: ${{{{ fromJSON(needs.test-plan.outputs.{system}_matrix) }}}}", block)
+
     def test_platform_loads_are_balanced_around_the_longest_unit(self):
         for system in ("macos", "windows"):
             timings = ci.load_timings(f"{system}-cli")

@@ -650,9 +650,11 @@ jobs:
           cargo test --locked --no-fail-fast --release --manifest-path crates/host/Cargo.toml --features lean --test auto --test chaos --test checkpoint --test fp128 --test perf_worker_liveness --test spill --test stops
           cargo test --locked --no-fail-fast --release --manifest-path crates/host/Cargo.toml --features dynamic,lean --test model_abi
 
+  # macOS and Windows jobs build for themselves and take the longest, so they do not wait for
+  # quick-gate. A failure there wastes their runners, and waiting would end every batch later
   macos:
     if: needs.test-plan.outputs.run_macos == 'true'
-    needs: [preflight, choose-runner, test-plan, quick-gate]
+    needs: [preflight, choose-runner, test-plan]
     name: macos (${{ matrix.name }})
     strategy:
       fail-fast: false
@@ -737,7 +739,7 @@ jobs:
 
   windows:
     if: needs.test-plan.outputs.run_windows == 'true'
-    needs: [preflight, choose-runner, test-plan, quick-gate]
+    needs: [preflight, choose-runner, test-plan]
     name: windows (${{ matrix.name }})
     strategy:
       fail-fast: false

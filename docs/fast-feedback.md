@@ -134,6 +134,9 @@ there would end the batch later. A `generator` job on each system runs the tests
 New cases get the suite median weight. Plan totals estimate serial work and
 exclude compilation and runner queues.
 
+macOS and Windows jobs start beside `quick-gate`, not after it, so a commit that fails the gate
+still uses their runners. Waiting would end every full batch about 6 minutes later.
+
 A job saves its dependency cache once everything is built, also when a test fails. GitHub keeps
 a branch's caches for that branch alone, except for those of `master`, which every branch reads.
 
