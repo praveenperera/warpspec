@@ -234,13 +234,21 @@ impl DeviceStop {
     /// driver failures, metadata corruption, request mismatches, or contradictory evidence
     /// (which must stop in both forced and automatic modes)
     pub fn decline_blocker(&self) -> Option<warpspec_lir::Blocker> {
-        use warpspec_lir::gpu::Kind;
+        use warpspec_lir::gpu::{Kind, SubjectKind};
         match self {
             Self::Lowering(b) | Self::Options(b) | Self::Nvrtc(b) => Some((**b).clone()),
             Self::Device(m) | Self::Arch(m) => Some(cpu_blocker(Kind::Device, m)),
             Self::Load(m) => Some(cpu_blocker(Kind::KernelCompile, m)),
             Self::Memory(m) => Some(cpu_blocker(Kind::Capacity, m)),
-            Self::Evidence(e @ Evidence::TraceLimit(_)) => Some(cpu_blocker(Kind::Capacity, e)),
+            Self::Evidence(e @ Evidence::TraceLimit(_)) => Some(
+                warpspec_lir::Blocker::new(
+                    Kind::Capacity,
+                    e.to_string(),
+                    "raise --trace-limit, which bounds the states the trace search keeps, or \
+                     run with --cpu",
+                )
+                .about(SubjectKind::Flag, "--trace-limit"),
+            ),
             Self::Metadata(Metadata::Checks(checks)) => Some(checks.blocker("GPU")),
             Self::InitView => Some(cpu_blocker(Kind::UnsupportedConstruct, self)),
             // known outcomes the GPU's evidence format does not carry: the GPU model has no

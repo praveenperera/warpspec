@@ -41,7 +41,7 @@ mod sim;
 pub mod toolchain;
 
 #[allow(unused_imports)]
-pub use options::{MetalLimits, MetalSizes, SearchOptions, Spill, Visited};
+pub use options::{MetalLimits, MetalSizes, SearchOptions, Spill, TraceLimit, Visited};
 pub use result::{
     DeviceExit, DeviceStop, Disagreement, Evidence, GraphSize, LevelProgress, PassEnd, live_stop,
     settle, settle_with,
@@ -264,11 +264,6 @@ impl Runs {
     }
 }
 
-/// Most states an ordered trace walk keeps to find the failure TLC meets first, as many as
-/// the CPU runner's trace search keeps by default. The walk holds every build it checks, so
-/// without a bound a late failure in a large model could take all of the host's memory
-const TRACE_LIMIT: NonZeroU64 = NonZeroU64::new(warpspec_trace::search::DEFAULT_LIMIT).unwrap();
-
 /// A GPU run bound to the supervisor's request and to the model it was admitted for
 #[derive(Debug)]
 pub struct DeviceRequest<'m> {
@@ -426,7 +421,7 @@ impl<'m> DeviceRequest<'m> {
             claim,
             Admitted::Runnable(gpu),
             ConstraintNames::default(),
-            TRACE_LIMIT,
+            TraceLimit::default().states(),
             Runs::Walks,
         )
     }
@@ -582,8 +577,7 @@ impl Artifacts {
             claim,
             admitted,
             constraints,
-            // preflight refuses --trace-limit until device search wires a user cap
-            TRACE_LIMIT,
+            options.trace_limit.states(),
             runs,
         )?;
         Ok(match runs {

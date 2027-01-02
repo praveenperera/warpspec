@@ -4,7 +4,7 @@
 //! [`MayInterpret`] has no constructor outside this file, so a caller that hands a check to the
 //! interpreter holds the decision made here rather than one of its own
 use super::Route;
-use crate::device::{SearchOptions, Spill, Visited};
+use crate::device::{SearchOptions, Spill, TraceLimit, Visited};
 use crate::request::{Asked, Backend, Cpu, CpuChoice, Features, Mode, Request, Table};
 use crate::runner::storage::{self, Memory, Storage, Table as Keys};
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
@@ -317,8 +317,7 @@ pub(super) fn preflight(r: &Request) -> Result<Plan, Refusal> {
         checkpoint,
         checkpoint_interval,
         recover,
-        // omits long traces from the report, which changes no search
-        trace_limit: _,
+        trace_limit,
         build_only: _,
         gpu_report: _,
     } = &r.features;
@@ -356,6 +355,7 @@ pub(super) fn preflight(r: &Request) -> Result<Plan, Refusal> {
         },
         frontier,
         threads: NonZeroUsize::new(r.options.workers as usize).unwrap_or(NonZeroUsize::MIN),
+        trace_limit: TraceLimit::asked(*trace_limit),
     };
     let memory = match (&r.storage.spill, auto_ram) {
         (None, None) => Memory::Automatic,

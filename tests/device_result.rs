@@ -1672,6 +1672,10 @@ fn a_failure_past_the_trace_limit_is_a_capacity_decline() {
     ));
     let blocker = stop.decline_blocker().expect("the CPU can still answer");
     assert_eq!(blocker.kind, warpspec_lir::gpu::Kind::Capacity);
+    assert!(
+        blocker.hint.starts_with("raise --trace-limit"),
+        "{blocker:?}"
+    );
 }
 
 /// A tracer whose device has no memory for the ordered walk's buffers

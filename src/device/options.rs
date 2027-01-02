@@ -25,6 +25,38 @@ pub struct SearchOptions {
     pub frontier: Option<NonZeroU64>,
     /// The host threads CUDA's spill tier sorts and decodes with
     pub threads: NonZeroUsize,
+    pub trace_limit: TraceLimit,
+}
+
+/// The most states the ordered walk to a failure, or the graph behind a lasso, keeps in host
+/// memory
+///
+/// The walk decides which failure TLC meets first, so a `--trace-limit` below the default
+/// shortens what a report shows and never the walk. One above it lets the walk go further
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TraceLimit(NonZeroU64);
+
+impl Default for TraceLimit {
+    /// As many as the CPU runner's trace search keeps by default
+    fn default() -> Self {
+        Self(const { NonZeroU64::new(warpspec_trace::search::DEFAULT_LIMIT).unwrap() })
+    }
+}
+
+impl TraceLimit {
+    /// The limit under `--trace-limit`, when it is given
+    pub fn asked(states: Option<u64>) -> Self {
+        let default = Self::default().0;
+        Self(
+            states
+                .and_then(NonZeroU64::new)
+                .map_or(default, |n| n.max(default)),
+        )
+    }
+
+    pub fn states(self) -> NonZeroU64 {
+        self.0
+    }
 }
 
 /// Where a search keeps the states it has seen
@@ -61,6 +93,7 @@ impl Default for SearchOptions {
             },
             frontier: None,
             threads: NonZeroUsize::MIN,
+            trace_limit: TraceLimit::default(),
         }
     }
 }
