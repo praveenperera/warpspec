@@ -68,7 +68,7 @@ class FastLocal(unittest.TestCase):
             commit = ("-c", "user.name=Praveen Perera", "-c", "user.email=praveen@avencera.com",
                       "commit", "--no-gpg-sign", "-qm")
             ci.git(*commit, "Add inputs")
-            base = ci.head()
+            base = ci.head_commit()
             (ci.ROOT / "changed").write_text("after")
             ci.git("add", "changed")
             ci.git(*commit, "Change one input")
@@ -221,7 +221,7 @@ else:
     def test_pre_push_rejects_large_selection_before_other_checks(self) -> None:
         tests = binary("soundness_audit", [f"sample::t{i}" for i in range(201)])
         with patch.object(ci, "cargo", return_value="sample\n"), \
-                patch.object(ci, "head", return_value="abc123"), \
+                patch.object(ci, "head_commit", return_value="abc123"), \
                 patch.object(ci, "listed", return_value=tests), patch.object(ci, "run_exact") as run, \
                 patch.object(subprocess, "run") as checks, redirect_stderr(io.StringIO()) as log, \
                 self.assertRaises(SystemExit):
@@ -301,7 +301,7 @@ else:
         with patch.object(ci, "cargo", return_value="sample\n"), \
                 patch.object(ci, "listed", return_value=tests) as listed, \
                 patch.object(subprocess, "run") as checks, \
-                patch.object(ci, "head", return_value="abc123"), \
+                patch.object(ci, "head_commit", return_value="abc123"), \
                 patch.object(ci, "run_exact") as run, redirect_stdout(io.StringIO()) as out, \
                 redirect_stderr(io.StringIO()):
             ci.main(["pre-push", "origin/master"])
@@ -316,7 +316,7 @@ else:
 
     def test_no_modules_does_not_build_and_changed_head_cannot_pass(self) -> None:
         with patch.object(ci, "cargo", return_value=""), patch.object(ci, "listed") as listed, \
-                patch.object(ci, "head", side_effect=["before", "after"]), \
+                patch.object(ci, "head_commit", side_effect=["before", "after"]), \
                 patch.object(subprocess, "run"), redirect_stdout(io.StringIO()) as out, \
                 redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             ci.main(["pre-push", "origin/master"])
@@ -995,11 +995,19 @@ class TimingWeightedShards(unittest.TestCase):
             cli.write_text("#!/bin/sh\n")
             exe.write_text("#!/bin/sh\n")
             manifest = root / "prebuilt-manifest.json"
-            manifest.write_text(json.dumps({
-                "warpspec": "target/ci-test/warpspec",
-                "suites": {"check": "target/ci-test/deps/check-123"},
-            }))
+            built = {"warpspec": "target/ci-test/warpspec",
+                     "suites": {"check": "target/ci-test/deps/check-123"}}
+            for commit in ({}, {"commit_sha": "b" * 40}):
+                manifest.write_text(json.dumps(built | commit))
+                with patch.object(ci, "ROOT", root), \
+                        patch.object(ci, "head_commit", return_value="a" * 40), \
+                        patch.dict(os.environ, WARPSPEC_PREBUILT_MANIFEST=str(manifest)), \
+                        redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+                    ci.listed("check")
+                self.assertIn(f"not {'a' * 40}", err.getvalue())
+            manifest.write_text(json.dumps(built | {"commit_sha": "a" * 40}))
             with patch.object(ci, "ROOT", root), \
+                    patch.object(ci, "head_commit", return_value="a" * 40), \
                     patch.dict(os.environ, WARPSPEC_PREBUILT_MANIFEST=str(manifest)), \
                     patch.object(ci, "cargo") as cargo_mock, \
                     patch.object(subprocess, "check_output", return_value="a: test\nb: test\n"):

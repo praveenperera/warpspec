@@ -798,6 +798,10 @@ class TestBinary:
     names: list[str]
 
 
+def head_commit() -> str:
+    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+
+
 def build_linux_bins(out_dir: str) -> None:
     """Compile warpspec and sharded Linux test binaries once and stage them with a manifest."""
     import shutil
@@ -838,6 +842,7 @@ def build_linux_bins(out_dir: str) -> None:
         return str(rel)
 
     manifest = {
+        "commit_sha": head_commit(),
         "warpspec": stage(cli_bin),
         "suites": {name: stage(exe) for name, exe in sorted(suites.items())},
     }
@@ -848,6 +853,9 @@ def listed(suite: str) -> TestBinary:
     """Compile once and use Cargo's exact artifact for both preflight and execution."""
     if manifest_env := os.environ.get("WARPSPEC_PREBUILT_MANIFEST"):
         manifest = json.loads(Path(manifest_env).read_text())
+        built, head = manifest.get("commit_sha"), head_commit()
+        if built != head:
+            fail(f"prebuilt manifest {manifest_env} is of commit {built}, not {head}")
         rel = manifest.get("suites", {}).get(suite)
         if rel is None:
             fail(f"prebuilt manifest {manifest_env} lacks suite {suite}")
@@ -1279,16 +1287,12 @@ def audit(requested: set[str], shard: str | None, full: bool, *,
     return len(selected)
 
 
-def head() -> str:
-    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
-
-
 def local_audit(base: str, full: bool, pre_push: bool) -> None:
-    sha = head() if pre_push else None
+    sha = head_commit() if pre_push else None
     modules = cargo("xtask", "select-audit", "--base", base, capture=True)
     count = audit(set(modules.splitlines()), None, full, pre_push_base=base if pre_push else None)
     if pre_push:
-        if sha != head():
+        if sha != head_commit():
             fail("HEAD changed during pre-push. Run just pre-push again.")
         print(f"Passed at {sha}: fmt, clippy, architecture, internal IDs, scripts, "
               f"touched crates, audit policy, {count} affected audit tests")
@@ -1322,7 +1326,7 @@ def git_paths(*args: str) -> set[str]:
 
 
 def snapshot(base: str) -> tuple[set[str], str]:
-    revision = head()
+    revision = head_commit()
     diff = ("diff", "--name-only", "--no-renames", "-z")
     committed = git_paths(*diff, f"{base}...{revision}", "--")
     dirty = (git_paths(*diff, "--cached", "--") | git_paths(*diff, "--")
