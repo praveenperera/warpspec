@@ -19,9 +19,11 @@ A compiler defect, damaged search evidence, failed output write or inconsistent 
 3. **Known TLC soundness bugs and artificial implementation limits.** Where TLC itself produces an unsound verdict or hits an artificial JVM or implementation ceiling—such as TLC's integer overflow when sizing temporal formulas in upstream `Github742`, or TLC's 32-bit numeral limit when `--tlc-ints` is off—WarpSpec computes the mathematically sound result when supported, or refuses narrowly rather than copying TLC's wrong answer.
 4. **Non-semantic differences.** Arbitrary choices between equally valid counterexamples, JVM exception class names in diagnostic text, and formatting details outside the supported CLI contract are not treated as compatibility defects. Selected counterexamples and observable model effects are still validated.
 
-## Wide universal actions
+## Universal actions
 
-For an action over a single wide integer interval, TLC walks the lowest member first and then the other members from highest to lowest. When the bounds are known at compile time, compiled WarpSpec carries the first member's assignments into the reverse loop. A path that reaches the end of a loop member with a newly assigned variable requires the interpreter, which can carry that binding to subsequent members. Automatic selection falls back when it reaches such a path. A forced compiled backend stops as unsupported.
+Where TLC walks a `\A` as an action, not as a value, it takes the contexts in this order: the first, then the last to the second. Each bound's members come in TLC's order, and the first bound varies fastest. The members of every tuple bound are taken apart before the first context is walked. Compiled WarpSpec keeps this order for bounds known at compile time and for bounds the run decides, such as a set a variable holds, so it meets the error or the false test TLC meets.
+
+Where the body assigns, the first context's assignments carry into the others. A path that reaches the end of a later context with a newly assigned variable needs the interpreter, which can carry that binding on. Automatic selection falls back when it reaches such a path. A forced compiled backend stops as unsupported. Where a body has several paths, an error on a path after the first stops a compiled run too, as what follows decides whether TLC takes that path up.
 
 ## Set display and counterexamples
 

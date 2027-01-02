@@ -113,8 +113,11 @@ impl Visit<'_> for Bounds<'_> {
                         continue;
                     }
                     FoldPlan::Value { seed, sort, source } => {
-                        if let FoldSource::Members(plan) = source {
-                            self.plan(plan);
+                        match source {
+                            FoldSource::Members(plan) | FoldSource::Backward(plan) => {
+                                self.plan(plan)
+                            }
+                            FoldSource::Copies { .. } => {}
                         }
                         let info = self.fold(*acc, sort, seed, body);
                         if matches!(sort, Sort::Seq(_)) {

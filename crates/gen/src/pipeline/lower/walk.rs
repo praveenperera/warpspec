@@ -151,6 +151,17 @@ struct Undecided<'a> {
     open: bool,
 }
 
+/// How far a loop over the contexts of a plan goes, and which way
+#[derive(Clone, Copy)]
+enum Course<'a> {
+    /// Every context in order
+    Whole,
+    /// In order until the quantifier is decided
+    Until(Undecided<'a>),
+    /// Every context, from the last to the first
+    Backward,
+}
+
 /// The VIEW's block and the packed key its value is stored in
 pub struct ViewKey<'m> {
     pub body: &'m Block,
@@ -537,15 +548,20 @@ impl<'m> Ctx<'m> {
                 if !forall
                     && let Some(domain) = self.tagged_domain(b, plan, leading_conjunct(body))?
                 {
-                    self.nest(b, &[domain], Some(until), &step)
+                    self.nest(b, &[domain], Course::Until(until), &step)
                 } else {
-                    self.plan(b, &plan.bounds, Some(until), &step)
+                    self.plan(b, &plan.bounds, Course::Until(until), &step)
                 }
             }
             FoldPlan::Value { source, .. } => match source {
-                FoldSource::Members(plan) => self.plan(b, &plan.bounds, None, &|cx, b| {
+                FoldSource::Members(plan) => self.plan(b, &plan.bounds, Course::Whole, &|cx, b| {
                     cx.fold_step(b, body, &local, &rep)
                 }),
+                FoldSource::Backward(plan) => {
+                    self.plan(b, &plan.bounds, Course::Backward, &|cx, b| {
+                        cx.fold_step(b, body, &local, &rep)
+                    })
+                }
                 FoldSource::Copies { count, invalid } => {
                     let n = self.int(count)?;
                     self.guard_fail(b, n.clone().gt(StagedVal::i64(0))?, Some(*invalid))?;

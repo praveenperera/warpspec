@@ -210,6 +210,9 @@ pub enum FoldPlan {
 pub enum FoldSource {
     /// The members in the order of a proven listing
     Members(IterPlan),
+    /// The contexts from the last to the first, as TLC walks those of a universal action that
+    /// follow the first
+    Backward(IterPlan),
     /// Raise at this key if its multiplicity is not positive
     Copies {
         count: CoreVal,

@@ -1042,31 +1042,51 @@ pub fn add(
     }
 }
 
-/// Runs `body` with the position of each member of the bits `x`, in order, until `go` no
-/// longer holds
+/// Which way [`each`] goes over the members, and how far
+pub enum Way {
+    /// From the lowest to the highest
+    Up,
+    /// Up until the condition no longer holds
+    While(StagedVal),
+    /// From the highest to the lowest
+    Down,
+}
+
+/// Runs `body` with the position of each member of the bits `x`, in the order of `way`
 pub fn each(
     b: &mut BlockBuilder<'_, '_>,
     bits: &Bits,
-    go: Option<&StagedVal>,
+    way: &Way,
     x: &StagedVal,
     body: &mut dyn FnMut(&mut BlockBuilder<'_, '_>, StagedVal) -> BuildResult<()>,
 ) -> BuildResult<()> {
     let mut word = |b: &mut BlockBuilder<'_, '_>, w: StagedVal, from: Option<StagedVal>| {
         let rest = b.let_val("rest", w)?;
         let more = rest.get().ne(u64v(0))?;
-        let more = match go {
-            Some(go) => more.and(go.clone())?,
-            None => more,
+        let more = match way {
+            Way::While(go) => more.and(go.clone())?,
+            Way::Up | Way::Down => more,
         };
         b.while_loop(more, |b| {
-            let zeros = TypedVal::<u64>::from_val(rest.get())?.trailing_zeros();
-            let pos = zeros.into_val().cast(Int::U64)?;
+            let left = TypedVal::<u64>::from_val(rest.get())?;
+            let pos = match way {
+                Way::Up | Way::While(_) => left.trailing_zeros().into_val().cast(Int::U64)?,
+                Way::Down => {
+                    u64v(63).wrapping_sub(left.leading_zeros().into_val().cast(Int::U64)?)?
+                }
+            };
             let at = match &from {
                 Some(from) => pos.wrapping_add(from.clone())?,
                 None => pos,
             };
             let at = b.let_val("at", at)?;
-            let next = rest.get().bit_and(rest.get().wrapping_sub(u64v(1))?)?;
+            let next = match way {
+                Way::Up | Way::While(_) => rest.get().bit_and(rest.get().wrapping_sub(u64v(1))?)?,
+                Way::Down => {
+                    let place = at.get().bit_and(u64v(63))?;
+                    rest.get().bit_xor(u64v(1).shift_left(place)?)?
+                }
+            };
             b.assign_local(&rest, next)?;
             body(b, at.get())
         })
@@ -1077,12 +1097,15 @@ pub fn each(
             b.if_then(any, |b| {
                 let idx = b.let_val("w", u64v(0))?;
                 let cont = idx.get().lt(u64v(words.len() as u64))?;
-                let cont = match go {
-                    Some(go) => cont.and(go.clone())?,
-                    None => cont,
+                let cont = match way {
+                    Way::While(go) => cont.and(go.clone())?,
+                    Way::Up | Way::Down => cont,
                 };
                 b.while_loop(cont, |b| {
-                    let i = idx.get();
+                    let i = match way {
+                        Way::Up | Way::While(_) => idx.get(),
+                        Way::Down => u64v(words.len() as u64 - 1).wrapping_sub(idx.get())?,
+                    };
                     let from = b.share("base", i.clone().shift_left(u64v(6))?)?;
                     word(b, x.clone().index(i)?, Some(from))?;
                     b.assign_local(&idx, idx.get().wrapping_add(u64v(1))?)

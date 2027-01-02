@@ -17,6 +17,7 @@
 
 #![deny(clippy::wildcard_enum_match_arm)]
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::rc::Rc;
 
@@ -36,15 +37,16 @@ use warpspec_sema::startup::CompilerInput;
 use warpspec_value::canon::CanonValue;
 
 use super::env::{Bound, Callable, Env, FrameAlloc, LazyArgument, Scoped, let_frame, lookup, push};
-use super::sets::Stream;
+use super::sets::{Stream, stmts_pure};
 use super::value::{Demand, static_domains};
 use super::{
     Binding, Fails, Halt, InitExpansion, MAX_UNROLL, Mode, R, Spec, St, UnionOrder, WitnessUnion,
-    WitnessValue, judge_prefix, prefix, sorts, static_bool, static_int, too_large, unsupported,
+    WitnessValue, judge_prefix, prefix, sorts, static_bool, too_large, unsupported,
 };
 use crate::pipeline::core_ir::{
     Action, Bound as PlanBound, CoreBinOp, CoreExpr, CoreVal, Domain, EffectPhase, FoldSource,
-    Generated, IterPlan, Judge, LoopPlan, MANY, Seek, Sort, Stmt, action_raises, each_action_stmt,
+    Generated, IterPlan, Judge, LoopPlan, MANY, Seek, Sort, Stmt, action_needs_runtime,
+    action_raises, each_action_stmt,
 };
 use crate::pipeline::types::TrapReason;
 
@@ -96,15 +98,14 @@ pub(super) enum Cont<'a> {
     Found,
     /// The end of the body of a universal action, which found this many variables assigned
     Passed(usize),
+    /// [`Self::Passed`] where what is asked is whether some path assigns another variable
+    Assigned(usize, Rc<Cell<bool>>),
     Then(&'a Expr, Env<'a>, Rc<Cont<'a>>),
-    /// The rest of a wide interval after the first member
+    /// The members of a universal action after the first, which the path has walked
     ForallTail {
-        binds: &'a [Bind],
+        rest: Contexts<'a>,
         body: &'a Expr,
         env: Env<'a>,
-        first: i32,
-        last: i32,
-        site: ExprId,
         next: Rc<Cont<'a>>,
     },
     /// The part of `<<A>>_v` after A: v has another value in the successor, as far as the path
@@ -135,6 +136,7 @@ impl<'a> Cont<'a> {
             | Self::Unchanged(..)
             | Self::Found
             | Self::Passed(_)
+            | Self::Assigned(..)
             | Self::ForallTail { .. } => {
                 unsupported("action composition in a witness or subscript")
             }
@@ -180,7 +182,7 @@ impl<'a> Cont<'a> {
                 Self::Done | Self::Count | Self::Collect | Self::Compose(..) | Self::From(..) => {
                     return true;
                 }
-                Self::Found | Self::Passed(_) => return false,
+                Self::Found | Self::Passed(_) | Self::Assigned(..) => return false,
                 Self::Then(_, _, rest)
                 | Self::ForallTail { next: rest, .. }
                 | Self::Changed(_, _, rest)
@@ -192,9 +194,23 @@ impl<'a> Cont<'a> {
 
 type Unchanged<'a> = Rc<[Part<'a, Env<'a>>]>;
 
-enum ForallDomains {
-    Unordered(Vec<Domain>),
-    IntervalTail { first: i32, last: i32 },
+/// The contexts of a universal action, without the first where the path has walked it
+#[derive(Clone)]
+pub(super) struct Contexts<'a> {
+    binds: &'a [Bind],
+    domains: Vec<Domain>,
+    walked: Option<Vec<CoreVal>>,
+    id: Option<ExprId>,
+}
+
+/// What the body of a universal action does in one of its contexts
+struct Survey {
+    /// It is a test, with one path at most
+    single: bool,
+    /// Which context comes first may show
+    ordered: bool,
+    /// It may assign a variable the path has not assigned
+    assigns: bool,
 }
 
 // UNCHANGED retains the frames of expressions compared later, so allocate
@@ -343,6 +359,10 @@ impl<'a> Spec<'a> {
                 true => Ok(Action::Found),
                 false => unsupported("a new assignment inside a universal action loop"),
             },
+            Cont::Assigned(n, more) => {
+                more.set(more.get() || st.primed.iter().flatten().count() != *n);
+                Ok(Action::Found)
+            }
             Cont::Changed(v, env, rest) => {
                 if self.intermediate.is_some() {
                     return unsupported("an action subscript evaluated on an intermediate state");
@@ -353,27 +373,11 @@ impl<'a> Spec<'a> {
             }
             Cont::Then(e, env, rest) => self.act(e, env, rest.clone(), st),
             Cont::ForallTail {
-                binds,
+                rest,
                 body,
                 env,
-                first,
-                last,
-                site,
                 next,
-            } => self.forall_loop(
-                (
-                    binds,
-                    ForallDomains::IntervalTail {
-                        first: *first,
-                        last: *last,
-                    },
-                ),
-                body,
-                env,
-                next.clone(),
-                st,
-                Some(*site),
-            ),
+            } => self.forall_test(rest, body, env, next.clone(), st),
             Cont::Unchanged(parts, at, e, rest) => {
                 self.unchanged(parts.clone(), *at, e, rest.clone(), st)
             }
@@ -1123,33 +1127,13 @@ impl<'a> Spec<'a> {
             if self.intermediate.is_some() {
                 return unsupported("a dynamic universal on an intermediate state");
             }
-            if let ([bind], [Domain::Interval { lo, hi }]) = (binds, domains.as_slice())
-                && !bind.tuple
-                && let (Some(first), Some(last)) = (static_int(lo), static_int(hi))
-                && first < last
-            {
-                // Walk the first member as an action so each path carries its assignments
-                // into the tail and then into the rest of the original continuation.
-                let benv = self.bind_context(binds, &[self.tree.int(first)], env, id)?;
-                let tail = Rc::new(Cont::ForallTail {
-                    binds,
-                    body,
-                    env: env.clone(),
-                    first,
-                    last,
-                    site: e.id(),
-                    next: k,
-                });
-                return self.act(body, &benv, tail, st);
-            }
-            return self.forall_loop(
-                (binds, ForallDomains::Unordered(domains)),
-                body,
-                env,
-                k,
-                st,
+            let contexts = Contexts {
+                binds,
+                domains,
+                walked: None,
                 id,
-            );
+            };
+            return self.forall_over(contexts, body, env, k, st);
         };
         let contexts = self.contexts(&statics)?;
         let mut envs = Vec::with_capacity(contexts.len());
@@ -1187,84 +1171,154 @@ impl<'a> Spec<'a> {
         self.next_conj(k, st)
     }
 
-    /// A universal action loop tests members with the assignments already made. A single
-    /// path per member can stop at the first false test. With multiple paths, count only
-    /// where reordering the paths cannot change a reported error or effect.
-    fn forall_loop(
+    /// What `body` does in any one of `contexts`, seen without running it
+    fn survey(
         &mut self,
-        (binds, domains): (&'a [Bind], ForallDomains),
+        contexts: &Contexts<'a>,
+        body: &'a Expr,
+        env: &Env<'a>,
+        st: &St<'a>,
+    ) -> R<Survey> {
+        let id = contexts.id;
+        let more = Rc::new(Cell::new(false));
+        let assigned = st.primed.iter().flatten().count();
+        let done = Rc::new(Cont::Assigned(assigned, more.clone()));
+        let walk = self.trial(|s| {
+            let (_, members) = s.plan(contexts.domains.clone());
+            s.looped(|s| {
+                s.region(|s| {
+                    let benv = s.bind_members(contexts.binds, members, env, id)?;
+                    s.act(body, &benv, done, st.clone())
+                })
+            })
+        })?;
+        Ok(Survey {
+            single: one_path(&walk),
+            ordered: action_raises(&walk) || action_needs_runtime(&walk),
+            assigns: more.get(),
+        })
+    }
+
+    /// Takes the members of the tuple bounds of every context apart, as TLC does before it
+    /// walks the first context
+    fn take_apart(&mut self, contexts: &Contexts<'a>, env: &Env<'a>) -> R<()> {
+        let id = contexts.id;
+        if contexts.binds.iter().all(|b| !b.tuple) {
+            return Ok(());
+        }
+        let (plan, members) = self.plan(contexts.domains.clone());
+        let body = self.looped(|s| {
+            s.block(|s| {
+                s.bind_members(contexts.binds, members, env, id)?;
+                Ok(s.bool(true))
+            })
+        })?;
+        if !stmts_pure(&body.stmts) {
+            let acc = self.b.fresh_temp(Sort::Bool);
+            self.b.push(Stmt::quantifier(acc, true, plan, body));
+        }
+        Ok(())
+    }
+
+    /// Whether `domains` have a context
+    fn inhabited(&mut self, domains: &[Domain], id: Option<ExprId>) -> R<CoreVal> {
+        domains.iter().try_fold(self.bool(true), |acc, domain| {
+            self.short(true, acc, |s| match domain {
+                Domain::Set(set) => {
+                    let empty = s.is_empty_set(set, id)?;
+                    Ok(s.not(empty))
+                }
+                Domain::Interval { lo, hi } => s.compare(CoreBinOp::Le, lo.clone(), hi.clone(), id),
+            })
+        })
+    }
+
+    /// The first context of `domains`, which have one
+    fn first_context(&mut self, domains: &[Domain], id: Option<ExprId>) -> R<Vec<CoreVal>> {
+        (domains.iter())
+            .map(|domain| match domain {
+                Domain::Set(set) => self.least(set.clone(), id),
+                Domain::Interval { lo, .. } => Ok(lo.clone()),
+            })
+            .collect()
+    }
+
+    /// A universal action over domains known only at run time. Where its body assigns, the
+    /// path walks the first context as an action, and the others test what it assigned. Where
+    /// the body assigns nothing, all of them are one test
+    fn forall_over(
+        &mut self,
+        contexts: Contexts<'a>,
         body: &'a Expr,
         env: &Env<'a>,
         k: Rc<Cont<'a>>,
         st: St<'a>,
-        id: Option<ExprId>,
     ) -> A {
+        let id = contexts.id;
         if !st.mode.action() {
             return unsupported("a universal action over a set known only at run time in Init");
         }
-        let (domains, reversed) = match domains {
-            ForallDomains::Unordered(domains) => (domains, false),
-            ForallDomains::IntervalTail { first, last } => {
-                // Complementing both endpoints reverses the interval. The first member
-                // is already walked, and first < last ensures first + 1 fits.
-                let lo = CoreVal::Static(self.tree.int(!last));
-                let hi = CoreVal::Static(self.tree.int(!(first + 1)));
-                (vec![Domain::Interval { lo, hi }], true)
-            }
-        };
-        let assigned = |st: &St<'a>| st.primed.iter().flatten().count();
-        let done = Rc::new(Cont::Passed(assigned(&st)));
-        let passes = |s: &mut Self, mut members: Vec<CoreVal>| {
-            if reversed {
-                let minus_one = CoreVal::Static(s.tree.int(-1));
-                let reverse = CoreExpr::Binary(CoreBinOp::Sub, minus_one, members[0].clone());
-                members[0] = s.bind(reverse, Sort::Int);
-            }
-            let benv = s.bind_members(binds, members, env, id)?;
-            s.region(|s| s.act(body, &benv, done.clone(), st.clone()))
-        };
-        // one path for each member at most is a test, which stops at the first that fails
-        let single = self.trial(|s| {
-            let (_, members) = s.plan(domains.clone());
-            s.looped(|s| passes(s, members)).map(|a| one_path(&a))
-        })?;
-        let ways = self.order_free(reversed && single, id, |s| {
-            let (plan, members) = s.plan(domains);
-            if single {
-                let acc = s.b.fresh_temp(Sort::Bool);
-                let body = s.looped(|s| {
-                    s.block(|s| {
-                        let search = passes(s, members)?;
-                        Ok(s.witness(Seek::Any, search))
-                    })
-                })?;
-                s.b.push(Stmt::quantifier(acc, true, plan, body));
-                return Ok(CoreVal::Dynamic(acc, Sort::Bool));
-            }
-            let one = CoreVal::Static(s.tree.int(1));
-            s.fold_loop(one, FoldSource::Members(plan), id, |s, acc| {
-                let zero = CoreVal::Static(s.tree.int(0));
-                let none = s.eq(acc.clone(), zero.clone(), id)?;
-                s.cond(
-                    none,
-                    |_| Ok(zero),
-                    |s| {
-                        let search = passes(s, members.clone())?;
-                        let ways = s.witness(Seek::Count, search);
-                        let few = CoreVal::Static(s.tree.int(MANY - 1));
-                        for n in [&ways, &acc] {
-                            let fits = s.compare(CoreBinOp::Le, n.clone(), few.clone(), id)?;
-                            let what = "the ways a universal action holds";
-                            s.trap_unless(fits, TrapReason::Capacity, what, id)?;
-                        }
-                        s.arith(CoreBinOp::Mul, acc, ways, id)
-                    },
-                )
-            })
-        })?;
-        if single {
-            return self.guarded(ways, k, st);
+        self.take_apart(&contexts, env)?;
+        if !self.survey(&contexts, body, env, &st)?.assigns {
+            return self.forall_test(&contexts, body, env, k, st);
         }
+        let inhabited = self.inhabited(&contexts.domains, id)?;
+        let none = k.clone();
+        let walk = |s: &mut Self, st: St<'a>| {
+            let first = s.first_context(&contexts.domains, id)?;
+            let benv = s.bind_members(contexts.binds, first.clone(), env, id)?;
+            let rest = Rc::new(Cont::ForallTail {
+                rest: Contexts {
+                    walked: Some(first),
+                    ..contexts
+                },
+                body,
+                env: env.clone(),
+                next: k,
+            });
+            s.act(body, &benv, rest, st)
+        };
+        match static_bool(&inhabited) {
+            Some(true) => walk(self, st),
+            Some(false) => self.next_conj(none, st),
+            None => {
+                let then = self.branch(|s| walk(s, st.clone()))?;
+                let els = self.branch(|s| s.next_conj(none, st))?;
+                Ok(Action::If {
+                    cond: inhabited,
+                    then: Box::new(then),
+                    els: Box::new(els),
+                })
+            }
+        }
+    }
+
+    /// Goes on with the path once for each way `contexts` hold together, which assign nothing
+    fn forall_test(
+        &mut self,
+        contexts: &Contexts<'a>,
+        body: &'a Expr,
+        env: &Env<'a>,
+        k: Rc<Cont<'a>>,
+        st: St<'a>,
+    ) -> A {
+        let id = contexts.id;
+        let survey = self.survey(contexts, body, env, &st)?;
+        // TLC goes down the first path of each context before it takes up another, so this walk
+        // meets the errors TLC meets on the way to the first path through all of them
+        let holds = match survey.ordered {
+            true => Some(self.holds_in_order(contexts, body, env, &st)?),
+            false => None,
+        };
+        if survey.single {
+            let holds = match holds {
+                Some(holds) => holds,
+                None => self.holds_in_any_order(contexts, body, env, &st)?,
+            };
+            return self.guarded(holds, k, st);
+        }
+        // whether TLC meets an error on a later path depends on what follows the first
+        let ways = self.order_free(false, id, |s| s.ways(contexts, body, env, &st))?;
         let lo = CoreVal::Static(self.tree.int(1));
         let (bound, _) = self.bound(Domain::Interval { lo, hi: ways });
         let body = self.looped(|s| s.region(|s| s.next_conj(k, st)))?;
@@ -1273,6 +1327,122 @@ impl<'a> Spec<'a> {
                 bounds: vec![bound],
             }),
             body: Box::new(body),
+        })
+    }
+
+    /// Looks for paths through `body` in the context of `members`. The one the path has walked
+    /// already counts as one path
+    fn context(
+        &mut self,
+        seek: Seek,
+        contexts: &Contexts<'a>,
+        members: Vec<CoreVal>,
+        body: &'a Expr,
+        env: &Env<'a>,
+        st: &St<'a>,
+    ) -> R<CoreVal> {
+        let id = contexts.id;
+        let skipped = match seek {
+            Seek::Any => self.bool(true),
+            Seek::Count => CoreVal::Static(self.tree.int(1)),
+        };
+        let mut again = self.bool(contexts.walked.is_some());
+        for (x, first) in members.iter().zip(contexts.walked.iter().flatten()) {
+            again = self.short(true, again, |s| s.eq(x.clone(), first.clone(), id))?;
+        }
+        self.cond(
+            again,
+            |_| Ok(skipped),
+            |s| {
+                let benv = s.bind_members(contexts.binds, members, env, id)?;
+                let done = Rc::new(Cont::Passed(st.primed.iter().flatten().count()));
+                let search = s.region(|s| s.act(body, &benv, done, st.clone()))?;
+                Ok(s.witness(seek, search))
+            },
+        )
+    }
+
+    /// Whether `body` has a path in every one of `contexts`, where no order of them shows
+    fn holds_in_any_order(
+        &mut self,
+        contexts: &Contexts<'a>,
+        body: &'a Expr,
+        env: &Env<'a>,
+        st: &St<'a>,
+    ) -> R<CoreVal> {
+        let (plan, members) = self.plan(contexts.domains.clone());
+        let acc = self.b.fresh_temp(Sort::Bool);
+        let body =
+            self.looped(|s| s.block(|s| s.context(Seek::Any, contexts, members, body, env, st)))?;
+        self.b.push(Stmt::quantifier(acc, true, plan, body));
+        Ok(CoreVal::Dynamic(acc, Sort::Bool))
+    }
+
+    /// Whether `body` has a path in every one of `contexts`, walked in TLC's order: the first,
+    /// then the last to the second
+    fn holds_in_order(
+        &mut self,
+        contexts: &Contexts<'a>,
+        body: &'a Expr,
+        env: &Env<'a>,
+        st: &St<'a>,
+    ) -> R<CoreVal> {
+        let id = contexts.id;
+        if contexts.walked.is_none() {
+            let inhabited = self.inhabited(&contexts.domains, id)?;
+            let none = self.bool(true);
+            return self.cond(
+                inhabited,
+                |s| {
+                    let first = s.first_context(&contexts.domains, id)?;
+                    let rest = Contexts {
+                        walked: Some(first.clone()),
+                        ..contexts.clone()
+                    };
+                    let holds = s.context(Seek::Any, contexts, first, body, env, st)?;
+                    s.short(true, holds, |s| s.holds_in_order(&rest, body, env, st))
+                },
+                |_| Ok(none),
+            );
+        }
+        let (plan, members) = self.plan(contexts.domains.clone());
+        let seed = self.bool(true);
+        self.fold_loop(seed, FoldSource::Backward(plan), id, |s, acc| {
+            s.short(true, acc, |s| {
+                s.context(Seek::Any, contexts, members.clone(), body, env, st)
+            })
+        })
+    }
+
+    /// The number of paths through `body` in all of `contexts`, one after another
+    fn ways(
+        &mut self,
+        contexts: &Contexts<'a>,
+        body: &'a Expr,
+        env: &Env<'a>,
+        st: &St<'a>,
+    ) -> R<CoreVal> {
+        let id = contexts.id;
+        let (plan, members) = self.plan(contexts.domains.clone());
+        let one = CoreVal::Static(self.tree.int(1));
+        self.fold_loop(one, FoldSource::Members(plan), id, |s, acc| {
+            let zero = CoreVal::Static(s.tree.int(0));
+            let none = s.eq(acc.clone(), zero.clone(), id)?;
+            s.cond(
+                none,
+                |_| Ok(zero),
+                |s| {
+                    let members = members.clone();
+                    let ways = s.context(Seek::Count, contexts, members, body, env, st)?;
+                    let few = CoreVal::Static(s.tree.int(MANY - 1));
+                    for n in [&ways, &acc] {
+                        let fits = s.compare(CoreBinOp::Le, n.clone(), few.clone(), id)?;
+                        let what = "the ways a universal action holds";
+                        s.trap_unless(fits, TrapReason::Capacity, what, id)?;
+                    }
+                    s.arith(CoreBinOp::Mul, acc, ways, id)
+                },
+            )
         })
     }
 

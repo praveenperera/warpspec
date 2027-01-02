@@ -19,7 +19,7 @@ use super::super::state::Field;
 use super::super::stop::{LR, bug, carry};
 use super::fail::PrunedChecks;
 use super::iterate::Witnesses;
-use super::{Ctx, Ending, Lowering, u64v};
+use super::{Course, Ctx, Ending, Lowering, u64v};
 use crate::pipeline::core_ir::emission::Storage;
 use crate::pipeline::core_ir::{Action, CoreVal, Generated, Judge, MANY, TempId};
 use crate::pipeline::types::Sort;
@@ -220,8 +220,8 @@ impl<'m> Ctx<'m> {
                     None
                 };
                 match self.tagged_domain(b, plan, guard)? {
-                    Some(domain) => self.nest(b, &[domain], None, &step),
-                    None => self.plan(b, &plan.bounds, None, &step),
+                    Some(domain) => self.nest(b, &[domain], Course::Whole, &step),
+                    None => self.plan(b, &plan.bounds, Course::Whole, &step),
                 }
             }
             Action::Found => match &self.found {

@@ -14,7 +14,7 @@ use super::super::rep::{Kind, Rep, SetRep, ints};
 use super::super::state::scalar_rep;
 use super::super::stop::{LR, bug, carry};
 use super::action::{Delivery, Measurement};
-use super::{Ctx, Undecided, Walked, u64v};
+use super::{Course, Ctx, Undecided, Walked, u64v};
 use crate::pipeline::core_ir::emission::{Emission, Factor};
 use crate::pipeline::core_ir::{
     Action, Bound, CoreBinOp, CoreExpr, CoreVal, Def, Domain, Generated, IterPlan, Seek, Stmt,
@@ -27,6 +27,11 @@ use crate::pipeline::types::Sort;
 pub(super) fn dense_axis(values: &[i64]) -> Option<(i64, i64)> {
     let (&lo, &hi) = (values.first()?, values.last()?);
     (u128::from(hi.abs_diff(lo)) + 1 == values.len() as u128).then_some((lo, hi))
+}
+
+/// The place as far from the end of `len` places as `i` is from their start
+pub(super) fn mirrored(len: StagedVal, i: StagedVal) -> BuildResult<StagedVal> {
+    len.wrapping_sub(u64v(1))?.wrapping_sub(i)
 }
 
 /// The witnesses a walk has found
@@ -80,13 +85,13 @@ impl<'m> Ctx<'m> {
     }
 
     /// Runs `body` once per context of `bounds`, the first bound varying fastest, each domain
-    /// read before any loop runs. A quantifier's `until` ends an interval's loop, which no
-    /// universe bounds, as soon as it is decided
+    /// read before any loop runs. A decided quantifier ends an interval's loop, which no
+    /// universe bounds, at once. A backward course visits the same contexts from the last
     pub(super) fn plan(
         &mut self,
         b: &mut BlockBuilder<'_, '_>,
         bounds: &[Bound],
-        until: Option<Undecided<'_>>,
+        course: Course<'_>,
         body: &dyn Fn(&mut Ctx<'m>, &mut BlockBuilder<'_, '_>) -> LR<()>,
     ) -> LR<()> {
         let mut doms = Vec::with_capacity(bounds.len());
@@ -111,7 +116,7 @@ impl<'m> Ctx<'m> {
             };
             doms.push((bound.elem, walked));
         }
-        self.nest(b, &doms, until, body)
+        self.nest(b, &doms, course, body)
     }
 
     /// The loops over `doms`, the last outermost
@@ -119,7 +124,7 @@ impl<'m> Ctx<'m> {
         &mut self,
         b: &mut BlockBuilder<'_, '_>,
         doms: &[(TempId, Walked)],
-        until: Option<Undecided<'_>>,
+        course: Course<'_>,
         body: &dyn Fn(&mut Ctx<'m>, &mut BlockBuilder<'_, '_>) -> LR<()>,
     ) -> LR<()> {
         let Some(((elem, walked), inner)) = doms.split_last() else {
@@ -129,31 +134,40 @@ impl<'m> Ctx<'m> {
             Walked::Set(rep, value) => (rep, value),
             Walked::Whole(xs) => {
                 let x = self.clone();
-                return self.each_at(b, xs.get(), &|b, _, member| {
+                let back = matches!(course, Course::Backward);
+                return self.each_at(b, xs.get(), back, &|b, _, member| {
                     let mut x = x.clone();
                     let local = b.let_val(&format!("v{}", elem.0), member)?;
                     x.bind(*elem, local, Rep::Handle)?;
-                    x.nest(b, inner, until, body)
+                    x.nest(b, inner, course, body)
                 });
             }
             Walked::Interval { lo, hi } => {
                 let mut x = self.clone();
                 return carry(|held| {
-                    // the cursor stops on `hi` itself, as one past it may be no integer
+                    // the cursor stops on the last itself, as one past it may be no integer
                     let more = b.let_val("more", lo.get().le(hi.get())?)?;
-                    let next = b.let_val("next", lo.get())?;
-                    let go = match until {
-                        Some(Undecided { acc, open }) => {
+                    let (start, step) = match course {
+                        Course::Whole | Course::Until(_) => (lo.get(), 1),
+                        Course::Backward => (hi.get(), -1),
+                    };
+                    let next = b.let_val("next", start)?;
+                    let go = match course {
+                        Course::Until(Undecided { acc, open }) => {
                             more.get().and(acc.get().eq(StagedVal::bool(open))?)?
                         }
-                        None => more.get(),
+                        Course::Whole | Course::Backward => more.get(),
                     };
                     b.while_loop(go, |b| {
                         let i = b.let_val(&format!("v{}", elem.0), next.get())?;
-                        b.assign_local(&more, i.get().lt(hi.get())?)?;
-                        b.assign_local(&next, i.get().wrapping_add(StagedVal::i64(1))?)?;
+                        let another = match course {
+                            Course::Whole | Course::Until(_) => i.get().lt(hi.get())?,
+                            Course::Backward => lo.get().lt(i.get())?,
+                        };
+                        b.assign_local(&more, another)?;
+                        b.assign_local(&next, i.get().wrapping_add(StagedVal::i64(step))?)?;
                         held.hold(x.bind(*elem, i, Rep::Int))?;
-                        held.hold(x.nest(b, inner, until, body))
+                        held.hold(x.nest(b, inner, course, body))
                     })
                 });
             }
@@ -161,11 +175,16 @@ impl<'m> Ctx<'m> {
         if let Rep::Members(member, _) = set {
             let mut x = self.clone();
             return carry(|held| {
-                b.for_range_val("i", u64v(0), mask.get().field(0)?, |b, i| {
-                    let v = mask.get().field(1)?.index(i)?;
+                let len = mask.get().field(0)?;
+                b.for_range_val("i", u64v(0), len.clone(), |b, i| {
+                    let at = match course {
+                        Course::Whole | Course::Until(_) => i,
+                        Course::Backward => mirrored(len, i)?,
+                    };
+                    let v = mask.get().field(1)?.index(at)?;
                     let local = b.let_val(&format!("v{}", elem.0), v)?;
                     held.hold(x.bind(*elem, local, (**member).clone()))?;
-                    held.hold(x.nest(b, inner, until, body))
+                    held.hold(x.nest(b, inner, course, body))
                 })
             });
         }
@@ -173,13 +192,16 @@ impl<'m> Ctx<'m> {
         let Some(bits) = Bits::of(set, &value, self.u())? else {
             return bug("loop without a set domain");
         };
-        let go = match until {
-            Some(Undecided { acc, open }) => Some(acc.get().eq(StagedVal::bool(open))?),
-            None => None,
+        let way = match course {
+            Course::Until(Undecided { acc, open }) => {
+                mask::Way::While(acc.get().eq(StagedVal::bool(open))?)
+            }
+            Course::Whole => mask::Way::Up,
+            Course::Backward => mask::Way::Down,
         };
         let x = self.clone();
         carry(|held| {
-            mask::each(b, &bits, go.as_ref(), &value, &mut |b, at| {
+            mask::each(b, &bits, &way, &value, &mut |b, at| {
                 let mut x = x.clone();
                 match set.as_set() {
                     Some(SetRep::Mask(id)) => held.hold(x.bind_member(b, *elem, id, at))?,
@@ -191,7 +213,7 @@ impl<'m> Ctx<'m> {
                         return held.hold(bug("a set of bits without a universe"));
                     }
                 }
-                held.hold(x.nest(b, inner, until, body))
+                held.hold(x.nest(b, inner, course, body))
             })
         })
     }
@@ -339,7 +361,7 @@ impl<'m> Ctx<'m> {
         let mut copies = TypedVal::lit(u64::from(repeat.copies));
         for &Factor { bound, stmt, cond } in &repeat.factors {
             let count = b.let_typed("matches", TypedVal::lit(0u64))?;
-            self.plan(b, std::slice::from_ref(bound), None, &|cx, b| {
+            self.plan(b, std::slice::from_ref(bound), Course::Whole, &|cx, b| {
                 cx.stmt(b, stmt)?;
                 let yes = TypedVal::<bool>::from_val(cx.boolean(cond)?)?;
                 b.assign_typed(

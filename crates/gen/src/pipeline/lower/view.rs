@@ -9,7 +9,7 @@ use warpspec_lir::build::{BlockBuilder, BuildResult, StagedLocal, StagedVal as V
 use warpspec_lir::ir::Int;
 use warpspec_value::canon::{CanonValue, Node};
 
-use super::mask::{Bits, each};
+use super::mask::{Bits, Way, each};
 use super::mix;
 use super::rep::{Rep, index};
 use super::stop::{LR, bug, carry};
@@ -179,7 +179,7 @@ impl Lowering<'_> {
                 let n = bits.clone().count()?.cast(Int::U64)?;
                 let h = start(b, LIST, n)?;
                 carry(|held| {
-                    each(b, &bits, None, &x, &mut |b, at| {
+                    each(b, &bits, &Way::Up, &x, &mut |b, at| {
                         let member = universe.member(b, &at, self.u)?;
                         let child = held.hold(self.view_hash(b, member, universe.rep()))?;
                         add(b, &h, child)

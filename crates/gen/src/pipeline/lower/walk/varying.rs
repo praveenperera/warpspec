@@ -8,6 +8,7 @@
 use warpspec_lir::build::{BlockBuilder, BuildError, StagedLocal, StagedVal};
 use warpspec_lir::ir::{ArenaFn, Int, LazySet};
 
+use super::iterate::mirrored;
 use super::{CoreVal, Ctx, FaultSiteId, LR, Role, bug, carry, u64v};
 use crate::pipeline::core_ir::{ArenaOp, SetOp};
 use crate::pipeline::lower::arena::discard_buffer;
@@ -525,7 +526,7 @@ impl Ctx<'_> {
                 self.guard_fail(b, n.clone().le(u64v(u64::from(spec.cap)))?, None)?;
                 if let Some(id) = spec.pack {
                     let pack = u.seq_pack(id);
-                    self.each_at(b, xs, &|b, i, x| {
+                    self.each_at(b, xs, false, &|b, i, x| {
                         let x = self.typed(b, x, e, site)?;
                         if !pack.elem.always_fits() {
                             self.guard_fail(b, pack.elem.fits(&x)?, None)?;
@@ -536,7 +537,7 @@ impl Ctx<'_> {
                     })?;
                 } else {
                     b.assign(out.place().field(0)?, n)?;
-                    self.each_at(b, xs, &|b, i, x| {
+                    self.each_at(b, xs, false, &|b, i, x| {
                         let x = self.typed(b, x, e, site)?;
                         Ok(b.assign(out.place().field(1)?.index(i)?, x)?)
                     })?;
@@ -660,18 +661,22 @@ impl Ctx<'_> {
         body: &dyn Fn(&mut BlockBuilder<'_, '_>, StagedVal, StagedVal) -> LR<()>,
     ) -> LR<()> {
         let xs = self.arena(b, list, vec![x], site)?;
-        self.each_at(b, xs, body)
+        self.each_at(b, xs, false, body)
     }
 
-    /// Runs `body` on the place and handle of each part in the slice `xs`
+    /// Runs `body` on the place and handle of each part in the slice `xs`, from the last one
+    /// where `back` is set
     pub(super) fn each_at(
         &self,
         b: &mut BlockBuilder<'_, '_>,
         xs: StagedVal,
+        back: bool,
         body: &dyn Fn(&mut BlockBuilder<'_, '_>, StagedVal, StagedVal) -> LR<()>,
     ) -> LR<()> {
         carry(|held| {
-            b.for_range_val("i", u64v(0), xs.clone().field(1)?, |b, i| {
+            let len = xs.clone().field(1)?;
+            b.for_range_val("i", u64v(0), len.clone(), |b, i| {
+                let i = if back { mirrored(len, i)? } else { i };
                 let x = StagedVal::arena(ArenaFn::At, vec![xs.field(0)?, i.clone()])?;
                 let x = b.share("whole", x)?;
                 held.hold(body(b, i, x))

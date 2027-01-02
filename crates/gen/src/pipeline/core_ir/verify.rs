@@ -747,7 +747,9 @@ impl Verifier<'_> {
                                     });
                                 }
                                 match source {
-                                    FoldSource::Members(plan) => v.plan(plan)?,
+                                    FoldSource::Members(plan) | FoldSource::Backward(plan) => {
+                                        v.plan(plan)?
+                                    }
                                     FoldSource::Copies { count, invalid } => {
                                         if v.operand(count)? != Sort::Int {
                                             return Err(CoreVerifyError::Plan(

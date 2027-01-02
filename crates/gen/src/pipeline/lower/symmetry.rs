@@ -26,7 +26,7 @@ use warpspec_lir::ir::{ArenaFn, Int, Pass};
 use warpspec_value::canon::{CanonValue, Node, Tree};
 
 use super::compare::eq;
-use super::mask::{self, Bits, UniverseId, each};
+use super::mask::{self, Bits, UniverseId, Way, each};
 use super::rep::{Keys, Kind, Rep, Universes, index};
 use super::state::Field;
 use super::stop::{LR, Stop, bug, carry};
@@ -641,7 +641,7 @@ impl Images<'_> {
                 let row = k.clone().wrapping_mul(u64v(u.universe(*id).len() as u64))?;
                 let row = b.share("row", row)?;
                 let to = b.let_val("moved", rep.zero(u)?)?;
-                each(b, &bits, None, &from, &mut |b, at| {
+                each(b, &bits, &Way::Up, &from, &mut |b, at| {
                     let j = table.val().index(row.clone().wrapping_add(at)?)?;
                     let j = b.share("to", j.cast(Int::U64)?)?;
                     mask::add(b, rep, &to, &j)

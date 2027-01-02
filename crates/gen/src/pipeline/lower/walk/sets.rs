@@ -11,7 +11,7 @@ use super::super::rep::{Kind, Rep, SetRep, Universes};
 use super::super::state::scalar_rep;
 use super::super::stop::{LR, bug, carry};
 use super::coerce::Conversion;
-use super::{Ctx, row_sort, u64v};
+use super::{Course, Ctx, row_sort, u64v};
 use crate::pipeline::core_ir::{Block, Collect, CoreBinOp, CoreVal, IterPlan, SetOp, SetSource};
 use crate::pipeline::specialize::sorts;
 use crate::pipeline::types::Sort;
@@ -402,7 +402,7 @@ impl<'m> Ctx<'m> {
             return bug("the members of a value that is no represented set");
         };
         carry(|held| {
-            mask::each(b, &bits, None, x, &mut |b, at| {
+            mask::each(b, &bits, &mask::Way::Up, x, &mut |b, at| {
                 let member = match rep.as_set() {
                     Some(SetRep::Mask(id)) => u.universe(id).member(b, &at, u)?,
                     Some(SetRep::Bits(k)) => self.member(k, &at)?,
@@ -619,7 +619,7 @@ impl<'m> Ctx<'m> {
         out: &StagedLocal,
         rep: &Rep,
     ) -> LR<()> {
-        self.clone().plan(b, &plan.bounds, None, &|cx, b| {
+        self.clone().plan(b, &plan.bounds, Course::Whole, &|cx, b| {
             cx.block_then(b, body, &|cx, b, v| match kind {
                 Collect::Map => cx.collect(b, out, rep, v),
                 Collect::Filter => {

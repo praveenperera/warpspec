@@ -1892,3 +1892,528 @@ Inv == \A r \in sent : r \in [k : {"b"}, to : Nodes, h : {<<>>, <<1>>, <<2>>}] \
         want: Want::Passes((28, 65, 7)),
     },
 }
+
+crate::support::case_tests! {
+    /// A universal action whose bound the run decides and whose body assigns. TLC walks the first context\nas an action, and the others test what it assigned
+    universal_actions, agrees;
+    bound_if => Case {
+        body: r#"VARIABLE x
+Init == x = 0
+Next == x < 2 /\ x' = x + 1
+Inv == ~ENABLED (\A i \in (IF x = 2 THEN {2, 3} ELSE {1, 2}) : x' = 2 /\ (IF i = 2 THEN FALSE ELSE IF i = 3 THEN <<TRUE>>[x + 5] ELSE TRUE))"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((3, 3, 3)),
+    },
+    bound_named => Case {
+        body: r#"VARIABLE x
+Init == x = 0
+Next == x < 2 /\ x' = x + 1
+D == IF x = 2 THEN {2, 3} ELSE {1, 2}
+Inv == ~ENABLED (\A i \in D : x' = 2 /\ (IF i = 2 THEN FALSE ELSE IF i = 3 THEN <<TRUE>>[x + 5] ELSE TRUE))"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((3, 3, 3)),
+    },
+    bound_case => Case {
+        body: r#"VARIABLE x
+Init == x = 0
+Next == x < 2 /\ x' = x + 1
+Inv == ~ENABLED (\A i \in (CASE x = 2 -> {2, 3} [] OTHER -> {1, 2}) : x' = 2 /\ (IF i = 2 THEN FALSE ELSE IF i = 3 THEN <<TRUE>>[x + 5] ELSE TRUE))"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((3, 3, 3)),
+    },
+    bound_let => Case {
+        body: r#"VARIABLE x
+Init == x = 0
+Next == x < 2 /\ x' = x + 1
+Inv == ~ENABLED (\A i \in (LET y == x + 0 IN IF y = 2 THEN {2, 3} ELSE {1, 2}) : x' = 2 /\ (IF i = 2 THEN FALSE ELSE IF i = 3 THEN <<TRUE>>[x + 5] ELSE TRUE))"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((3, 3, 3)),
+    },
+    listed => Case {
+        body: r#"VARIABLE x
+Init == x = 0
+Next == x < 2 /\ x' = x + 1
+Inv == ENABLED (\A i \in {1, x + 1} : x' = 2)"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((3, 3, 3)),
+    },
+    maybe_empty => Case {
+        body: r#"VARIABLE x
+Init == x = 0
+Next == x < 2 /\ x' = x + 1
+Inv == ENABLED (\A i \in (IF x = 2 THEN {} ELSE {1, 2}) : x' = 2) \/ x = 2"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((3, 3, 3)),
+    },
+    no_set => Case {
+        body: r#"VARIABLE x
+Init == x = 0
+Next == x < 2 /\ x' = x + 1
+Inv == ENABLED (\A i \in (IF x = 2 THEN 5 ELSE {1, 2}) : x' = 2)"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Fails(76, "Inv", (3, 3, 3), &[r#"{"x":"0"}"#, r#"{"x":"1"}"#, r#"{"x":"2"}"#]),
+    },
+    two_bounds => Case {
+        body: r#"VARIABLE x
+Init == x = 0
+Next == x < 2 /\ x' = x + 1
+Inv == ENABLED (\A i \in (IF x = 2 THEN {1, 2} ELSE {3}), j \in {1, 2} : x' = 2)"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((3, 3, 3)),
+    },
+    intersection => Case {
+        body: r#"VARIABLE x
+Init == x = 0
+Next == x < 2 /\ x' = x + 1
+Inv == ENABLED (\A i \in ({1, 2} \cap {x, 2}) : x' = 2)"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((3, 3, 3)),
+    },
+    next_if => Case {
+        body: r#"VARIABLE x
+Init == x = 0
+Inv == x < 9
+Next == x < 4 /\ \A i \in (IF x = 2 THEN {1, 2} ELSE {3}) : x' = x + 1"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((5, 5, 5)),
+    },
+    each_adds => Case {
+        body: r#"VARIABLE x
+Init == x = 0
+Inv == x < 9
+Next == x < 4 /\ \A i \in (IF x = 2 THEN {1, 2} ELSE {3}) : x' = x + i"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((3, 3, 3)),
+    },
+    under_exists => Case {
+        body: r#"VARIABLE x
+Init == x = 0
+Inv == x < 9
+Next == x < 4 /\ \E j \in 0..1 : \A i \in (IF j = 1 THEN {1, 2} ELSE {3}) : x' = x + j"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((5, 9, 5)),
+    },
+    interval => Case {
+        body: r#"VARIABLE x
+Init == x = 0
+Next == x < 3 /\ \A i \in x..2 : x' = x + 1 /\ i < 5
+Inv == x < 9"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((4, 4, 4)),
+    },
+    interval_fails => Case {
+        body: r#"VARIABLE x
+Init == x = 0
+Next == x < 3 /\ \A i \in x..2 : x' = x + 1 /\ (IF i = 2 THEN x < 2 ELSE IF i = 1 /\ x = 0 THEN <<1>>[2] = 1 ELSE TRUE)
+Inv == x < 9"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Stops(75, "next_evaluation", (1, 1, 1), &[r#"{"x":"0"}"#]),
+    },
+    two_paths => Case {
+        body: r#"VARIABLE x
+Init == x = 0
+Next == x < 3 /\ \A i \in {x, x + 1, x + 2} : (x' = x + 1 \/ x' = x + 2) /\ i < 9
+Inv == x < 9"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((5, 7, 3)),
+    },
+    two_bounds_two_paths => Case {
+        body: r#"VARIABLE x
+Init == x = 0
+Next == x < 3 /\ \A i \in {x, x + 1}, j \in {x, 2} : (x' = x + 1 \/ x' = x + 2)
+Inv == x < 9"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((5, 7, 3)),
+    },
+    rest_fails => Case {
+        body: r#"VARIABLE x
+Init == x = 0
+Next == x < 3 /\ \A i \in {x, x + 1} : x' = x + 1 /\ (IF i = x + 1 THEN <<1>>[2] = 1 ELSE TRUE)
+Inv == x < 9"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Stops(75, "next_evaluation", (1, 1, 1), &[r#"{"x":"0"}"#]),
+    },
+    stored_sequences => Case {
+        body: r#"VARIABLES x, y
+Init == x = 0 /\ y = {<<1>>, <<2>>}
+Next == x < 3 /\ (\A i \in y : x' = x + i[1]) /\ y' = {<<1>>, <<x>>}
+Inv == x < 9"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((1, 1, 1)),
+    },
+    stored_strings => Case {
+        body: r#"VARIABLES x, y
+Init == x = 0 /\ y = {"b", "a"}
+Next == x < 3 /\ (\A i \in y : x' = x + 1 /\ i \in {"a", "b"}) /\ y' = (IF x = 1 THEN {"a"} ELSE {"b"})
+Inv == x < 9"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((4, 4, 4)),
+    },
+    both_variables => Case {
+        body: r#"VARIABLES x, y
+Init == x = 0 /\ y = [n \in {1, 2} |-> n]
+Next == x < 3 /\ (\A i \in DOMAIN y : x' = x + 1 /\ y' = [y EXCEPT ![1] = 5])
+Inv == x < 9"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((4, 4, 4)),
+    },
+}
+
+crate::support::case_tests! {
+    /// The same over a tuple bound, whose members TLC takes apart before it walks the first context
+    universal_actions_over_tuples, agrees;
+    stored_pairs => Case {
+        body: r#"VARIABLES x, y
+Inv == x < 9
+Init == x = 0 /\ y = {<<1, 2>>}
+Next == x < 3 /\ (\A <<a, b>> \in y : x' = x + a /\ b = 2) /\ y' = {<<1, 2>>, <<2, x>>}"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((2, 2, 2)),
+    },
+    another_length => Case {
+        body: r#"VARIABLES x, y
+Inv == x < 9
+Init == x = 0 /\ y = {<<1, 2>>}
+Next == x < 3 /\ (\A <<a, b>> \in y : x' = x + 1 /\ b < 9) /\ y' = (IF x = 1 THEN {<<1, 2, 3>>, <<1, 1, 1>>} ELSE {<<1, 2>>, <<2, x>>})"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Stops(75, "next_evaluation", (3, 3, 3), &[r#"{"x":"0","y":"{<<1, 2>>}"}"#, r#"{"x":"1","y":"{<<1, 2>>, <<2, 0>>}"}"#, r#"{"x":"2","y":"{<<1, 1, 1>>, <<1, 2, 3>>}"}"#]),
+    },
+    and_a_second_bound => Case {
+        body: r#"VARIABLES x, y
+Inv == x < 9
+Init == x = 0 /\ y = {<<1, 2>>}
+Next == x < 3 /\ (\A <<a, b>> \in y, c \in {x, 1} : x' = x + 1 /\ b < 9) /\ y' = {<<1, 2>>, <<2, x>>}"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((4, 4, 4)),
+    },
+    nested => Case {
+        body: r#"VARIABLES x, y
+Inv == x < 9
+Init == x = 0 /\ y = {1, 2}
+Next == x < 3 /\ (\A a \in y : \A b \in y : x' = x + 1 /\ a + b < 9) /\ y' = {x}"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((4, 4, 4)),
+    },
+    over_a_primed_set => Case {
+        body: r#"VARIABLES x, y
+Inv == x < 9
+Init == x = 0 /\ y = {1, 2}
+Next == x < 3 /\ y' = {x, 1} /\ (\A a \in y' : x' = x + 1 /\ a < 9)"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((4, 4, 4)),
+    },
+    chooses => Case {
+        body: r#"VARIABLES x, y
+Inv == x < 9
+Init == x = 0 /\ y = {1, 2}
+Next == x < 3 /\ (\A a \in y : x' \in {x + 1, x + 2} /\ a < 9) /\ y' = {x}"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((7, 9, 3)),
+    },
+    rest_reads_past_the_end => Case {
+        body: r#"VARIABLES x, y
+Inv == x < 9
+Init == x = 0 /\ y = {1}
+Next == x < 3 /\ (\A a \in y : x' = x + 1 /\ (a = 2 => <<1>>[a] = 1)) /\ y' = (IF x = 0 THEN {1, 2} ELSE {0, 1, 2})"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Stops(75, "next_evaluation", (2, 2, 2), &[r#"{"x":"0","y":"{1}"}"#, r#"{"x":"1","y":"{1, 2}"}"#]),
+    },
+}
+
+crate::support::case_tests! {
+    /// The order of the contexts: TLC walks the first, then the last to the second. The first that fails or is false on that way decides
+    universal_action_order, agrees;
+    false_before_error => Case {
+        body: r#"VARIABLES x, y
+Inv == x < 9
+Init == x = 0 /\ y = {1, 2, 3}
+Next == x < 3 /\ x' = x + 1 /\ y' = y /\ (\A i \in y : (IF i = 2 THEN FALSE ELSE IF i = 3 THEN <<1>>[x + 5] = 1 ELSE TRUE))"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((1, 1, 1)),
+    },
+    error_before_false => Case {
+        body: r#"VARIABLES x, y
+Inv == x < 9
+Init == x = 0 /\ y = {1, 2, 3}
+Next == x < 3 /\ x' = x + 1 /\ y' = y /\ (\A i \in y : (IF i = 3 THEN FALSE ELSE IF i = 2 THEN <<1>>[x + 5] = 1 ELSE TRUE))"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Stops(75, "next_evaluation", (1, 1, 1), &[r#"{"x":"0","y":"{1, 2, 3}"}"#]),
+    },
+    first_false => Case {
+        body: r#"VARIABLES x, y
+Inv == x < 9
+Init == x = 0 /\ y = {1, 2, 3}
+Next == x < 3 /\ x' = x + 1 /\ y' = y /\ (\A i \in y : (IF i = 1 THEN FALSE ELSE IF i = 3 THEN <<1>>[x + 5] = 1 ELSE TRUE))"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((1, 1, 1)),
+    },
+    first_fails => Case {
+        body: r#"VARIABLES x, y
+Inv == x < 9
+Init == x = 0 /\ y = {1, 2, 3}
+Next == x < 3 /\ x' = x + 1 /\ y' = y /\ (\A i \in y : (IF i = 3 THEN FALSE ELSE IF i = 1 THEN <<1>>[x + 5] = 1 ELSE TRUE))"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Stops(75, "next_evaluation", (1, 1, 1), &[r#"{"x":"0","y":"{1, 2, 3}"}"#]),
+    },
+    interval => Case {
+        body: r#"VARIABLES x, y
+Inv == x < 9
+Init == x = 0 /\ y = 3
+Next == x < 3 /\ x' = x + 1 /\ y' = y /\ (\A i \in 1..y : (IF i = 2 THEN FALSE ELSE IF i = 3 THEN <<1>>[x + 5] = 1 ELSE TRUE))"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((1, 1, 1)),
+    },
+    interval_error => Case {
+        body: r#"VARIABLES x, y
+Inv == x < 9
+Init == x = 0 /\ y = 3
+Next == x < 3 /\ x' = x + 1 /\ y' = y /\ (\A i \in 1..y : (IF i = 3 THEN FALSE ELSE IF i = 2 THEN <<1>>[x + 5] = 1 ELSE TRUE))"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Stops(75, "next_evaluation", (1, 1, 1), &[r#"{"x":"0","y":"3"}"#]),
+    },
+    interval_from_a_variable => Case {
+        body: r#"VARIABLES x, y
+Inv == x < 9
+Init == x = 0 /\ y = 1
+Next == x < 3 /\ x' = x + 1 /\ y' = y /\ (\A i \in y..3 : (IF i = 2 THEN FALSE ELSE IF i = 3 THEN <<1>>[x + 5] = 1 ELSE TRUE))"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((1, 1, 1)),
+    },
+    strings => Case {
+        body: r#"VARIABLES x, y
+Inv == x < 9
+Init == x = 0 /\ y = {"a", "b", "c"}
+Next == x < 3 /\ x' = x + 1 /\ y' = y /\ (\A i \in y : (IF i = "b" THEN FALSE ELSE IF i = "c" THEN <<1>>[x + 5] = 1 ELSE TRUE))"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((1, 1, 1)),
+    },
+    strings_error => Case {
+        body: r#"VARIABLES x, y
+Inv == x < 9
+Init == x = 0 /\ y = {"a", "b", "c"}
+Next == x < 3 /\ x' = x + 1 /\ y' = y /\ (\A i \in y : (IF i = "c" THEN FALSE ELSE IF i = "b" THEN <<1>>[x + 5] = 1 ELSE TRUE))"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Stops(75, "next_evaluation", (1, 1, 1), &[r#"{"x":"0","y":"{\"a\", \"b\", \"c\"}"}"#]),
+    },
+    sequences => Case {
+        body: r#"VARIABLES x, y
+Inv == x < 9
+Init == x = 0 /\ y = {<<1>>, <<2>>, <<3>>}
+Next == x < 3 /\ x' = x + 1 /\ y' = y /\ (\A i \in y : (IF i = <<2>> THEN FALSE ELSE IF i = <<3>> THEN <<1>>[x + 5] = 1 ELSE TRUE))"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((1, 1, 1)),
+    },
+    sequences_error => Case {
+        body: r#"VARIABLES x, y
+Inv == x < 9
+Init == x = 0 /\ y = {<<1>>, <<2>>, <<3>>}
+Next == x < 3 /\ x' = x + 1 /\ y' = y /\ (\A i \in y : (IF i = <<3>> THEN FALSE ELSE IF i = <<2>> THEN <<1>>[x + 5] = 1 ELSE TRUE))"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Stops(75, "next_evaluation", (1, 1, 1), &[r#"{"x":"0","y":"{<<1>>, <<2>>, <<3>>}"}"#]),
+    },
+    over_words => Case {
+        body: r#"VARIABLES x, y
+Inv == x < 9
+Init == x = 0 /\ y = {1, 30, 70, 90, 130, 200}
+Next == x < 3 /\ x' = x + 1 /\ y' = y /\ (\A i \in y : (IF i = 90 THEN FALSE ELSE IF i = 130 THEN <<1>>[x + 5] = 1 ELSE TRUE))"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((1, 1, 1)),
+    },
+    over_words_error => Case {
+        body: r#"VARIABLES x, y
+Inv == x < 9
+Init == x = 0 /\ y = {1, 30, 70, 90, 130, 200}
+Next == x < 3 /\ x' = x + 1 /\ y' = y /\ (\A i \in y : (IF i = 130 THEN FALSE ELSE IF i = 90 THEN <<1>>[x + 5] = 1 ELSE TRUE))"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Stops(75, "next_evaluation", (1, 1, 1), &[r#"{"x":"0","y":"{1, 30, 70, 90, 130, 200}"}"#]),
+    },
+    one_word => Case {
+        body: r#"VARIABLES x, y
+Inv == x < 9
+Init == x = 0 /\ y = {1, 30, 70, 90, 130, 200}
+Next == x < 3 /\ x' = x + 1 /\ y' = y /\ (\A i \in y : (IF i = 30 THEN FALSE ELSE IF i = 70 THEN <<1>>[x + 5] = 1 ELSE TRUE))"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((1, 1, 1)),
+    },
+    sets => Case {
+        body: r#"VARIABLES x, y
+Inv == x < 9
+Init == x = 0 /\ y = {{1}, {2}, {1, 2}}
+Next == x < 3 /\ x' = x + 1 /\ y' = y /\ (\A i \in y : (IF i = {2} THEN FALSE ELSE IF i = {1, 2} THEN <<1>>[x + 5] = 1 ELSE TRUE))"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((1, 1, 1)),
+    },
+    sets_error => Case {
+        body: r#"VARIABLES x, y
+Inv == x < 9
+Init == x = 0 /\ y = {{1}, {2}, {1, 2}}
+Next == x < 3 /\ x' = x + 1 /\ y' = y /\ (\A i \in y : (IF i = {1, 2} THEN FALSE ELSE IF i = {2} THEN <<1>>[x + 5] = 1 ELSE TRUE))"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Stops(75, "next_evaluation", (1, 1, 1), &[r#"{"x":"0","y":"{{1}, {2}, {1, 2}}"}"#]),
+    },
+    two_bounds => Case {
+        body: r#"VARIABLES x, y
+Inv == x < 9
+Init == x = 0 /\ y = {1, 2}
+Next == x < 3 /\ UNCHANGED y /\ x' = x + 1 /\ (\A i \in y, j \in y : (IF i = 1 /\ j = 2 THEN FALSE ELSE IF i = 2 /\ j = 1 THEN <<1>>[x + 5] = 1 ELSE TRUE))"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Stops(75, "next_evaluation", (1, 1, 1), &[r#"{"x":"0","y":"{1, 2}"}"#]),
+    },
+    two_bounds_error => Case {
+        body: r#"VARIABLES x, y
+Inv == x < 9
+Init == x = 0 /\ y = {1, 2}
+Next == x < 3 /\ UNCHANGED y /\ x' = x + 1 /\ (\A i \in y, j \in y : (IF i = 2 /\ j = 1 THEN FALSE ELSE IF i = 1 /\ j = 2 THEN <<1>>[x + 5] = 1 ELSE TRUE))"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((1, 1, 1)),
+    },
+    after_an_assigning_one => Case {
+        body: r#"VARIABLES x, y
+Inv == x < 9
+Init == x = 0 /\ y = {1, 2, 3}
+Next == x < 3 /\ (\A k \in y : x' = x + 1) /\ y' = y /\ (\A i \in (y \cup {5}) : (IF i = 2 THEN FALSE ELSE IF i = 5 THEN <<1>>[x + 5] = 1 ELSE TRUE))"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((1, 1, 1)),
+    },
+    many_paths => Case {
+        body: r#"VARIABLES x, y
+Inv == x < 9
+Init == x = 0 /\ y = {1, 2, 3}
+Next == x < 3 /\ UNCHANGED y /\ x' = x + 1 /\ (\A i \in y : (i < 3 \/ i < 2 \/ i = 3) /\ (i = 2 \/ <<1, 2, 3>>[i] = i))"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((4, 4, 4)),
+    },
+    growing => Case {
+        body: r#"VARIABLES x, y
+Inv == x < 9
+Init == x = 0 /\ y = {}
+Next == x < 3 /\ y' = y \cup {x} /\ x' = x + 1 /\ (\A i \in y : <<1, 2, 3>>[i + 1] = i + 1)"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((4, 4, 4)),
+    },
+    pairs => Case {
+        body: r#"VARIABLES x, y
+Inv == x < 9
+Init == x = 0 /\ y = {<<1, 2>>, <<3, 4>>}
+Next == x < 3 /\ UNCHANGED y /\ x' = x + 1 /\ (\A <<a, b>> \in y : IF a = 1 THEN FALSE ELSE <<1>>[b] = 1)"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((1, 1, 1)),
+    },
+    negative => Case {
+        body: r#"VARIABLES x, y
+Inv == x < 9
+Init == x = 0 /\ y = -3
+Next == x < 3 /\ UNCHANGED y /\ x' = x + 1 /\ (\A i \in y..x : IF i = -2 THEN FALSE ELSE IF i = 0 THEN <<1>>[i] = 1 ELSE TRUE)"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((1, 1, 1)),
+    },
+    enabled => Case {
+        body: r#"VARIABLES x, y
+Inv == x < 9
+Init == x = 0 /\ y = {1, 2, 3}
+A == x' = x + 1 /\ (\A i \in y : IF i = 2 THEN FALSE ELSE IF i = 3 THEN <<1>>[x + 5] = 1 ELSE TRUE)
+Next == x < 3 /\ UNCHANGED y /\ (IF ENABLED A THEN x' = 1 ELSE x' = 2)"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Stops(75, "next_evaluation", (1, 1, 1), &[r#"{"x":"0","y":"{1, 2, 3}"}"#]),
+    },
+    enabled_false => Case {
+        body: r#"VARIABLES x, y
+Inv == x < 9
+Init == x = 0 /\ y = {1, 2, 3}
+A == x' = x + 1 /\ (\A i \in y : IF i = 3 THEN FALSE ELSE IF i = 2 THEN <<1>>[x + 5] = 1 ELSE TRUE)
+Next == x < 3 /\ UNCHANGED y /\ (IF ENABLED A THEN x' = 1 ELSE x' = 2)"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((2, 3, 2)),
+    },
+}
+
+crate::support::case_tests! {
+    /// The same where the set is joined from a stored one
+    universal_guard_order, agrees;
+    plain => Case {
+        body: r#"VARIABLES x, y
+Init == x = 0 /\ y = {1}
+Next == x < 3 /\ x' = x + 1 /\ (\A a \in (y \cup {2}) : a < 9 /\ <<1, 2>>[a] # 7) /\ y' = {1, 3}
+Inv == x < 9"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Stops(75, "next_evaluation", (2, 2, 2), &[r#"{"x":"0","y":"{1}"}"#, r#"{"x":"1","y":"{1, 3}"}"#]),
+    },
+    two_paths => Case {
+        body: r#"VARIABLES x, y
+Init == x = 0 /\ y = {1}
+Next == x < 3 /\ x' = x + 1 /\ (\A a \in (y \cup {2}) : (a < 9 \/ a < 8) /\ <<1, 2>>[a] # 7 /\ x' < 9) /\ y' = {1, 3}
+Inv == x < 9"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Stops(75, "next_evaluation", (2, 5, 2), &[r#"{"x":"0","y":"{1}"}"#, r#"{"x":"1","y":"{1, 3}"}"#]),
+    },
+    false_hides_nothing => Case {
+        body: r#"VARIABLES x, y
+Init == x = 0 /\ y = {1}
+Next == x < 3 /\ x' = x + 1 /\ (\A a \in (y \cup {2}) : IF a = 2 /\ x = 1 THEN FALSE ELSE <<1, 2>>[a] # 7 /\ x' < 9) /\ y' = {1, 3}
+Inv == x < 9"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Stops(75, "next_evaluation", (2, 2, 2), &[r#"{"x":"0","y":"{1}"}"#, r#"{"x":"1","y":"{1, 3}"}"#]),
+    },
+}
+
+crate::support::case_tests! {
+    /// A body with several paths: TLC goes down the first path of every context before it takes up\nanother, so an error on a later one may never show
+    universal_actions_with_many_paths, agrees;
+    enabled_past_the_error => Case {
+        body: r#"VARIABLES x, y
+Inv == x < 9
+Init == x = 0 /\ y = {1, 2, 3}
+A == \A i \in y : x < 9 /\ (i < 9 \/ <<1>>[i + 5] = 1)
+Next == x < 3 /\ UNCHANGED y /\ (IF ENABLED A THEN x' = x + 1 ELSE x' = x)"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((4, 4, 4)),
+    },
+    guard_past_the_error => Case {
+        body: r#"VARIABLES x, y
+Inv == x < 9
+Init == x = 0 /\ y = {1, 2, 3}
+Next == x < 3 /\ UNCHANGED y /\ x' = x + 1 /\ (\A i \in y : (i < 9 \/ <<1>>[i + 5] = 1))"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((4, 4, 4)),
+    },
+    only_the_first_errs => Case {
+        body: r#"VARIABLES x, y
+Inv == x < 9
+Init == x = 0 /\ y = {1, 2, 3}
+Next == x < 3 /\ UNCHANGED y /\ x' = x + 1 /\ (\A i \in y : (i < 3 \/ i < 4) /\ (IF i = 1 THEN <<1>>[i + 5] = 1 ELSE FALSE))"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Stops(75, "next_evaluation", (1, 1, 1), &[r#"{"x":"0","y":"{1, 2, 3}"}"#]),
+    },
+    second_errs => Case {
+        body: r#"VARIABLES x, y
+Inv == x < 9
+Init == x = 0 /\ y = {1, 2, 3}
+Next == x < 3 /\ UNCHANGED y /\ x' = x + 1 /\ (\A i \in y : (i < 3 \/ i < 4) /\ (IF i = 2 THEN <<1>>[i + 5] = 1 ELSE TRUE))"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Stops(75, "next_evaluation", (1, 1, 1), &[r#"{"x":"0","y":"{1, 2, 3}"}"#]),
+    },
+    error_hidden_by_no_later_false => Case {
+        body: r#"VARIABLES x, y
+Inv == x < 9
+Init == x = 0 /\ y = {1, 2, 3}
+Next == x < 3 /\ UNCHANGED y /\ x' = x + 1 /\ (\A i \in y : (i < 3 \/ i < 4) /\ (IF i = 2 THEN <<1>>[i + 5] = 1 ELSE i # 3))"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Stops(75, "next_evaluation", (1, 1, 1), &[r#"{"x":"0","y":"{1, 2, 3}"}"#]),
+    },
+    assigning_last_false_hides => Case {
+        body: r#"VARIABLES x, y
+Inv == x < 9
+Init == x = 0 /\ y = {1, 2, 3}
+Next == x < 3 /\ UNCHANGED y /\ (\A i \in y : (x' = x + 1 \/ x' = x + 2) /\ (i < 3 \/ i < 4) /\ (IF i = 2 THEN <<1>>[i + 5] = 1 ELSE i # 3))"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((1, 1, 1)),
+    },
+    assigning => Case {
+        body: r#"VARIABLES x, y
+Inv == x < 9
+Init == x = 0 /\ y = {1, 2}
+Next == x < 3 /\ UNCHANGED y /\ (\A i \in y : (x' = x + 1 \/ x' = x + 2) /\ (i < 3 \/ i < 2 \/ i = 1) /\ <<1, 2, 3>>[i] = i)"#,
+        cfg: "INVARIANT Inv",
+        want: Want::Passes((5, 7, 3)),
+    },
+}

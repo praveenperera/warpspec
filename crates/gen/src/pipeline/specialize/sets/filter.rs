@@ -503,7 +503,7 @@ pub(super) fn union<'a>(order: Option<UnionOrder>, parts: Vec<SetVal<'a>>) -> Se
 
 /// Whether every statement in `stmts` is a pure, non-failing binding that can be dropped once
 /// its enclosing membership test folds to a constant Boolean
-pub(super) fn stmts_pure(stmts: &[Stmt]) -> bool {
+pub(in crate::pipeline::specialize) fn stmts_pure(stmts: &[Stmt]) -> bool {
     stmts.iter().all(|stmt| match stmt {
         Stmt::Let {
             def: Def::Expr(expr),

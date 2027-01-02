@@ -315,7 +315,7 @@ impl Ctx<'_> {
                 let first = b.let_val("first", StagedVal::bool(true))?;
                 let tok = out.tok.clone();
                 carry(|held| {
-                    mask::each(b, &bits, None, &x, &mut |b, at| {
+                    mask::each(b, &bits, &mask::Way::Up, &x, &mut |b, at| {
                         b.if_then(first.get().eq(StagedVal::bool(false))?, |b| {
                             Printer::once(b, &tok, ", ")
                         })?;

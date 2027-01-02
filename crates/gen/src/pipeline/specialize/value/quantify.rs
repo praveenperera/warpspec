@@ -159,27 +159,7 @@ impl<'a> Spec<'a> {
                     s.collect_set(filter, (binds, vec![domain]), body, env, st, id)
                 })?
             };
-            if let CoreVal::Static(c) = &chosen {
-                return match members(c).and_then(|xs| xs.into_iter().next()) {
-                    Some(x) => Ok(CoreVal::Static(x)),
-                    None => self.fail(FaultCause::EvalError, CHOOSE_NONE.into(), id),
-                };
-            }
-            let elem = sorts::elem(&sorts::of(&chosen));
-            if elem == Sort::Dynamic {
-                let site = self.site(ArenaOp::First.fault_cause(), CHOOSE_NONE.into(), id);
-                let first = CoreExpr::Arena {
-                    op: ArenaOp::First,
-                    args: vec![chosen],
-                    site,
-                };
-                return Ok(self.bind(first, elem));
-            }
-            let card = self.bind(CoreExpr::Unary(CoreUnOp::Card, chosen.clone()), Sort::Int);
-            let zero = CoreVal::Static(self.tree.int(0));
-            let found = self.bind(CoreExpr::Binary(CoreBinOp::Gt, card, zero), Sort::Bool);
-            self.check(found, FaultCause::EvalError, CHOOSE_NONE.into(), id)?;
-            return Ok(self.bind(CoreExpr::First(chosen), elem));
+            return self.least(chosen, id);
         };
         let mut found = self.bool(false);
         let mut res: Option<CoreVal> = None;
@@ -204,6 +184,35 @@ impl<'a> Spec<'a> {
             Some(r) => Ok(r),
             None => unsupported("a CHOOSE over no member that a check did not stop"),
         }
+    }
+
+    /// The first member of `set` in TLC's order, or the error of a `CHOOSE` that finds none
+    pub(in crate::pipeline::specialize) fn least(
+        &mut self,
+        set: CoreVal,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        if let CoreVal::Static(c) = &set {
+            return match members(c).and_then(|xs| xs.into_iter().next()) {
+                Some(x) => Ok(CoreVal::Static(x)),
+                None => self.fail(FaultCause::EvalError, CHOOSE_NONE.into(), id),
+            };
+        }
+        let elem = sorts::elem(&sorts::of(&set));
+        if elem == Sort::Dynamic {
+            let site = self.site(ArenaOp::First.fault_cause(), CHOOSE_NONE.into(), id);
+            let first = CoreExpr::Arena {
+                op: ArenaOp::First,
+                args: vec![set],
+                site,
+            };
+            return Ok(self.bind(first, elem));
+        }
+        let card = self.bind(CoreExpr::Unary(CoreUnOp::Card, set.clone()), Sort::Int);
+        let zero = CoreVal::Static(self.tree.int(0));
+        let found = self.bind(CoreExpr::Binary(CoreBinOp::Gt, card, zero), Sort::Bool);
+        self.check(found, FaultCause::EvalError, CHOOSE_NONE.into(), id)?;
+        Ok(self.bind(CoreExpr::First(set), elem))
     }
 
     /// `{x \in S : P}` as a value: computed whole over a set TLC reduces; over another set
