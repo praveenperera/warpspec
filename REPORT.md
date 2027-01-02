@@ -28,23 +28,35 @@ WORKING
 "Expected answer" is the exit code and counts of the brief's table. 
 
 ## Now
-**A regression of this branch, already pushed:** `specs/regress/SparseGuardedCup.tla` answered 0, 100/25 at
-`7e32ce302` and now stops on forced `jit` with "a state of 2201 words". `pipeline_parity` found it after the push,
-because that suite had not finished when the commits went out. Being bisected; fixed before anything else is pushed.
+The pushed branch had a regression of its own for about an hour: `specs/regress/SparseGuardedCup.tla` (0, 100/25) stopped
+with "a state of 2201 words". Cause: `72af32b9` used a list of the *sets* a variable may hold as if it bounded how many
+members one set has. `3c9fdf36` fixes it, with a unit test, and `pipeline_parity` (53), `pipeline_specialize`,
+`pipeline_layout`, `inferred_layouts` and `schema` passed on that exact tree before the push.
 
-Pushed: the retry (`684171a7`) and four commits on top of it. Committed but held back: the fixed length of section 5.
-Not committed: the fixed domains of section 4 (`Present`) and `-maxSetSize` (section 6).
+Pushed: the retry, rows 11 to 13, the fix above. Committed and waiting for the last root suites: the fixed length (section 5,
+two commits) and `-maxSetSize` (section 6). Not committed: the fixed domains (section 4).
 
 | Rows | State on forced `jit` |
 | --- | --- |
-| `Ind`, `IndInt`, `Ninety`, 7, 8 | TLC's counts, by the retry |
+| `Ind`, `IndInt`, `Ninety`, 7, 8 | TLC's counts, by the retry, pushed |
 | 11, 12, 13 | TLC's counts, pushed |
-| 3, 4, 5, 6, 9, 10 | TLC's exit code, counts, depth and trace length with section 4, not committed yet |
-| 14, 15 | TLC's counts (82/25, 227/137) with section 6, not committed yet |
+| 14, 15 | TLC's counts (82/25/9, 227/137/10), committed |
+| 3, 4, 5, 6, 9, 10 | TLC's exit, counts, depth, trace length and property, not committed yet |
 | 1, 2, 16 | open, see `DESIGN.md` |
 
-Open losses at 1,000 keys with section 4: a function of 1,000 keys inside another function times out (v0.4.0 61/35 in
-0.4 s), and a pair of such functions stops with "comparison of mixed value kinds" (v0.4.0 43/38).
+Functions of 1,000 keys inside a tuple, a record, a set, another function, under `SYMMETRY` and `VIEW`, and with the domain
+written as a product, a record set, a map, a filter, a union, a `LET` or a nested definition give TLC's counts on forced
+`jit`. A set of such functions (`InSet1000`) is refused by the node budget; v0.4.0 gave no answer in 50 s either.
+A literal of 1,000 rows took 24 s to compile, because the register allocator's time grows with the square of the values
+live at once. Storing each part as it is evaluated brings it to 2.1 s.
+
+**Losses against v0.4.0 that are open now**
+- A function over 4,160 keys (`<<0..64, 1..64>>`): "the contexts of a bound of 4160 is too large". v0.4.0 answers 43/38.
+  4,096 keys answer. The compiler lists at most `MAX_UNROLL` members.
+- `((1..3) \ {id}) \cap @` in an update: "comparison of mixed value kinds depends on TLC's Java class order". TLC and v0.4.0
+  answer 55/27/5. Cause not known yet.
+- `tests/check.rs`, both already so at `7e32ce302` and not caused here: `a_model_value_key_on_an_initial_tuple_is_tlcs_error`
+  (v0.4.0 exits 75, this branch stops) and `random_walks_check_several_temporal_properties` (the walks refuse it).
 
 What TLC counts against `-maxSetSize` (TLC runs at 11 to 18, and the bytecode of the set classes): the limit in force is
 `max(10, n)`. A union lists the receiver's entries, repeats included, and then each member of the other operand that is
@@ -58,6 +70,10 @@ the set constructor before any search. v0.4.0 gave no answer within 40 s at 1,00
 
 `RuntimeFcn` (rows 1, 2) spends its time in `Universes::collect`, which compares every temporary's sort with each of
 10,000 keys. It needs the sorted list of section 4.
+
+## Expectations put back
+- `tests/check.rs`: `a_wide_frontier_spills_within_a_byte_budget` uses `WideFan` again in place of a generated spec, and
+  the test that expected `WideTrace` and `WideMax` to stop expects TLC's answers on `jit`, `rustc` and `interp`.
 
 ## Decisions so far
 - The retry has one owner, `src/dispatch/widen.rs`. A compiled search is denied every effect, so a discarded search
@@ -101,8 +117,10 @@ On the first commit, built alone in its own worktree unless marked:
 | `tests/compiled_stop.rs` | 1 passed |
 | `tests/dispatch_soundness.rs`, `tests/dfid.rs`, `tests/cold_selection.rs` | 11, 41 and 5 passed, before the last edits to other test files |
 | `tests/tier0.rs` | 42 passed |
-| `tests/check.rs` | running; `a_model_value_key_on_an_initial_tuple_is_tlcs_error` fails, cause not known yet |
-| `warpspec-gen` with the fixed length | 3 failed: `regression_specs` (the regression above) and two new tests whose expectations were wrong, now corrected and passing; `io_replay` and `pipeline_init` need a run outside the worktree |
+| `tests/check.rs` | 152 passed, 2 failed (both fail the same way at `7e32ce302`, see the losses); the run was still going |
+| `warpspec-gen`, 21 suites, on the `-maxSetSize` commit | passed, `pipeline_parity` among them; `io_replay` and `pipeline_init` need a run outside the worktree |
+| `tests/set_room.rs`, `tests/inferred_layouts.rs` on that commit | passed |
+| `warpspec-cranelift` `compile_fail` | 1 failed: this machine's `rustc` words one diagnostic differently from the stored text; the changed file is not involved |
 
 ## Not run
 xtask clippy, `check-arch`, `check-internal-ids`, `soundness_audit` modules, the corpus comparison of compile time and
