@@ -8,6 +8,18 @@
     ],
     "prints": []
   },
+  "LevelInCallback": {
+    "exit": 0, "counts": [3, 3, 3],
+    "trace": [],
+    "prints": [
+      "<<\"before\", 0>>",
+      "<<\"call\", 1, 1>>",
+      "<<\"call\", 2, 1>>",
+      "<<\"after\", 0>>",
+      "<<\"call\", 1, 1>>",
+      "<<\"call\", 1, 2>>"
+    ]
+  },
   "LevelInComposition": {
     "exit": 0, "counts": [3, 5, 3],
     "trace": [],
@@ -350,6 +362,31 @@
       ]
     }
   },
+  "PrintInArgument": {
+    "exit": 0, "counts": [2, 3, 2],
+    "trace": [],
+    "prints": [
+      "\"init\"",
+      "\"init\"",
+      "<<\"constraint\", 0>>",
+      "<<\"inv\", 0>>",
+      "<<\"other\", 0>>  TRUE",
+      "<<\"walked\", 0>>",
+      "<<\"walked\", 0>>",
+      "<<\"compared\", 0>>",
+      "<<\"passed\", 0>>  0",
+      "<<\"constraint\", 1>>",
+      "<<\"inv\", 1>>",
+      "<<\"one\", 1>>  TRUE",
+      "<<\"walked\", 1>>",
+      "<<\"walked\", 1>>",
+      "<<\"compared\", 1>>",
+      "<<\"passed\", 1>>  1",
+      "<<\"constraint\", 2>>",
+      "<<\"inv\", 2>>",
+      "<<\"other\", 2>>  TRUE"
+    ]
+  },
   "PrintInCheckLoops": {
     "exit": 0, "counts": [7, 13, 5],
     "trace": [],
@@ -478,6 +515,26 @@
       "<<\"after\", 4>>",
       "<<\"b\", 5>>",
       "<<\"after\", 5>>"
+    ]
+  },
+  "PrintInDefinition": {
+    "exit": 0, "counts": [2, 3, 2],
+    "trace": [],
+    "prints": [
+      "\"init\"",
+      "\"init\"",
+      "<<\"constraint\", 0>>",
+      "<<\"inv\", 0>>  0",
+      "<<\"walked\", 0>>",
+      "<<\"walked\", 0>>",
+      "<<\"kept\", 0>>  0",
+      "<<\"constraint\", 1>>",
+      "<<\"inv\", 1>>  1",
+      "<<\"walked\", 1>>",
+      "<<\"walked\", 1>>",
+      "<<\"kept\", 1>>  1",
+      "<<\"constraint\", 2>>",
+      "<<\"inv\", 2>>  2"
     ]
   },
   "PrintInEnabled": {
