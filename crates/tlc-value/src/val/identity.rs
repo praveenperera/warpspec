@@ -3,8 +3,7 @@
 //! These never fail and never publish a listing. TLC's own fallible comparisons are in
 //! `compare`
 
-use crate::list::Part;
-use crate::list::mix;
+use crate::list::{List, Part, mix};
 use std::cmp::Ordering;
 use std::hash::Hash;
 use std::hash::Hasher;
@@ -113,6 +112,7 @@ impl Value {
             Value::Int(i) => mix(H_INT ^ *i as u64),
             Value::Str(a) => mix(H_STR ^ a.rank() as u64),
             Value::Model(a) => mix(H_MODEL ^ a.rank() as u64),
+            Value::Misread(m) => m.look().hash64(),
             Value::Set(xs) => set_hash(xs),
             Value::Seq(xs, _) => mix(H_SEQ ^ xs.content_hash()),
             Value::Rec(fs, _) if fs.is_empty() => mix(H_SEQ ^ no_values().content_hash()),
@@ -156,6 +156,7 @@ impl Value {
             Value::Rec(fs, _) => fs.has_model(),
             Value::Fun(kv, _) => kv.has_model(),
             Value::LazyFun(_) => true,
+            Value::Misread(m) => m.either(Value::has_model),
         }
     }
 }
@@ -213,6 +214,28 @@ impl Part for Value {
     fn part_needs_fp(&self) -> bool {
         self.needs_fingerprint_norm()
     }
+
+    #[inline]
+    fn part_misread(&self) -> bool {
+        matches!(self, Value::Misread(_))
+    }
+
+    #[inline]
+    fn look_into(list: &List<Self>) {
+        if list.holds_misread() {
+            look_at(list.iter());
+        }
+    }
+}
+
+/// Notes a look into each misread value directly among `xs`
+#[cold]
+fn look_at<'a>(xs: impl Iterator<Item = &'a Value>) {
+    for x in xs {
+        if let Value::Misread(m) = x {
+            m.look();
+        }
+    }
 }
 
 impl Part for (Atom, Value) {
@@ -228,10 +251,18 @@ impl Part for (Atom, Value) {
         self.1.needs_fingerprint_norm()
     }
 
+    #[inline]
+    fn part_misread(&self) -> bool {
+        self.1.part_misread()
+    }
+
     // a record alone can hold names TLC sorted without its values
     #[inline]
-    fn read(order: &crate::order::Order) {
-        order.read_fields(None);
+    fn look_into(list: &List<Self>) {
+        list.order().read_fields();
+        if list.holds_misread() {
+            look_at(list.iter().map(|(_, x)| x));
+        }
     }
 }
 
@@ -246,6 +277,18 @@ impl Part for (Value, Value) {
 
     fn part_needs_fp(&self) -> bool {
         self.0.needs_fingerprint_norm() || self.1.needs_fingerprint_norm()
+    }
+
+    #[inline]
+    fn part_misread(&self) -> bool {
+        self.1.part_misread()
+    }
+
+    #[inline]
+    fn look_into(list: &List<Self>) {
+        if list.holds_misread() {
+            look_at(list.iter().map(|(_, x)| x));
+        }
     }
 }
 

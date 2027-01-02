@@ -47,11 +47,13 @@ mod sort;
 mod tests;
 mod write;
 
+use std::rc::Rc;
 use warpspec_sema::Atom;
 use warpspec_value::error::Fault;
 use warpspec_value::error::R;
 use warpspec_value::kind::LIST_LIMIT;
 
+use crate::order::Misread;
 use convert::normalize_in_place;
 use items::no_values;
 use sort::{ConcreteOrder, concrete_order, permute};
@@ -110,6 +112,9 @@ pub enum Value {
     LazyFun(LazyFunId),
     /// A set not listed
     Lazy(LazySet),
+    /// What a record field gives whose name TLC's Java sorted away from its value. Only what
+    /// passes a value on without looking at it asks for one ([`Value::held`])
+    Misread(Rc<Misread>),
 }
 
 /// The form a function keeps its domain in, as shown by `DOMAIN`: TLC keeps the interval
@@ -193,7 +198,7 @@ impl Value {
 
     /// A tuple, whose domain is the interval `1..n`
     pub fn tuple(xs: Items<Value>) -> Value {
-        Value::Seq(xs, Dom::Tuple)
+        Value::Seq(xs.noting_misread(), Dom::Tuple)
     }
 
     pub fn kind(&self) -> Kind {
@@ -204,6 +209,7 @@ impl Value {
             Value::Model(_) => Kind::Model,
             Value::Set(_) | Value::Lazy(_) => Kind::Set,
             Value::Seq(..) | Value::Rec(..) | Value::Fun(..) | Value::LazyFun(_) => Kind::Fcn,
+            Value::Misread(m) => m.look().kind(),
         }
     }
 
@@ -218,6 +224,7 @@ impl Value {
             Value::Seq(..) => "tuple",
             Value::Rec(..) => "record",
             Value::Fun(..) | Value::LazyFun(_) => "function",
+            Value::Misread(m) => m.look().describe(),
         }
     }
 
@@ -385,7 +392,7 @@ impl Value {
             return Ok(Value::empty_seq());
         }
         fs.sort_by(|a, b| a.0.cmp(&b.0));
-        Ok(Value::Rec(budget.items(fs)?, form))
+        Ok(Value::Rec(budget.items(fs)?.noting_misread(), form))
     }
 
     /// A record literal in written field order, as TLC's RcdConstructor builds it: the
@@ -440,6 +447,7 @@ impl Value {
             Value::Rec(fs, _) => fs.needs_fingerprint_norm(),
             Value::Fun(kv, _) => kv.needs_fingerprint_norm(),
             Value::LazyFun(_) => true,
+            Value::Misread(_) => true,
             Value::Lazy(l) => match &**l {
                 Lazy::Interval(a, b) => interval_len(*a, *b) > LIST_LIMIT,
                 Lazy::Held(xs, _) => xs.needs_fingerprint_norm(),

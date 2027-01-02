@@ -141,6 +141,7 @@ fn encode_val(
     }
     budget.tick()?;
     match v {
+        Value::Misread(m) => encode_val(m.look(), model_index, budget, depth, out)?,
         Value::Bool(b) => {
             out.push(BOOL_VALUE);
             out.push(u8::from(*b));

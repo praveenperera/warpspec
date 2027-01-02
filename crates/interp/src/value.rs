@@ -94,8 +94,9 @@ fn visit_values(v: &Value, f: &mut impl FnMut(&Value)) {
     f(v);
     match v {
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => {}
+        Value::Misread(m) => m.readings().into_iter().for_each(|x| visit_values(x, f)),
         Value::Set(xs) | Value::Seq(xs, _) => {
-            for x in xs.iter() {
+            for x in xs.stored() {
                 visit_values(x, f);
             }
         }
@@ -105,7 +106,7 @@ fn visit_values(v: &Value, f: &mut impl FnMut(&Value)) {
             }
         }
         Value::Fun(kv, _) => {
-            for (k, x) in kv.iter() {
+            for (k, x) in kv.stored() {
                 visit_values(k, f);
                 visit_values(x, f);
             }

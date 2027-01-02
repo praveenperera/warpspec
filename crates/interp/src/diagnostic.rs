@@ -291,6 +291,7 @@ fn holds_no_source(v: &Value) -> bool {
             false
         }
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => true,
+        Value::Misread(m) => m.readings().into_iter().all(holds_no_source),
     }
 }
 
@@ -298,6 +299,7 @@ fn holds_no_source(v: &Value) -> bool {
 fn formats_without_source(v: &Value) -> bool {
     match v {
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => true,
+        Value::Misread(m) => formats_without_source(m.look()),
         Value::Set(xs) | Value::Seq(xs, _) => xs.iter().all(formats_without_source),
         Value::Rec(fs, _) => fs.stored().iter().all(|(_, x)| formats_without_source(x)),
         Value::Fun(kv, _) => kv
@@ -585,6 +587,11 @@ impl Machine<'_> {
 
     /// Runs `run`, part of a VIEW, on values that hold no source, so its error is raised where
     /// it is
+    /// Runs `run` again where TLC evaluates once, so it pushes no frame
+    pub(crate) fn silently<T>(&self, run: impl FnOnce() -> T) -> T {
+        self.with_sources(ValueSources::None, run)
+    }
+
     fn unsourced<T>(&self, run: impl FnOnce() -> R<T>) -> R<T> {
         self.with_sources(ValueSources::None, run).map_err(|fault| {
             let fault = match fault {

@@ -168,7 +168,7 @@ impl<'p> Machine<'p> {
                     FunctionBuild::Force => Some(self.defer(Deferral::FunctionEntries)),
                 };
                 self.bound_entry(body, entry_env, &k, sets)
-                    .and_then(|(entry, inner)| self.eval(entry, &inner, cx))
+                    .and_then(|(entry, inner)| self.held(entry, &inner, cx))
             };
             // Tool.eval leaves recursive functions lazy. A failed speculative entry
             // becomes observable only when the caller actually forces the function
@@ -279,7 +279,7 @@ impl<'p> Machine<'p> {
                 cur = next;
             }
             let env2 = push(env, vec![Binding::Val(cur)]);
-            let new = self.eval(x, &env2, cx)?;
+            let new = self.held(x, &env2, cx)?;
             return self.take_except_val(v, keys, new);
         }
         let Some((k, rest)) = keys.split_first() else {
@@ -305,7 +305,7 @@ impl<'p> Machine<'p> {
         };
         let new = if rest.is_empty() {
             let env2 = push(env, vec![Binding::Val(old)]);
-            self.eval(x, &env2, cx)?.normalized(self.budget())?
+            self.held(x, &env2, cx)?.normalized(self.budget())?
         } else {
             self.except(&old, rest, x, env, cx)?
         };
@@ -602,7 +602,7 @@ impl<'p> Machine<'p> {
             cx.control = control;
         }
         let (body, inner) = self.bound_entry(entry.body, &inner, k, &entry.sets)?;
-        self.eval(body, &inner, &cx).map(Selected::Value)
+        self.held(body, &inner, &cx).map(Selected::Value)
     }
 
     fn lazy_fun_lookup(&self, id: value::LazyFunId, k: &Value, access: LazyAccess) -> R<Selected> {
@@ -899,7 +899,7 @@ pub(crate) fn replace_at(f: &Value, k: &Value, new: Value, budget: value::Budget
     Ok(match f {
         Value::Seq(xs, dom) => {
             let i = k.as_int()? as usize - 1;
-            let mut v = budget.vec_of(xs)?;
+            let mut v = budget.vec_of(xs.stored())?;
             v[i] = new;
             Value::Seq(xs.updated(v, budget)?, *dom)
         }
@@ -918,7 +918,7 @@ pub(crate) fn replace_at(f: &Value, k: &Value, new: Value, budget: value::Budget
             Value::Rec(entries, *form)
         }
         Value::Fun(kv, dom) => {
-            let mut v = budget.vec_of(kv)?;
+            let mut v = budget.vec_of(kv.stored())?;
             for slot in v.iter_mut() {
                 if value::eq(&slot.0, k, budget)? {
                     slot.1 = new;

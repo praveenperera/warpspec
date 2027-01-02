@@ -171,7 +171,9 @@ impl<'p> Machine<'p> {
                 | Value::Model(_)
                 | Value::Set(_)
                 | Value::Lazy(_)
-                | Value::LazyFun(_) => {}
+                | Value::LazyFun(_)
+                // a record field of a command's result, no function under either reading
+                | Value::Misread(_) => {}
             }
         }
         if totals.is_empty() {

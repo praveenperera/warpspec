@@ -66,14 +66,14 @@ impl Value {
                 fs.stored().len(),
                 fs.stored().iter().map(|(a, _)| Value::Str(a.clone())),
             )?)),
-            Value::Fun(kv, Dom::Interval) => match (kv.first(), kv.last()) {
+            Value::Fun(kv, Dom::Interval) => match (kv.stored().first(), kv.stored().last()) {
                 (Some((Value::Int(a), _)), Some((Value::Int(b), _))) => {
                     Ok(Value::Lazy(LazySet::new(Lazy::Interval(*a, *b))))
                 }
                 _ => unreachable!("a function on an interval has integer keys"),
             },
             Value::Fun(kv, Dom::Listed | Dom::Unbuilt) => Ok(Value::set_sorted(
-                budget.items_from(kv.len(), kv.iter().map(|(k, _)| k.clone()))?,
+                budget.items_from(kv.len(), kv.stored().iter().map(|(k, _)| k.clone()))?,
             )),
             Value::LazyFun(id) => budget.lazy_eval()?.fun_domain(*id),
             v => Err(Fault::eval(format!(
@@ -129,14 +129,15 @@ impl Value {
         }
     }
 
-    /// `f[k]`, or None when `k` is not in the domain; an error where TLC cannot compare `k`
+    /// `f[k]`, a [`Value::Misread`] where TLC reads another field's value, or None when `k` is
+    /// not in the domain; an error where TLC cannot compare `k`
     /// with the domain's members
     pub fn apply(&self, k: &Value, budget: Budget<'_>) -> R<Option<Value>> {
         Ok(match self {
             Value::LazyFun(id) => return budget.lazy_eval()?.fun_select(*id, k),
-            Value::Seq(xs, _) => self.select_slot(k, budget)?.map(|i| xs[i].clone()),
-            Value::Rec(fs, _) => self.select_slot(k, budget)?.map(|i| fs.field(i).1.clone()),
-            Value::Fun(kv, _) => kv.lookup_slot(k, budget)?.map(|i| kv[i].1.clone()),
+            Value::Seq(xs, _) => self.select_slot(k, budget)?.map(|i| xs.stored()[i].clone()),
+            Value::Rec(fs, _) => self.select_slot(k, budget)?.map(|i| fs.field(i)),
+            Value::Fun(kv, _) => kv.lookup_slot(k, budget)?.map(|i| kv.stored()[i].1.clone()),
             _ => return self.select_slot(k, budget).map(|_| None),
         })
     }

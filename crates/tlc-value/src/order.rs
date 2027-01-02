@@ -87,8 +87,9 @@ pub struct NormFlag(Cell<bool>);
 /// normalization moves them, as the names are sorted already
 ///
 /// What TLC reads from such a record is an accident of when Java sorted the array, so no
-/// answer may rest on it: a read of a field whose name stands beside another field's value is
-/// noted here, and [`SharedNames::check`] refuses from then on
+/// answer may rest on it: reading a field whose name stands beside another field's value gives a
+/// [`Misread`], and looking into one is noted here, which [`SharedNames::check`] refuses from
+/// then on
 #[derive(Debug, Default)]
 pub struct SharedNames(Rc<NameArray>);
 
@@ -127,6 +128,21 @@ impl SharedNames {
         Ok(())
     }
 
+    /// Notes that an answer rests on what TLC reads from a record of the array
+    pub fn look(&self) {
+        self.0.misread.set(true);
+    }
+
+    /// The value that is `own` where the fields of the array's records are read as their own, and
+    /// `beside` where they are read as TLC reads them
+    pub fn misread(&self, own: Value, beside: Value) -> Value {
+        Value::Misread(Rc::new(Misread {
+            own,
+            beside,
+            array: Rc::clone(&self.0),
+        }))
+    }
+
     /// Runs `f`, after which the array is as it was before it
     pub fn rehearse<T>(&self, f: impl FnOnce() -> T) -> T {
         struct Restore<'a>(&'a NameArray, bool, bool);
@@ -141,16 +157,62 @@ impl SharedNames {
     }
 }
 
-const MISREAD: &str = "reading a record after TLC normalized another one whose field names its \
+/// Why an answer that rests on a [`Misread`] is refused
+pub const MISREAD: &str = "reading a record after TLC normalized another one whose field names its \
     Java holds in the same array, which sorted the names away from this record's values";
+
+/// What a field gives whose name TLC's Java sorted away from its value. A value may hold it and
+/// pass it on, as neither shows it. Whatever depends on which of the two it is looks into it
+#[derive(Debug)]
+pub struct Misread {
+    own: Value,
+    beside: Value,
+    array: Rc<NameArray>,
+}
+
+/// One of the two values of a [`Misread`]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reading {
+    /// The value the record was given for the field
+    Own,
+    /// The value that stands beside the field's name in TLC's Java
+    Beside,
+}
+
+impl Misread {
+    /// The value under one reading
+    pub fn under(&self, reading: Reading) -> &Value {
+        match reading {
+            Reading::Own => &self.own,
+            Reading::Beside => &self.beside,
+        }
+    }
+
+    /// The value under each reading, for a walk no answer of TLC's depends on
+    pub fn readings(&self) -> [&Value; 2] {
+        [&self.own, &self.beside]
+    }
+
+    /// Whether `holds` of the value under either reading
+    pub fn either(&self, holds: impl Fn(&Value) -> bool) -> bool {
+        self.readings().into_iter().any(holds)
+    }
+
+    /// Notes that an answer rests on which value it is, and gives the field's own to go on with
+    /// until [`SharedNames::check`] refuses
+    pub fn look(&self) -> &Value {
+        self.array.misread.set(true);
+        &self.own
+    }
+}
 
 /// A record's hold on an array of names it shares
 #[derive(Clone, Debug)]
 struct NameShare {
     array: Rc<NameArray>,
     /// The storage positions of the fields whose names, once sorted under the record, stand
-    /// beside the value of another field that is not equal to their own
-    apart: Rc<[usize]>,
+    /// beside the value of another field that is not equal to their own, each with that value
+    apart: Rc<[(usize, Value)]>,
 }
 
 /// A list TLC holds as written until something normalizes it in place. Only
@@ -238,7 +300,7 @@ impl Order {
         // sorting the names alone puts each at its storage position, beside the value built there
         let apart = (slots.as_slice().iter().enumerate())
             .filter(|&(at, &built)| fields[at].1 != fields[built].1)
-            .map(|(at, _)| at)
+            .map(|(at, &built)| (at, fields[built].1.clone()))
             .collect();
         Order::Written(Written {
             slots,
@@ -300,8 +362,9 @@ impl Order {
         }) = &mut copy
         {
             // TLC puts the value beside the name, so that field reads as it should
-            share.apart = (share.apart.iter().copied())
-                .filter(|&s| s != slot)
+            share.apart = (share.apart.iter())
+                .filter(|(at, _)| *at != slot)
+                .cloned()
                 .collect();
         }
         copy
@@ -316,16 +379,31 @@ impl Order {
         }
     }
 
-    /// Notes a read of the field at storage position `slot`, or of every field where none is
-    /// given, which [`SharedNames::check`] refuses where the value is not the field's own
+    /// Notes a read of every field, which [`SharedNames::check`] refuses where a value is not
+    /// its field's own
     #[inline]
-    pub(crate) fn read_fields(&self, slot: Option<usize>) {
+    pub(crate) fn read_fields(&self) {
         if let Order::Written(w) = self
             && let Some(share) = w.sorted_under()
-            && slot.map_or(!share.apart.is_empty(), |s| share.apart.contains(&s))
+            && !share.apart.is_empty()
         {
             share.array.misread.set(true);
         }
+    }
+
+    /// What TLC reads for the field at storage position `slot`, whose own value is `own`, where
+    /// that is another field's value
+    fn misread(&self, slot: usize, own: &Value) -> Option<Value> {
+        let Order::Written(w) = self else {
+            return None;
+        };
+        let share = w.sorted_under()?;
+        let (_, beside) = share.apart.iter().find(|(at, _)| *at == slot)?;
+        Some(Value::Misread(Rc::new(Misread {
+            own: own.clone(),
+            beside: beside.clone(),
+            array: Rc::clone(&share.array),
+        })))
     }
 
     /// Whether TLC holds the entries as built, normalized since or not
@@ -549,6 +627,15 @@ impl<'a> Normalizer<'a> {
     }
 }
 
+impl Items<(Atom, Value)> {
+    /// What TLC reads for the field at storage position `slot`, a [`Value::Misread`] where that
+    /// is not the field's own value
+    pub(crate) fn field(&self, slot: usize) -> Value {
+        let own = &self.stored()[slot].1;
+        (self.order().misread(slot, own)).unwrap_or_else(|| own.clone())
+    }
+}
+
 impl<T> Items<T> {
     /// The order TLC holds these entries in
     pub fn order(&self) -> &Order {
@@ -567,12 +654,6 @@ impl<T> Items<T> {
     /// Reading them as TLC does goes through the list itself
     pub fn stored(&self) -> &[T] {
         &self.0
-    }
-
-    /// The entry at storage position `slot`, where TLC reads no other
-    pub fn field(&self, slot: usize) -> &T {
-        self.order().read_fields(Some(slot));
-        &self.0[slot]
     }
 
     /// The storage positions of the entries in TLC's current order
@@ -670,6 +751,7 @@ pub fn kept_form(
     let mut changed = false;
     let rebuilt = match v {
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => return Ok(None),
+        Value::Misread(m) => return kept_form(m.look(), b, share),
         Value::Set(xs) => {
             let mut out = b.vec(xs.len())?;
             for x in xs.iter() {
@@ -732,6 +814,7 @@ pub fn fingerprinted(v: &Value) {
     crate::val::mark_converted(v);
     match v {
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) | Value::LazyFun(_) => {}
+        Value::Misread(m) => fingerprinted(m.look()),
         Value::Set(xs) | Value::Seq(xs, _) => xs.iter().for_each(fingerprinted),
         Value::Rec(fs, _) => fs.iter().for_each(|(_, x)| fingerprinted(x)),
         Value::Fun(kv, _) => kv.iter().for_each(|(k, x)| {
@@ -854,13 +937,19 @@ impl StampWalk {
     fn value(&mut self, v: &Value) {
         match v {
             Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => {}
+            // both, as an evaluation under either reading may depend on it
+            Value::Misread(m) => {
+                2u8.hash(&mut self.shape);
+                self.value(m.under(Reading::Own));
+                self.value(m.under(Reading::Beside));
+            }
             Value::Set(xs) => {
                 self.order(xs.order());
-                xs.iter().for_each(|x| self.value(x));
+                xs.stored().iter().for_each(|x| self.value(x));
             }
             Value::Seq(xs, _) => {
                 self.order(xs.order());
-                xs.iter().for_each(|x| self.value(x));
+                xs.stored().iter().for_each(|x| self.value(x));
             }
             Value::Rec(fs, _) => {
                 self.order(fs.order());
@@ -868,7 +957,7 @@ impl StampWalk {
             }
             Value::Fun(kv, _) => {
                 self.order(kv.order());
-                kv.iter().for_each(|(k, x)| {
+                kv.stored().iter().for_each(|(k, x)| {
                     self.value(k);
                     self.value(x);
                 });
@@ -927,6 +1016,7 @@ fn deep(v: &Value, n: Normalizer<'_>, b: Budget<'_>) -> R<()> {
     b.tick()?;
     let visit = |x: &Value| deep(x, n, b);
     match v {
+        Value::Misread(m) => visit(m.look())?,
         Value::Seq(xs, _) | Value::Set(xs) => xs.snapshot_iter().try_for_each(visit)?,
         Value::Rec(fs, _) => fs.snapshot_iter().try_for_each(|(_, x)| visit(x))?,
         Value::Fun(kv, _) => kv.snapshot_iter().try_for_each(|(_, x)| visit(x))?,
@@ -988,6 +1078,10 @@ fn listed(v: &mut Value, n: Normalizer<'_>, b: Budget<'_>) -> R<()> {
     }
     match v {
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => Ok(()),
+        Value::Misread(m) => {
+            *v = m.look().clone();
+            listed(v, n, b)
+        }
         Value::Set(xs) => {
             let mut out = b.vec_of(xs)?;
             for x in &mut out {

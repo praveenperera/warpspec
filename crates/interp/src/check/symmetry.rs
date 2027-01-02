@@ -140,6 +140,7 @@ impl Permutations {
                 Value::Rec(fs, _) => fs.stored().iter().any(|(_, x)| self.may_move(x)),
                 Value::Fun(kv, _) => kv.iter().any(|(k, x)| self.may_move(k) || self.may_move(x)),
                 Value::Lazy(_) | Value::LazyFun(_) => true,
+                Value::Misread(m) => m.either(|x| self.may_move(x)),
             }
     }
 }
@@ -171,6 +172,7 @@ enum ValShape {
 impl ValShape {
     pub(super) fn of(v: &Value) -> Self {
         match v {
+            Value::Misread(m) => Self::of(m.look()),
             Value::Bool(_) => Self::Bool,
             Value::Int(_) => Self::Int,
             Value::Str(_) => Self::Str,
@@ -294,6 +296,7 @@ fn value_orbit_safe(v: &Value, type_changing: bool) -> bool {
     match v {
         Value::Bool(_) | Value::Int(_) | Value::Str(_) => true,
         Value::Model(_) => !type_changing,
+        Value::Misread(m) => value_orbit_safe(m.look(), type_changing),
         Value::Set(xs) => !type_changing && !ValShape::all(xs.iter()).bad(),
         Value::Seq(xs, _) => xs.iter().all(|x| value_orbit_safe(x, type_changing)),
         Value::Rec(fs, _) => fs
@@ -621,6 +624,7 @@ fn permute(v: &Value, p: Permutation<'_>, budget: Budget<'_>) -> R<Value> {
     Ok(match v {
         Value::Model(a) => p.image(a).cloned().unwrap_or_else(|| v.clone()),
         Value::Bool(_) | Value::Int(_) | Value::Str(_) => v.clone(),
+        Value::Misread(m) => permute(m.look(), p, budget)?,
         Value::Set(xs) => Value::set(
             budget.try_collect(xs.iter().map(|x| permute(x, p, budget)))?,
             budget,
