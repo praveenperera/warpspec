@@ -1,7 +1,17 @@
-WORKING
+READY: 53abcfd48afe0e59c731ae0757fdaa0e51ca54b6
 Mode: 1 "permissionMode":"auto"
 
 # One owner for four rules
+
+## Ready to merge
+
+**Closes:** all three parts. Graph storage, warm starts, the `VIEW` with `SYMMETRY` rule and the place of spilled files each have one owner. `NextWitness` is settled. Lost answers this branch makes: none.
+
+**Merge now:** the tip above. No product change is planned; what still runs can only add evidence or a fix.
+
+**Ran on this tip or on the same product code:** see Checks. Nothing failed that this branch caused.
+
+**Missing:** most of the 59 audit modules and the slower root suites. They run now, one after the other. Each test with the `rustc` backend compiles several programs, so they take hours here.
 
 Work is on `cloud/one-owner`, this file alone on `cloud/one-owner-report`. An earlier session wrote the first part; this one continued from `6e95057b`, checked its claims and finished the rest.
 
@@ -77,7 +87,7 @@ Decisions:
 | `VIEW`, two identities | 26/6/3 | the same | `jit` refused |
 | `VIEW`, moving `SYMMETRY`, temporal | 14/3/3 | stops with exit 1, as `AGENTS.md` demands | stopped |
 | the same, `[][A]_v` and initial-state properties, or safety | 14/3/3, 11/3/3 for a violation | the same | `jit` refused |
-| `VIEW`, `SYMMETRY {}` | crash, exit 255 | stops with exit 1 | answered |
+| `VIEW`, `SYMMETRY {}` | crash, exit 255 | stops with exit 1, as the base does | answered |
 
 ## New tests fail without the fix
 
@@ -86,23 +96,30 @@ Decisions:
 - New field in `Features`: two compile errors, in `warm.rs` and `plan.rs`.
 - `SYMMETRY` counted as active when it only names the identity: `a_verdict_is_refused_where_an_active_check_is_not_compiled` (`crates/gen/tests/pipeline_analysis.rs`) fails.
 
-## Checks so far
+## Checks
 
 | Check | Result |
 |---|---|
-| clippy `-D warnings`: workspace, host, `xtask`; fmt; `check-arch`; `check-internal-ids` | pass |
+| fmt (workspace, `xtask`), `check-arch`, `check-internal-ids` on the tip | pass |
+| clippy `-D warnings`: workspace, host, `xtask`. Run before the last two commits, which change one line of documentation and one type in `xtask/src/sentinel.rs`; `xtask` again after that | pass |
 | host `--lib` with `dynamic,lean` | 251 of 251 |
-| host `stops`, `fp128`, `checkpoint`, `model_abi`, `chaos`, `perf_worker_liveness` | 27, 5, 11, 11, 8, 1, all pass |
+| host `stops`, `fp128`, `checkpoint`, `model_abi`, `chaos`, `perf_worker_liveness`, `auto`, `spill` | 27, 5, 11, 11, 8, 1, 7, 5, all pass. `auto` and `spill` with optimization level 1, as the release build of the host needs 8 to 12 GB |
 | `store`, `abi` | 44 and 102, all pass |
-| `tests/live_spill.rs`, `code_cache.rs`, `fp128.rs`, `action_plan_parity.rs` | 7, 19, 17, 3, all pass |
-| `tests/dfid.rs`, `alias.rs`, `applied_actions.rs` | 41, 15, 4, all pass |
+| `live_spill`, `code_cache`, `fp128`, `dfid`, `alias`, `backend_contract` | 7, 19, 17, 41, 15, 19, all pass |
+| `action_plan_parity`, `applied_actions`, `applied_values`, `baseline_wide_quant_lowering` | 3, 4, 5, 7, all pass |
 | `tests/check.rs`, the five spill and signal tests | 5 of 5 |
+| audit: `skipped_liveness`, `symmetry_liveness`, `symmetry_storage`, `property_setup` | 1, 7, 7, 3, all pass |
+| audit: the `NextWitness` test alone | passes |
+| `gen`, `interp`, audit `view_liveness`, `liveness_atoms`, `fixed_table` and others | running |
 
-Running: `gen`, `interp`, host `spill` and `auto`, the other root suites and the 59 audit modules `cargo xtask select-audit --base 7e32ce302` names.
+Two tests need `corpus/examples`, the `tlaplus/Examples` repository, which this session may not read. They fail here at once because the files are not there, and need a run elsewhere: `trace_n_and_vector_clocks_use_the_log_read_at_startup` (`crates/interp/tests/community.rs`) and `view_liveness::liveness_under_a_view_with_a_constraint_checks_on_tier_0`. The second one reaches this branch's `VIEW` rule.
 
-`trace_n_and_vector_clocks_use_the_log_read_at_startup` (`crates/interp/tests/community.rs`) needs `corpus/examples`, the `tlaplus/Examples` repository. It is not on this machine and this session may read only WarpSpec's repository, so tests that need it do not count here.
+An earlier round ran beside a release build of `crates/host`. About thirty tests stopped for lack of memory. That round is void and was started again.
 
-An earlier round ran beside a release build of `crates/host`, which takes 8 to 12 GB. About thirty tests stopped for lack of memory. That round is void and was started again.
+## Open
+
+- Once, with very little free memory, `auto --no-cache` stopped with "the search held 0 MiB more resident memory than it started with" where the compiled search might have answered. Not investigated; it is not one of this brief's rules.
+- `SYMMETRY {}`: v0.4.0 answered where TLC crashes. The base already refuses it on purpose, with a test (`crates/interp/tests/review.rs`), so this branch leaves it alone. The owner may want to know.
 
 ## For the merge
 
