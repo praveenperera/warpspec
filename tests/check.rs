@@ -16843,3 +16843,38 @@ fn startup_prints_and_unseeded_random_element_bypass_warm_cache() {
         "unseeded RandomElement in Init must redraw a distinct code cache key"
     );
 }
+
+#[test]
+fn sparse_var_widens_existing_rec_field_from_rec_source() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spec = dir.path().join("SparseWiden.tla");
+    let cfg = dir.path().join("SparseWiden.cfg");
+    std::fs::write(
+        &spec,
+        "---- MODULE SparseWiden ----\nEXTENDS Naturals\nVARIABLES dst, src\n\
+         Init ==\n    /\\ dst \\in {{[a |-> 0], [b |-> x]} : x \\in 0..300}\n\
+             /\\ src \\in {{[a |-> x]} : x \\in 0..300}\n\
+         Next ==\n    /\\ dst' = dst \\cup src\n    /\\ src' = src\n====\n",
+    )
+    .expect("write spec");
+    std::fs::write(&cfg, "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n").expect("write cfg");
+
+    for backend in ["interp", AUTO_COLD, "jit"] {
+        let out = run(&[
+            "check",
+            spec.to_str().unwrap(),
+            cfg.to_str().unwrap(),
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            "1",
+            "--no-cache",
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+        assert_eq!(v["result"], "ok", "{backend}: {v}");
+        assert_eq!(counts(&v), (180901, 271502, 2), "{backend}: {v}");
+    }
+}

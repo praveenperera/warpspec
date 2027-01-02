@@ -614,3 +614,45 @@ Al == [x |-> x, p |-> SVGElemToString(SVGElem("g", <<>>, <<C>>, "")),
         }
     }
 }
+
+#[test]
+fn alias_non_string_format_stops_cleanly_without_partial_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("BadFmt.tla");
+    let cfg = dir.path().join("BadFmt.cfg");
+    std::fs::write(
+        &spec,
+        "---- MODULE BadFmt ----\nVARIABLE x\nInit == x = 0\nNext == x' = x\n\
+         Inv == x # 0\nA == [_format |-> 1, x |-> x]\n====\n",
+    )
+    .unwrap();
+    std::fs::write(&cfg, "INIT Init\nNEXT Next\nINVARIANT Inv\nALIAS A\n").unwrap();
+
+    for backend in ["interp", harness::AUTO_COLD, "jit"] {
+        let out = run(&[
+            "check",
+            spec.to_str().unwrap(),
+            cfg.to_str().unwrap(),
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            "1",
+            "--no-cache",
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
+        assert_eq!(v["result"], "stopped", "{backend}: {v}");
+        assert_eq!(v["error"]["reason"], "unsupported", "{backend}: {v}");
+        let msg = v["error"]["message"].as_str().expect("error message");
+        assert!(
+            msg.contains("ALIAS _format is not a string"),
+            "{backend}: {msg}"
+        );
+        assert!(
+            v["stats"].is_null() && v["trace"].is_null() && v["violation"].is_null(),
+            "{backend}: {v}"
+        );
+    }
+}
