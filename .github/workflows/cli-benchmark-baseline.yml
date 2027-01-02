@@ -1,0 +1,73 @@
+# Builds the merge base binary that cli-benchmark.yml compares a pull request against, and caches
+# it under its full build identity. workflow_run uses master's workflow and cache scope, which
+# every pull request can read and none can write. Nothing from the pull request runs here: its
+# head is fetched only to find the merge base, which is a master commit.
+
+name: CLI benchmark baseline
+
+permissions:
+  contents: read
+
+on:
+  workflow_run:
+    workflows: [CLI benchmark]
+    types: [requested]
+
+concurrency:
+  group: cli-benchmark-baseline
+  cancel-in-progress: false
+
+# the identity covers these, so they must match cli-benchmark.yml
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  build:
+    if: github.event.workflow_run.event == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: master
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+
+      - name: Identify the merge base build
+        id: base
+        env:
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          git fetch --quiet origin "$HEAD_SHA"
+          commit=$(git merge-base HEAD "$HEAD_SHA")
+          scripts/bench_baseline.sh identity "$commit" > "$RUNNER_TEMP/base-identity"
+          cat "$RUNNER_TEMP/base-identity"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "key=$(sha256sum "$RUNNER_TEMP/base-identity" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache/restore@cdf6c1fa76f9f475f3d7449005a359c84ca0f306
+        id: cached
+        with:
+          path: ${{ runner.temp }}/baseline
+          key: cli-benchmark-baseline-${{ steps.base.outputs.key }}
+          lookup-only: true
+
+      - name: Build the merge base
+        if: steps.cached.outputs.cache-hit != 'true'
+        env:
+          COMMIT: ${{ steps.base.outputs.commit }}
+        run: |
+          scripts/bench_baseline.sh build "$COMMIT" "$RUNNER_TEMP/baseline"
+          scripts/bench_baseline.sh verify "$COMMIT" "$RUNNER_TEMP/baseline"
+
+      - uses: actions/cache/save@cdf6c1fa76f9f475f3d7449005a359c84ca0f306
+        if: steps.cached.outputs.cache-hit != 'true'
+        with:
+          path: ${{ runner.temp }}/baseline
+          key: cli-benchmark-baseline-${{ steps.base.outputs.key }}
