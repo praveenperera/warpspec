@@ -207,6 +207,12 @@ fn begin<P: Spec>(
 ) -> Result<SearchExit> {
     let mode = request.search.mode();
     let meta = P::meta();
+    if storage.checkpoint.active() && request.seen_states {
+        return Ok(refusal(
+            "a checkpoint of a search whose finalizers may read its states",
+            Progress::BeforeInit,
+        ));
+    }
     if seen.checkpoint.is_none() {
         seen.checkpoint = crate::checkpoint::Session::claim::<P>(
             &storage.checkpoint,

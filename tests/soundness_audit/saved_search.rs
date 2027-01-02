@@ -486,6 +486,35 @@ fn a_search_that_cannot_be_saved_still_answers() {
     }
 }
 
+/// A compiled search keeps no states a finalizer may read across a checkpoint, so the interpreter
+/// makes one that needs them, and saves it
+#[test]
+fn a_search_whose_states_a_finalizer_may_read_is_saved() {
+    let spec = format!("{}/tests/specs/AliasCfg", env!("CARGO_MANIFEST_DIR"));
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (tla, cfg) = (format!("{spec}.tla"), format!("{spec}Valued.cfg"));
+    for backend in EVERY_BACKEND {
+        let saved = dir.path().join(backend);
+        let args = ["check", &tla, &cfg, "--cpu", "--cpu-backend", backend];
+        let saving = ["--checkpoint-interval", "0", "--threads", "1", "--json"];
+        let out = run(&[&args[..], &["--checkpoint", arg(&saved)], &saving].concat());
+        let v = json(&out);
+        if forces_compiled(backend) {
+            ends_as(backend, out.status.code(), &v, Ends::Stops);
+            let message = v["error"]["message"].as_str().unwrap_or_default();
+            assert!(message.contains("may read its states"), "{backend}: {v}");
+            continue;
+        }
+        assert_eq!(out.status.code(), Some(12), "{backend}: {v}");
+        assert_eq!(v["violation"], "Small", "{backend}: {v}");
+        let states = v["trace"].as_array().expect("trace");
+        let xs: Vec<_> = states.iter().map(|s| &s["tla"]["x"]).collect();
+        assert_eq!(xs, ["0", "1", "2"], "{backend}: {v}");
+        assert_eq!(v["checkpoint"]["saves"], 1, "{backend}: {v}");
+        assert_eq!(engine(arg(&saved)), "interpreter", "{backend}");
+    }
+}
+
 /// The graph a temporal check needs is in no checkpoint, whichever engine searches
 #[test]
 fn a_temporal_check_saves_nothing() {

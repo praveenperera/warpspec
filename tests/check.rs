@@ -14876,7 +14876,7 @@ mod runtime_builtins {
 
         let (out, v) = check("RuntimeInitSet", &["--cpu", "--recover", ck]);
         let absent = format!("--recover {ck}: no checkpoint here");
-        assert_stopped("--recover", &out, &v, ("fault", &absent));
+        assert_stopped("--recover", &out, &v, ("runner", &absent));
         let save = ["--cpu", "--checkpoint", ck, "--checkpoint-interval", "0"];
         for extra in [
             &["--cpu"][..],

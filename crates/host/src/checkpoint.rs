@@ -1792,7 +1792,7 @@ mod tests {
     fn a_search_that_cannot_be_saved_gives_its_signals_back() {
         let _runtime = crate::rt::test_support::runtime_alone();
         let _caller = Caller::listen();
-        let sentinel_addr = sentinel as *const () as libc::sighandler_t;
+        let sentinel_addr = current_handler(libc::SIGINT);
         let dir = std::env::temp_dir().join(format!("warpspec-ck-hand-back-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let args = CheckpointArgs { checkpoint: Some(dir.clone()), ..Default::default() };
@@ -1818,7 +1818,7 @@ mod tests {
     fn dropping_signal_handlers_restores_prior_dispositions_and_clears_pause() {
         let _runtime = crate::rt::test_support::runtime_alone();
         let _caller = Caller::listen();
-        let sentinel_addr = sentinel as *const () as libc::sighandler_t;
+        let sentinel_addr = current_handler(libc::SIGINT);
         let on_signal_addr = on_signal as *const () as libc::sighandler_t;
 
         let guard = install_handlers();

@@ -240,6 +240,40 @@ fn init_prints_run_compact_and_spill_and_a_refusal_prints_nothing() {
     }
 }
 
+/// The search that finds the violation halfway through a state's successors prints each one's
+/// check as it admits it, also while it saves each level
+#[test]
+fn a_table_short_of_room_keeps_tlcs_print_order() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (tla, cfg) = write_spec(dir.path(), "PrintRoom", PRINT_ROOM_TLA, PRINT_ROOM_CFG);
+    let want = print_room_tlc();
+    let lines: Vec<_> = want.iter().map(String::as_str).collect();
+    let trace = x_trace(&["0", "16"]);
+    let answer = Answer::violated("Inv", (17, 17, 2), &trace).printing(&lines);
+    for backend in EVERY_BACKEND {
+        let ck = dir.path().join(format!("ck-{backend}"));
+        let saving = ["--checkpoint", arg(&ck), "--checkpoint-interval", "0"];
+        for extra in [&[][..], &saving] {
+            let check = ["check", arg(&tla), arg(&cfg), "--cpu"];
+            let on = ["--cpu-backend", backend, "--threads", "1", "--json"];
+            let out = run(&[&check[..], &on, extra].concat());
+            let v = json(&out);
+            let at = format!("{backend} {extra:?}");
+            if forces_compiled(backend) {
+                assert_declined_silently(&at, out.status.code(), &v, Decline::Effects);
+                continue;
+            }
+            assert_answer(&at, out.status.code(), &v, &answer);
+            assert_eq!(crate::harness::closing(&v)["queue"], 15, "{at}: {v}");
+            assert_eq!(
+                v["checkpoint"]["saves"].as_u64(),
+                (!extra.is_empty()).then_some(1),
+                "{at}: {v}"
+            );
+        }
+    }
+}
+
 #[test]
 fn each_successor_prints_in_order_or_compilation_stops_before_init() {
     use warpspec_gen::pipeline::{DeclineReason, lower::LowerError};
@@ -251,33 +285,25 @@ fn each_successor_prints_in_order_or_compilation_stops_before_init() {
     let trace = x_trace(&["0", "16"]);
     let answer = Answer::violated("Inv", (17, 17, 2), &trace).printing(&lines);
     for backend in EVERY_BACKEND {
-        for with_ck in [false, true] {
-            let ck = dir.path().join(format!("ck-{backend}"));
-            let _ = std::fs::remove_dir_all(&ck);
-            let mut args = vec![
-                "check",
-                arg(&tla),
-                arg(&cfg),
-                "--cpu",
-                "--cpu-backend",
-                backend,
-                "--threads",
-                "1",
-                "--json",
-            ];
-            if with_ck {
-                args.extend(["--checkpoint", arg(&ck)]);
-            }
-            let out = run(&args);
-            let v = json(&out);
-            let at = format!("{backend} checkpoint={with_ck}");
-            if forces_compiled(backend) {
-                assert_declined_silently(&at, out.status.code(), &v, Decline::Effects);
-                assert!(v["compiled_bfs"].is_null(), "{at}: {v}");
-            } else {
-                assert_answer(&at, out.status.code(), &v, &answer);
-                assert_eq!(crate::harness::closing(&v)["queue"], 15, "{at}: {v}");
-            }
+        let args = [
+            "check",
+            arg(&tla),
+            arg(&cfg),
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            "1",
+            "--json",
+        ];
+        let out = run(&args);
+        let v = json(&out);
+        if forces_compiled(backend) {
+            assert_declined_silently(backend, out.status.code(), &v, Decline::Effects);
+            assert!(v["compiled_bfs"].is_null(), "{backend}: {v}");
+        } else {
+            assert_answer(backend, out.status.code(), &v, &answer);
+            assert_eq!(crate::harness::closing(&v)["queue"], 15, "{backend}: {v}");
         }
     }
 
