@@ -303,9 +303,19 @@ pub(super) fn unplanned_builtin(b: BuiltinId) -> String {
     }
 }
 
+/// Whether TLC computed the definition `op` at startup, so every use reads that value. One whose
+/// body has no effects may be left for its first use here. The body of another with no value
+/// failed at startup, so TLC evaluates it at each use
+pub(crate) fn startup_computes(input: &CompilerInput<'_>, effects: &EffectFacts, op: OpId) -> bool {
+    let def = &input.program.ops[op];
+    matches!(input.startup.memos.get(op.index()), Some(Some(_)))
+        || def.startup.keeps_value() && !def.startup_reads_state && !effects.op(op).any()
+}
+
 /// How `e` is entered at `entry`, from its syntax and what startup kept
 pub(crate) fn application<'p>(
     input: &'p CompilerInput<'p>,
+    effects: &EffectFacts,
     e: &'p Expr,
     entry: Entry,
 ) -> Result<Application<'p>, DeclineReason> {
@@ -321,9 +331,9 @@ pub(crate) fn application<'p>(
                 if let Some(Some(Ok(v))) = input.startup.memos.get(id.index()) {
                     return Ok(Application::Kept(v));
                 }
-                // startup can leave a constant definition for its first use. TLC tests its
-                // value once, even when the body would fork the current action walk
-                if !entry.evaluates_value() && op.startup.keeps_value() && !op.startup_reads_state {
+                // TLC tests a value it computed once, even when the body would fork the current
+                // action walk
+                if !entry.evaluates_value() && startup_computes(input, effects, *id) {
                     return Ok(Application::Predicate);
                 }
             }

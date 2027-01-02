@@ -131,7 +131,7 @@ impl<'a> Spec<'a> {
     /// Keep the left-biased insertion order of a chain of singleton functions.
     /// Evaluating the whole graph first would sort it and lose the first failure
     fn bag_entries(&self, e: &'a Expr, entries: &mut Vec<(&'a Expr, &'a Expr)>) -> bool {
-        match application(self.input, e, Entry::Value) {
+        match application(self.input, &self.facts.effects, e, Entry::Value) {
             Ok(Application::Builtin(BuiltinId::AtAt, [l, r])) => {
                 self.bag_entries(l, entries) && self.bag_entries(r, entries)
             }

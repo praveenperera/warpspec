@@ -248,11 +248,12 @@ impl<'a> Paths<'_, 'a> {
                 ConstantForm::Scalar | ConstantForm::ScalarSet
             ),
             ExprKind::Call(op, args) => {
-                let body = match application(self.spec.input, f, Entry::Value) {
-                    Ok(Application::KeptDomain { body, .. }) => body,
-                    Ok(_) => &self.spec.input.program.ops[*op].body,
-                    Err(_) => return false,
-                };
+                let body =
+                    match application(self.spec.input, &self.spec.facts.effects, f, Entry::Value) {
+                        Ok(Application::KeptDomain { body, .. }) => body,
+                        Ok(_) => &self.spec.input.program.ops[*op].body,
+                        Err(_) => return false,
+                    };
                 self.ask(
                     body,
                     Question::Applied(depth),
@@ -376,7 +377,7 @@ impl<'a> Paths<'_, 'a> {
             Mode::Init => Entry::Init,
             _ => Entry::PartialNext,
         };
-        match application(self.spec.input, e, entry) {
+        match application(self.spec.input, &self.spec.facts.effects, e, entry) {
             Ok(Application::Predicate | Application::Kept(_) | Application::Builtin(..)) => {
                 return true;
             }

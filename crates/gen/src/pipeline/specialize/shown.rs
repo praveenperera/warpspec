@@ -13,7 +13,7 @@ use warpspec_value::{DEFAULT_MAX_SET_SIZE, is_name};
 use super::env::{Callable, Env};
 use super::{Halt, Mode, R, Spec, St, sorts, unsupported};
 use crate::pipeline::DeclineRule;
-use crate::pipeline::analysis::{ProvenShape, Shape, kept};
+use crate::pipeline::analysis::{ProvenShape, Shape};
 use crate::pipeline::core_ir::{CoreVal, Shown, ShownPart, Sort};
 use crate::pipeline::types::DeclineReason;
 
@@ -410,12 +410,7 @@ impl<'a> Spec<'a> {
     fn startup_keeps(&self, e: &Expr) -> bool {
         match &e.kind {
             ExprKind::Const(_) => true,
-            ExprKind::Call(op, args) if args.is_empty() => {
-                let def = &self.input.program.ops[*op];
-                // startup fails on a register not set yet, where each use evaluates the definition
-                let same = !def.startup_reads_state && !self.facts.effects.op(*op).any();
-                kept(self.input, *op) || def.startup.keeps_value() && same
-            }
+            ExprKind::Call(op, args) if args.is_empty() => self.startup_computes(*op),
             _ => false,
         }
     }

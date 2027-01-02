@@ -15,6 +15,7 @@ use super::entries::Evaluated;
 use super::env::Env;
 use super::value::{Demand, all_static};
 use super::{Halt, Mode, R, Spec, St};
+use crate::pipeline::analysis::startup_computes;
 use crate::pipeline::core_ir::{CoreVal, SetOp};
 use crate::pipeline::types::DeclineReason;
 
@@ -167,15 +168,9 @@ impl<'a> Spec<'a> {
         })
     }
 
-    /// Whether TLC computed the definition `op` at startup, which sorts every set in its value.
-    /// The value of one whose body has no effects may be left for its first use here. The body
-    /// of another with no value failed at startup, so TLC evaluates it at each use
-    pub(super) fn startup_sorts(&self, op: OpId) -> bool {
-        let def = &self.input.program.ops[op];
-        matches!(self.input.startup.memos.get(op.index()), Some(Some(_)))
-            || def.startup.keeps_value()
-                && !def.startup_reads_state
-                && !self.effects_of(&def.body, &None).any()
+    /// Whether TLC computed the definition `op` at startup, which sorts every set in its value
+    pub(super) fn startup_computes(&self, op: OpId) -> bool {
+        startup_computes(self.input, &self.facts.effects, op)
     }
 
     /// The order of `op` on two sets TLC holds built

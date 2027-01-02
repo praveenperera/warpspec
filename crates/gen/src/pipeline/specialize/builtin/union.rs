@@ -241,7 +241,7 @@ impl<'a> Spec<'a> {
 
     /// The most keys `e` has as a chain of `:>` and `@@`
     fn written_keys(&self, e: &'a Expr) -> Option<u64> {
-        match application(self.input, e, Entry::Value) {
+        match application(self.input, &self.facts.effects, e, Entry::Value) {
             Ok(Application::Builtin(BuiltinId::ColonGt, [_, _])) => Some(1),
             Ok(Application::Builtin(BuiltinId::AtAt, [l, r])) => {
                 self.written_keys(l)?.checked_add(self.written_keys(r)?)

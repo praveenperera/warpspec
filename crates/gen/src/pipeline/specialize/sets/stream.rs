@@ -213,7 +213,7 @@ impl<'a> Spec<'a> {
         if let ExprKind::Call(_, args) = &e.kind
             && !args.is_empty()
             && let Application::Operator(OperatorCall::Global(op, args)) =
-                application(self.input, e, Entry::Value)?
+                application(self.input, &self.facts.effects, e, Entry::Value)?
         {
             return self.called(&Callable::Global(op), args, env, st, |s, body, env| {
                 s.stream(body, env, st)

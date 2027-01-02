@@ -426,12 +426,14 @@ impl LeftByInit {
 
 impl<'a> Spec<'a> {
     fn definition(&self, e: &'a Expr, entry: Entry) -> R<&'a Expr> {
-        Ok(match analysis::application(self.input, e, entry)? {
-            analysis::Application::Operator(analysis::OperatorCall::Global(op, [])) => {
-                &self.input.program.ops[op].body
-            }
-            _ => e,
-        })
+        Ok(
+            match analysis::application(self.input, &self.facts.effects, e, entry)? {
+                analysis::Application::Operator(analysis::OperatorCall::Global(op, [])) => {
+                    &self.input.program.ops[op].body
+                }
+                _ => e,
+            },
+        )
     }
 
     fn new(

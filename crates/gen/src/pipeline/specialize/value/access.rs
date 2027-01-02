@@ -37,7 +37,7 @@ impl<'a> Spec<'a> {
         d: Demand,
     ) -> R<Evaluated> {
         let id = Some(e.id());
-        match application(self.input, e, Entry::Value)? {
+        match application(self.input, &self.facts.effects, e, Entry::Value)? {
             Application::Kept(v) => {
                 let kept = Evaluated::from(CoreVal::Static(v.clone()));
                 self.demanded(kept.walked_as(WalkOrder::Sorted), d, id)
@@ -51,7 +51,7 @@ impl<'a> Spec<'a> {
             } => self.kept_value((op, owner), (key, body), env, st, d, id),
             Application::Operator(OperatorCall::Global(op, args)) => {
                 let value = self.call(&Callable::Global(op), args, env, st, d)?;
-                Ok(match args.is_empty() && self.startup_sorts(op) {
+                Ok(match args.is_empty() && self.startup_computes(op) {
                     true => value.walked_as(WalkOrder::Sorted),
                     false => value,
                 })
