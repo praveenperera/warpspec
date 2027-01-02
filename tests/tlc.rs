@@ -7572,7 +7572,7 @@ fn the_install_path_is_not_known() {
         let (code, text) = one_worker(backend, "InstallPossible", &["-fp", "0", "-seed", "1"]);
         assert_eq!(code, Some(1), "{backend}: {text}");
         assert!(
-            text.contains("Error: TLCGet(\"config\").install, a field of the run's settings the interpreter does not report"),
+            text.contains("Error: TLCGet(\"config\").install, a field of the run's settings warpspec does not report"),
             "{backend}: {text}"
         );
     }

@@ -7,6 +7,9 @@ use warpspec_abi::finalization::{SlotWriter, narrow_stat_u64};
 use warpspec_sema::JvmPropertyError;
 use warpspec_sema::builtin::GetKey;
 use warpspec_sema::hir::Expr;
+use warpspec_sema::run_settings::{
+    RunMode, RunSettings, Setting, SettingError, WalkBounds, WalkMode,
+};
 
 use crate::WalkKind;
 use crate::check::POSSIBLE_REGISTER;
@@ -211,86 +214,48 @@ impl<'p> Machine<'p> {
         self.startup.at.get().is_some() || self.startup.splitting.get()
     }
 
-    /// Field `name` of `TLCGet("config")`, the settings of TLC's breadth-first run: its
-    /// mode, deadlock check and workers, and its seed and fingerprint polynomial where the
-    /// command line gives them, as TLC picks them at random otherwise. TLC's installation
-    /// directory, any other field and the record as a whole are refused, as tier 0 does not
-    /// know every field's value
+    /// Field `name` of `TLCGet("config")`. TLC's installation directory and the record as a
+    /// whole are refused, as warpspec does not know every field's value
     pub(crate) fn config_field(&self, name: &str) -> R<Value> {
         self.admit_run_record("config")?;
         self.startup.observed_run_config.set(true);
-        let i = &self.prog.interner;
-        // TLC reports its seed and polynomial as the Java longs they are
-        let long = |v: i64| Value::Str(i.atom(&v.to_string()));
-        let unknown = |what: &str, option: &str| {
-            Fault::unsupported(format!(
-                "TLCGet(\"config\").{name}: TLC picks its {what} at random unless the command line gives one, so the value it reports is not known; give warpspec tlc {option}"
-            ))
-        };
-        if self.prog.simulate_mode {
-            match name {
-                "mode"
-                    if self
-                        .search
-                        .walk
-                        .get()
-                        .is_some_and(|w| w.kind == WalkKind::Generate) =>
-                {
-                    Ok(Value::Str(i.atom("generate")))
+        let setting = self.run_settings().field(name).map_err(|e| match e {
+            SettingError::Evaluation(why) => Fault::eval(why),
+            SettingError::Unknown(why) => Fault::unsupported(why),
+        })?;
+        Ok(match setting {
+            Setting::Str(s) => Value::Str(self.prog.interner.atom(&s)),
+            Setting::Int(n) => Value::Int(n),
+            Setting::Bool(b) => Value::Bool(b),
+        })
+    }
+
+    /// How this run was started
+    pub(crate) fn run_settings(&self) -> RunSettings {
+        let walk = self.search.walk.get();
+        let simulate = self.prog.simulate_mode;
+        RunSettings {
+            mode: if simulate {
+                RunMode::Walk {
+                    kind: match walk.map(|w| w.kind) {
+                        Some(WalkKind::Generate) => WalkMode::Generate,
+                        Some(WalkKind::Simulate) | None => WalkMode::Simulate,
+                    },
+                    bounds: walk.map(|w| WalkBounds {
+                        traces: w.traces,
+                        depth: w.depth,
+                    }),
                 }
-                "mode" => Ok(Value::Str(i.atom("simulate"))),
-                "depth" if let Some(w) = self.search.walk.get() => {
-                    // TLC's Simulator reports Integer.MAX_VALUE (unbounded depth) as -1
-                    let depth = if w.depth >= i32::MAX as u64 {
-                        -1
-                    } else {
-                        narrow_stat_u64(w.depth)
-                    };
-                    Ok(Value::Int(depth))
-                }
-                "traces" if let Some(w) = self.search.walk.get() => {
-                    Ok(Value::Int(i64::from(w.traces as i32)))
-                }
-                "deadlock" => Ok(Value::Bool(self.prog.check_deadlock)),
-                "worker" => Ok(Value::Int(self.prog.tlc_workers.into())),
-                "seed" => self
-                    .prog
-                    .simulation_seed
-                    .map(|s| long(s as i64))
-                    .ok_or_else(|| unknown("seed", "-seed N")),
-                "sched" => Ok(Value::Str(i.atom("random"))),
-                // Simulator.<init> initializes aril = 0L before createConfig(), formatted as a
-                // StringValue
-                "aril" => Ok(long(0)),
-                "depth" | "traces" | "install" => Err(Fault::unsupported(format!(
-                    "TLCGet(\"config\").{name}, a field of the run's settings the interpreter does not report"
-                ))),
-                _ => Err(no_field(name, "config")),
-            }
-        } else {
-            // TLC's AbstractChecker.createConfig() builds a 6-field record: mode, deadlock,
-            // worker, seed, fingerprint, install. Any other field (such as "sched") is absent
-            // in BFS mode and raises a nonexistent-field evaluation error.
-            match name {
-                "mode" => Ok(Value::Str(i.atom("bfs"))),
-                "deadlock" => Ok(Value::Bool(self.prog.check_deadlock)),
-                "worker" => Ok(Value::Int(self.prog.tlc_workers.into())),
-                "seed" => self
-                    .prog
-                    .seed
-                    .map(|s| long(s as i64))
-                    .ok_or_else(|| unknown("seed", "-seed N")),
-                "fingerprint" => self
-                    .prog
-                    .fp
-                    .and_then(|f| warpspec_modules::fp64::POLYS.get(usize::from(f)))
-                    .map(|&p| long(p))
-                    .ok_or_else(|| unknown("fingerprint polynomial", "-fp N")),
-                "install" => Err(Fault::unsupported(
-                    "TLCGet(\"config\").install, a field of the run's settings the interpreter does not report",
-                )),
-                _ => Err(no_field(name, "config")),
-            }
+            } else {
+                RunMode::Search { fp: self.prog.fp }
+            },
+            deadlock: self.prog.check_deadlock,
+            workers: self.prog.tlc_workers,
+            seed: if simulate {
+                self.prog.simulation_seed
+            } else {
+                self.prog.seed
+            },
         }
     }
 

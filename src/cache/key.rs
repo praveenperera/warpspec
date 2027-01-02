@@ -377,5 +377,14 @@ mod tests {
             worker_keys[1].bytes(),
             "specs that observe TLCGet(\"config\").worker at startup must keep distinct cache keys"
         );
+
+        let compiled = "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = TLCGet(\"config\").worker\nNext == x' = x\n====\n";
+        let compiled_keys = keys_for(compiled, &[(1, false), (8, false), (8, false)]);
+        assert_ne!(
+            compiled_keys[0].bytes(),
+            compiled_keys[1].bytes(),
+            "code that holds TLCGet(\"config\").worker must keep distinct cache keys"
+        );
+        assert_eq!(compiled_keys[1].bytes(), compiled_keys[2].bytes());
     }
 }

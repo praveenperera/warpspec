@@ -11,6 +11,7 @@ use warpspec_value::canon::{AdmissionError, CanonValue, Tree};
 
 use crate::hir::{ConstId, Expr, ExprId, LetGroup};
 use crate::plan::{CheckPlan, ResolvedProgram};
+use crate::run_settings::RunSettings;
 
 /// A register's key as it crosses from startup to a worker or compiler, its name apart from
 /// any interner
@@ -245,14 +246,8 @@ pub struct CheckerOptions {
     pub integers: IntegerPolicy,
     /// How Next enters predicates after every variable is assigned
     pub after_assigned: crate::evaluation::AfterAssigned,
-    /// TLC's `-workers`
-    pub workers: u32,
-    /// TLC's `-fp`, none where the run picks the polynomial
-    pub fp: Option<u8>,
-    /// TLC's `-seed`
-    pub seed: Option<u64>,
-    /// Whether the check reports deadlocks
-    pub check_deadlock: bool,
+    /// What the spec can read of them, with whether the check reports deadlocks
+    pub run: RunSettings,
     /// TLC's `-maxSetSize`
     pub max_set_size: u64,
 }

@@ -47,7 +47,11 @@ pub fn feed_compiler_input(
     key.bytes(identity.name.as_bytes());
     key.tag(u8::from(jvm.cdot_disabled().is_some()));
     key.startup(startup, names, made_models);
-    key.options(config, *request, plan);
+    key.options(
+        &cache_config(config, input.reads_settings()),
+        *request,
+        plan,
+    );
     key.checks(checks);
     key.list(actions, InputEncoder::action);
     key.symmetry(permutations, *under_symmetry);
@@ -117,7 +121,7 @@ impl<F: FnMut(&[u8])> InputEncoder<'_, F> {
     }
 
     fn options(&mut self, config: &CheckerOptions, request: CompileRequest, plan: CompilePlan) {
-        self.bytes(format!("{:?}", cache_config(config)).as_bytes());
+        self.bytes(format!("{config:?}").as_bytes());
         self.bytes(format!("{request:?}").as_bytes());
         self.bytes(format!("{:?}", plan.cache_projection()).as_bytes());
     }
@@ -669,12 +673,16 @@ impl<F: FnMut(&[u8])> InputEncoder<'_, F> {
     }
 }
 
-/// Only the scheduler's worker count can vary between runs of the same code.
-/// Expansion policy stays part of the key. Any worker count the model observed
-/// is already in the startup values and registers serialized separately
-fn cache_config(config: &CheckerOptions) -> CheckerOptions {
+/// How a run was started can vary between runs of the same code, unless the search reads it.
+/// Expansion policy stays part of the key. What startup read of it is already in the startup
+/// values and registers serialized separately
+fn cache_config(config: &CheckerOptions, reads_settings: bool) -> CheckerOptions {
+    let run = match reads_settings {
+        true => config.run.clone(),
+        false => config.run.unread(),
+    };
     CheckerOptions {
-        workers: 1,
+        run,
         ..config.clone()
     }
 }

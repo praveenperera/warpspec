@@ -2,6 +2,7 @@
 
 use warpspec_abi::FaultCause;
 use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind};
+use warpspec_sema::run_settings::{Setting, SettingError};
 use warpspec_sema::startup::StartupRegister;
 use warpspec_value::canon::{Reader, to_tlc_string};
 
@@ -10,7 +11,7 @@ use super::super::entries::{Evaluated, RawEntries};
 use super::super::env::{Bound, Env};
 use super::super::lexical::StateRead;
 use super::super::{
-    Fails, Halt, LeftByInit, Mode, R, Raising, Spec, St, sorts, static_bool, static_int,
+    Fails, Halt, LeftByInit, Mode, R, Raising, Spec, St, decline, sorts, static_bool, static_int,
     static_str, unsupported,
 };
 
@@ -261,10 +262,17 @@ impl<'a> Spec<'a> {
     }
 
     pub(super) fn tlc_get(&mut self, key: CoreVal, mode: Mode, id: Option<ExprId>) -> R<CoreVal> {
-        if let CoreVal::Static(k) = &key
-            && static_str(k).as_deref() == Some("level")
-        {
-            return self.tlc_level(mode);
+        let name = match &key {
+            CoreVal::Static(k) => static_str(k),
+            CoreVal::Dynamic(..) => None,
+        };
+        match name.as_deref() {
+            Some("level") => return self.tlc_level(mode),
+            Some(name) if name.starts_with("-D") => {
+                let property = self.input.jvm.get_tlc(name);
+                return self.setting(property.map(Setting::Str).map_err(SettingError::from), id);
+            }
+            Some(_) | None => {}
         }
         let reg = self.register(RegisterOp::Get, &key, id)?;
         let unset = || format!("TLCGet({reg:?}) is not set");
@@ -307,6 +315,30 @@ impl<'a> Spec<'a> {
         }
         let site = self.effect_site();
         Ok(self.b.read_register(reg, site))
+    }
+
+    /// What a read of how the run was started gives in every state
+    pub(in crate::pipeline::specialize) fn setting(
+        &mut self,
+        setting: Result<Setting, SettingError>,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        match setting {
+            Ok(Setting::Str(s)) => {
+                let name = self.ranked_name(&s)?;
+                let text = self.tree.str(name);
+                Ok(CoreVal::Static(
+                    text.map_err(|d| Halt::from(decline(d, None)))?,
+                ))
+            }
+            Ok(Setting::Int(n)) => match i32::try_from(n) {
+                Ok(n) => Ok(CoreVal::Static(self.tree.int(n))),
+                Err(_) => unsupported("a setting of the run past TLC's integers"),
+            },
+            Ok(Setting::Bool(b)) => Ok(self.bool(b)),
+            Err(SettingError::Evaluation(why)) => self.fail(FaultCause::EvalError, why, id),
+            Err(SettingError::Unknown(why)) => unsupported(why),
+        }
     }
 
     fn effect_site(&mut self) -> EffectSite {

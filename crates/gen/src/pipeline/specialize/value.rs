@@ -220,7 +220,10 @@ impl<'a> Spec<'a> {
                 .and_then(|vs| self.make_seq(vs, id)),
             ExprKind::Record(fs) => self.record(fs, env, st, id),
             ExprKind::Except(f, ups) => self.except(f, ups, env, st, e),
-            ExprKind::Field(r, n) => self.field(r, *n, env, st, id),
+            ExprKind::Field(r, n) => match self.input.setting(e) {
+                Some(setting) => self.setting(setting, id),
+                None => self.field(r, *n, env, st, id),
+            },
             ExprKind::FuncSet(d, r) => self.func_set(d, r, id, env, st, false),
             ExprKind::RecordSet(fs) => self.record_set(fs, id, env, st),
             ExprKind::Product(xs) => self.product_set(xs, id, env, st),

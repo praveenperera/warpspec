@@ -522,7 +522,7 @@ fn module(
     let masks = u64::from(slots.div_ceil(64));
     let mut out = ModuleBuilder::with_budget(*budget);
     out.set_init(words, init.words.clone(), init.generated)
-        .set_check_deadlock(input.config.check_deadlock)
+        .set_check_deadlock(input.config.run.deadlock)
         .set_invariants(
             program.invariants.iter().map(|i| i.name.clone()).collect(),
             false,
@@ -588,7 +588,7 @@ fn module(
     out.add_u64_const("SLOTS", u64::from(slots))?;
     out.add_u64_const("MASK_WORDS", masks)?;
     out.add_u64_const("FAM", 1)?;
-    out.add_bool_const("CHECK_DEADLOCK", input.config.check_deadlock)?;
+    out.add_bool_const("CHECK_DEADLOCK", input.config.run.deadlock)?;
     out.add_bool_const("INV_ONE_CODE", false)?;
     out.add_bool_const("VIEW", input.plan.view.is_some())?;
     out.add_bool_const("HAS_PRUNED_CHECKS", pruned_checks)?;

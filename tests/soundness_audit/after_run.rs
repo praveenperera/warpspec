@@ -11,7 +11,6 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::evaluation_order::{Decline, assert_declined};
 use crate::gen_error_class::{Answer, EVERY_BACKEND, forced};
 use crate::harness::{AUTO_COLD, json, run};
 use crate::startup_checks::assert_unsupported;
@@ -33,21 +32,6 @@ fn check(dir: &Path, name: &str, tla: &str, cfg: &str, backend: &str) -> (Option
         "--json",
     ]);
     (out.status.code(), json(&out))
-}
-
-/// Asserts a compiled search asked for by name left a `_POSSIBLE` witness that raises or reads a
-/// register to the interpreter, before it searched: a typed refusal holding only what startup
-/// printed
-fn assert_witness_declined(at: &str, code: Option<i32>, v: &Value, prints: &[&str]) {
-    assert_unsupported(
-        code,
-        v,
-        "unsupported effect: an argument with effects, which TLC evaluates at each use",
-        prints,
-    );
-    for field in ["stopped_bfs", "compiled_bfs", "postcondition", "coverage"] {
-        assert!(v[field].is_null(), "{at} {field}: {v}");
-    }
 }
 
 /// Asserts TLC's error from a `_POSSIBLE` predicate on the first initial state (exit 75), with
@@ -117,12 +101,8 @@ P == (1 \div 0) = 0
     );
     for b in EVERY_BACKEND {
         let (code, v) = crate::support::check(&spec, &cfg, b, &["--coverage".into()]);
-        if forced(b) {
-            assert_witness_declined(b, code, &v, &["\"startup\""]);
-        } else {
-            assert_witness_error_in_init(b, code, &v, "The second argument of \\div is 0.");
-            assert_eq!(v["prints"], serde_json::json!(["\"startup\""]), "{b}: {v}");
-        }
+        assert_witness_error_in_init(b, code, &v, "The second argument of \\div is 0.");
+        assert_eq!(v["prints"], serde_json::json!(["\"startup\""]), "{b}: {v}");
         for (name, tla, cfg) in [
             (
                 "BeforeProperty",
@@ -137,11 +117,7 @@ P == (1 \div 0) = 0
         ] {
             let (code, v) = check(dir.path(), name, tla, cfg, b);
             let at = format!("{b} {name}");
-            if forced(b) {
-                assert_witness_declined(&at, code, &v, &[]);
-            } else {
-                assert_witness_error_in_init(&at, code, &v, &assert_message("WITNESS ERROR"));
-            }
+            assert_witness_error_in_init(&at, code, &v, &assert_message("WITNESS ERROR"));
         }
     }
 }
@@ -152,11 +128,7 @@ fn a_possible_failure_on_a_successor_is_not_hidden_by_a_later_error() {
     for b in EVERY_BACKEND {
         let cfg = "INIT Init\nNEXT Next\n_POSSIBLE Witness\n";
         let (code, v) = check(dir.path(), "BeforeNext", BEFORE_NEXT, cfg, b);
-        if forced(b) {
-            assert_witness_declined(b, code, &v, &[]);
-        } else {
-            assert_witness_error_on_x1(b, code, &v, "WITNESS ERROR");
-        }
+        assert_witness_error_on_x1(b, code, &v, "WITNESS ERROR");
     }
 }
 
@@ -236,19 +208,11 @@ fn a_possible_replay_tlc_may_stop_on_hides_the_violation() {
     for b in EVERY_BACKEND {
         let cfg = "INIT Init\nNEXT Next\nCONSTRAINT Good\nINVARIANT Good\n_POSSIBLE W\n";
         let (code, v) = check(dir.path(), "HiddenWitness", HIDDEN_WITNESS, cfg, b);
-        if forced(b) {
-            assert_witness_declined(b, code, &v, &[]);
-        } else {
-            assert_witness_error_on_x1(b, code, &v, "WITNESS");
-        }
+        assert_witness_error_on_x1(b, code, &v, "WITNESS");
 
         let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n_POSSIBLE P\n";
         let (code, v) = check(dir.path(), "EarlyInit", EARLY_INIT, cfg, b);
-        if forced(b) {
-            assert_witness_declined(b, code, &v, &[]);
-        } else {
-            assert_witness_error_in_init(b, code, &v, &assert_message("FIRST"));
-        }
+        assert_witness_error_in_init(b, code, &v, &assert_message("FIRST"));
     }
 }
 
@@ -314,17 +278,11 @@ Inv == x = {value}
 }
 
 /// TLC picks its fingerprint polynomial at random unless -fp gives one, so `warpspec check`,
-/// which takes no -fp, refuses to read it. A compiled search asked for by name declines it as
-/// it does TLC's registers
+/// which takes no -fp, refuses to read it
 #[test]
 fn a_random_fingerprint_is_refused() {
     for b in EVERY_BACKEND {
         let (code, v) = read_config("fingerprint", "\"0\"", b);
-        if forced(b) {
-            let declined = "unsupported effect: the named TLC register \"config\"";
-            assert_unsupported(code, &v, declined, &[]);
-            continue;
-        }
         assert_eq!(code, Some(1), "{b}: {v}");
         assert!(
             v.to_string()
@@ -339,16 +297,7 @@ fn a_random_fingerprint_is_refused() {
 fn every_search_reads_the_mode() {
     for b in EVERY_BACKEND {
         let (code, v) = read_config("mode", "\"bfs\"", b);
-        if forced(b) {
-            assert_declined(
-                b,
-                code,
-                &v,
-                Decline::Generation(r#"unsupported effect: the named TLC register "config""#),
-            );
-        } else {
-            Answer::new(0, (1, 2, 1)).assert(b, code, &v);
-        }
+        Answer::new(0, (1, 2, 1)).assert(b, code, &v);
     }
 }
 
@@ -381,11 +330,7 @@ fn an_initial_state_error_does_not_hide_the_possible_failure_before_it() {
     for b in EVERY_BACKEND {
         let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n_POSSIBLE Seen\n";
         let (code, v) = check(dir.path(), "BeforeInitInv", BEFORE_INIT_INV, cfg, b);
-        if forced(b) {
-            assert_witness_declined(b, code, &v, &[]);
-        } else {
-            assert_witness_error_in_init(b, code, &v, &assert_message("possible-before-invariant"));
-        }
+        assert_witness_error_in_init(b, code, &v, &assert_message("possible-before-invariant"));
     }
 }
 
@@ -395,16 +340,12 @@ fn a_config_field_warpspec_does_not_know_is_refused() {
     for b in EVERY_BACKEND {
         let cfg = "INIT Init\nNEXT Next\n_POSSIBLE Seen\n";
         let (code, v) = check(dir.path(), "Install", INSTALL, cfg, b);
-        if forced(b) {
-            assert_witness_declined(b, code, &v, &[]);
-            continue;
-        }
         assert_eq!(code, Some(1), "{b}: {v}");
         assert_eq!(v["result"], "stopped", "{b}: {v}");
         let message = v["error"]["message"].as_str().unwrap_or_default();
         assert!(
             message.contains(
-                "TLCGet(\"config\").install, a field of the run's settings the interpreter does not report"
+                "TLCGet(\"config\").install, a field of the run's settings warpspec does not report"
             ),
             "{b}: {v}"
         );
