@@ -1176,9 +1176,146 @@ fn local_standard_and_proof_copy_refusals_and_layout_copies() {
 
     let naturals = warpspec_syntax::standard_source("Naturals").expect("built-in Naturals");
     let tlaps_builtin = warpspec_modules::source("TLAPS").expect("built-in TLAPS");
+    let tlaps_min = "EXTENDS TLAPS\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x";
+    let beh_min = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+
+    let min_std: &[(&str, &str, &str, &str)] = &[
+        (
+            "Naturals",
+            "Nat == {0}\na + b == 0",
+            "EXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = x + 1",
+            "local copy of standard module Naturals differs from the built-in one",
+        ),
+        (
+            "Sequences",
+            "Len(s) == 7",
+            "EXTENDS Sequences\nVARIABLE x\nInit == x = Len(<<>>)\nNext == UNCHANGED x",
+            "local copy of standard module Sequences differs from the built-in one",
+        ),
+        (
+            "TLC",
+            "PrintT(v) == FALSE",
+            "EXTENDS TLC\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x",
+            "local copy of standard module TLC differs from the built-in one",
+        ),
+    ];
+    for &(module, body, main, reason) in min_std {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join(format!("{module}.tla")),
+            format!("---- MODULE {module} ----\n{body}\n====\n"),
+        )
+        .unwrap();
+        let (p, c) = write_spec(
+            dir.path(),
+            "Main",
+            &format!("---- MODULE Main ----\n{main}\n====\n"),
+            beh_min,
+        );
+        for backend in [INTERP, crate::harness::AUTO_COLD, "jit"] {
+            let (code, v) = crate::support::check(&p, &c, backend, &["--no-cache".to_string()]);
+            assert_eq!(code, Some(150), "{module} default on {backend}: {v}");
+            assert_eq!(
+                v["error"]["kind"], "spec",
+                "{module} default on {backend}: {v}"
+            );
+
+            let tlc_backend = if backend == crate::harness::AUTO_COLD {
+                "auto"
+            } else {
+                backend
+            };
+            let out = std::process::Command::new(env!("CARGO_BIN_EXE_warpspec"))
+                .env("WARPSPEC_CACHE_DIR", crate::harness::cache_dir())
+                .env("WARPSPEC_CPU_BACKEND", tlc_backend)
+                .env("WARPSPEC_NO_GPU", "1")
+                .args([
+                    "tlc",
+                    "-workers",
+                    "1",
+                    "-noGenerateSpecTE",
+                    "-config",
+                    arg(&c),
+                    arg(&p),
+                ])
+                .output()
+                .expect("run warpspec tlc -noGenerateSpecTE");
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                out.status.code(),
+                Some(1),
+                "{module} -noGenerateSpecTE on {tlc_backend}: {text}"
+            );
+            assert!(
+                text.contains(reason),
+                "{module} -noGenerateSpecTE on {tlc_backend}: {text}"
+            );
+        }
+    }
+
+    let min_proof: &[(&str, &str, &str, &str)] = &[
+        (
+            "NaturalsInduction",
+            "ASSUME FALSE",
+            "EXTENDS NaturalsInduction\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x",
+            "local proof module NaturalsInduction contains an ASSUME",
+        ),
+        (
+            "TLAPS",
+            "Range(s) == {0}",
+            "EXTENDS TLAPS\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nInv == Range(<<1>>) # {0}",
+            "local proof module TLAPS defines Range, which shadows an operator the generator evaluates itself",
+        ),
+    ];
+    for &(module, body, main, reason) in min_proof {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join(format!("{module}.tla")),
+            format!("---- MODULE {module} ----\n{body}\n====\n"),
+        )
+        .unwrap();
+        let (p, c) = write_spec(
+            dir.path(),
+            "Main",
+            &format!("---- MODULE Main ----\n{main}\n====\n"),
+            beh_min,
+        );
+        for backend in [INTERP, crate::harness::AUTO_COLD, "jit"] {
+            let (code, v) = crate::support::check(&p, &c, backend, &["--no-cache".to_string()]);
+            assert_refused(module, (code, v), reason, backend);
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        dir.path().join("TLAPS.tla"),
+        "---- MODULE TLAPS ----\nTHEOREM T == TRUE = TRUE\nOBVIOUS\nZenon == TRUE\n====\n",
+    )
+    .unwrap();
+    let (p, c) = write_spec(
+        dir.path(),
+        "Main",
+        &format!("---- MODULE Main ----\n{tlaps_min}\n====\n"),
+        beh_min,
+    );
+    for backend in [INTERP, crate::harness::AUTO_COLD, "jit"] {
+        let (code, v) = crate::support::check(&p, &c, backend, &["--no-cache".to_string()]);
+        assert_eq!(code, Some(0), "local-theorems on {backend}: {v}");
+        assert_eq!(counts(&v), (1, 2, 1), "local-theorems on {backend}: {v}");
+    }
+
     let accepted = [
         ("Naturals", naturals.replace('\n', "\r\n"), COUNTER),
         ("Naturals", naturals.replacen('\n', " \n", 1), COUNTER),
+        (
+            "Naturals",
+            naturals.replacen('\n', "\n(* a note *)\n", 1),
+            COUNTER,
+        ),
         ("TLAPS", tlaps_builtin.to_string(), COUNTER_TLAPS),
     ];
     for backend in [INTERP, crate::harness::AUTO_COLD, "jit"] {
@@ -1200,8 +1337,18 @@ fn nested_module_parameters_locals_and_standard_name_stay_apart() {
     let beh = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
     let leaf = "---- MODULE Leaf ----\nEXTENDS Naturals\nCONSTANTS a, b, C\nValue == a + C\n====\n";
     let middle = "---- MODULE Middle ----\nCONSTANT C\nP(a, b) == INSTANCE Leaf\nOuter == P(2, 3)!Value\n====\n";
-    let param_ok = "---- MODULE Main ----\nVARIABLE x\nP(a) == INSTANCE Middle WITH C <- a\nASSUME P(1)!Outer = 3\nInit == x = 0\nNext == UNCHANGED x\n====\n";
-    let param_bad = "---- MODULE Main ----\nVARIABLE x\nP(a) == INSTANCE Middle WITH C <- a\nASSUME P(1)!Outer = 4\nInit == x = 0\nNext == UNCHANGED x\n====\n";
+    let main_param = |want: u32| {
+        format!(
+            "---- MODULE Main ----\nVARIABLE x\nP(a) == INSTANCE Middle WITH C <- a\nASSUME P(1)!Outer = {want}\nInit == x = 0\nNext == UNCHANGED x\n====\n"
+        )
+    };
+    let param_ok = main_param(3);
+    let param_bad = main_param(4);
+    let shared_a =
+        "---- MODULE Inner ----\nValue == 1\n====\nIA == INSTANCE Inner\nValA == IA!Value";
+    let shared_b =
+        "---- MODULE Inner ----\nValue == 2\n====\nIB == INSTANCE Inner\nValB == IB!Value";
+    let shared_main = "EXTENDS A, B\nVARIABLE x\nASSUME ValA = 1 /\\ ValB = 2\nInit == x = 0\nNext == UNCHANGED x";
     let mod_a =
         "---- MODULE A ----\nLOCAL C == 1\n---- MODULE Inner ----\nValue == C\n====\n====\n";
     let nested_local = "---- MODULE Main ----\nEXTENDS A\nVARIABLE x\nC == 2\nI == INSTANCE Inner\nASSUME I!Value = 1\nInit == x = 0\nNext == UNCHANGED x\n====\n";
@@ -1211,12 +1358,12 @@ fn nested_module_parameters_locals_and_standard_name_stay_apart() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("Leaf.tla"), leaf).unwrap();
         std::fs::write(dir.path().join("Middle.tla"), middle).unwrap();
-        let (p, c) = write_spec(dir.path(), "Main", param_ok, beh);
+        let (p, c) = write_spec(dir.path(), "Main", &param_ok, beh);
         let (code, v) = crate::support::check(&p, &c, backend, &["--no-cache".to_string()]);
         assert_eq!(code, Some(0), "nestedparam ok on {backend}: {v}");
         assert_eq!(counts(&v), (1, 2, 1), "nestedparam ok on {backend}: {v}");
 
-        let (p, c) = write_spec(dir.path(), "Main", param_bad, beh);
+        let (p, c) = write_spec(dir.path(), "Main", &param_bad, beh);
         let (code, v) = crate::support::check(&p, &c, backend, &["--no-cache".to_string()]);
         assert_eq!(code, Some(10), "nestedparam bad on {backend}: {v}");
         assert_eq!(
@@ -1227,6 +1374,36 @@ fn nested_module_parameters_locals_and_standard_name_stay_apart() {
         assert!(
             msg.contains("Assumption line 4, col 8 to line 4, col 21 of module Main is false"),
             "nestedparam bad on {backend}: {msg}"
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("A.tla"),
+            format!("---- MODULE A ----\n{shared_a}\n====\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("B.tla"),
+            format!("---- MODULE B ----\n{shared_b}\n====\n"),
+        )
+        .unwrap();
+        let (p, c) = write_spec(
+            dir.path(),
+            "Main",
+            &format!("---- MODULE Main ----\n{shared_main}\n====\n"),
+            beh,
+        );
+        let (code, v) = crate::support::check(&p, &c, backend, &["--no-cache".to_string()]);
+        assert_eq!(code, Some(1), "nestedname on {backend}: {v}");
+        assert_eq!(v["result"], "stopped", "nestedname on {backend}: {v}");
+        assert_eq!(
+            v["error"]["reason"], "unsupported",
+            "nestedname on {backend}: {v}"
+        );
+        let msg = v["error"]["message"].as_str().expect("error message");
+        assert!(
+            msg.contains("a nested module is named Inner"),
+            "nestedname on {backend}: {msg}"
         );
 
         let dir = tempfile::tempdir().expect("tempdir");
