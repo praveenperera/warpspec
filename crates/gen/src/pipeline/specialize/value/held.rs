@@ -492,7 +492,7 @@ impl<'a> Spec<'a> {
         st: &St<'a>,
         id: Option<ExprId>,
     ) -> R<CoreVal> {
-        match domain {
+        match written(domain) {
             SetVal::Value(set) => self.contains(key, set.clone(), id),
             SetVal::Interval(..) | SetVal::Subset(_) | SetVal::Product(_) => {
                 self.member(key, domain, FuncKind::Unknown, st, id)
@@ -519,13 +519,14 @@ impl<'a> Spec<'a> {
         if let Some(set) = computed(domain) {
             return Ok(set.clone());
         }
+        let domain = written(domain);
         if let SetVal::Interval(lo, hi) = domain {
             return self.interval(lo, hi, id);
         }
         if let SetVal::Subset(base) = domain
-            && let Some(CoreVal::Static(base)) = computed(base)
+            && let Some(base) = computed(base)
         {
-            return self.static_power(base, id).map(CoreVal::Static);
+            return self.powerset(base.clone(), id);
         }
         unlisted()
     }
@@ -574,11 +575,19 @@ fn whole_value(held: Held<'_>) -> R<CoreVal> {
     }
 }
 
+/// The set `set` is, whoever wrote it
+fn written<'s, 'a>(mut set: &'s SetVal<'a>) -> &'s SetVal<'a> {
+    while let SetVal::Sourced(inner) = set {
+        set = inner;
+    }
+    set
+}
+
 /// The members of a set that are known together, whatever order TLC tests them in
 fn computed<'s>(set: &'s SetVal<'_>) -> Option<&'s CoreVal> {
     match set {
         SetVal::Value(set) => Some(set),
-        SetVal::Doubtful(set) => computed(set),
+        SetVal::Doubtful(set) | SetVal::Sourced(set) => computed(set),
         SetVal::Interval(..)
         | SetVal::Subset(_)
         | SetVal::Product(_)
@@ -593,8 +602,7 @@ fn computed<'s>(set: &'s SetVal<'_>) -> Option<&'s CoreVal> {
         | SetVal::Intersect(..)
         | SetVal::Difference(..)
         | SetVal::RecordSet(_)
-        | SetVal::Filter { .. }
-        | SetVal::Sourced(_) => None,
+        | SetVal::Filter { .. } => None,
     }
 }
 

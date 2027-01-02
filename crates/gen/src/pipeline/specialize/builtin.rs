@@ -275,23 +275,7 @@ impl<'a> Spec<'a> {
                 })?;
                 self.subseteq(arg(0), arg(1), id)
             }
-            B::Subset => match arg(0) {
-                CoreVal::Static(s) => self.static_power(&s, id).map(CoreVal::Static),
-                v @ CoreVal::Dynamic(_, Sort::Set(_)) => {
-                    if self.most(&v).is_none_or(|n| n >= 31) {
-                        return unsupported(
-                            DeclineRule::LoweringCapacityLimit,
-                            "a powerset whose size may exceed a signed 32-bit count",
-                        );
-                    }
-                    let sort = Sort::Set(Box::new(sorts::of(&v)));
-                    self.produce(SetSource::Power(v), sort, id)
-                }
-                v @ CoreVal::Dynamic(_, Sort::Dynamic) => self.whole_power(v, id),
-                CoreVal::Dynamic(..) => {
-                    unsupported(DeclineRule::OperandSort, "SUBSET of a non-set")
-                }
-            },
+            B::Subset => self.powerset(arg(0), id),
             B::BigUnion => self
                 .big_union(arg(0), &args[0], env, st, id)
                 .map(|v| v.value),

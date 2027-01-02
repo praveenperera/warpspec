@@ -7,7 +7,7 @@ use warpspec_value::canon::{CanonValue, OpError, ops};
 use warpspec_value::integer::Division;
 use warpspec_value::{Fault, FaultClass};
 
-use super::super::{Halt, R, Spec, static_int, unsupported};
+use super::super::{Halt, R, Spec, sorts, static_int, unsupported};
 use crate::pipeline::analysis::Span;
 use crate::pipeline::core_ir::{
     Collect, CoreBinOp, CoreExpr, CoreVal, Domain, EffectPhase, IterPlan, SetSource, Sort,
@@ -18,6 +18,29 @@ use crate::pipeline::types::{DeclineReason, TrapReason};
 const INTERVAL_ROOM: i64 = 256;
 
 impl<'a> Spec<'a> {
+    /// Every subset of the set `base`
+    pub(in crate::pipeline::specialize) fn powerset(
+        &mut self,
+        base: CoreVal,
+        id: Option<ExprId>,
+    ) -> R<CoreVal> {
+        match base {
+            CoreVal::Static(s) => self.static_power(&s, id).map(CoreVal::Static),
+            v @ CoreVal::Dynamic(_, Sort::Set(_)) => {
+                if self.most(&v).is_none_or(|n| n >= 31) {
+                    return unsupported(
+                        DeclineRule::LoweringCapacityLimit,
+                        "a powerset whose size may exceed a signed 32-bit count",
+                    );
+                }
+                let sort = Sort::Set(Box::new(sorts::of(&v)));
+                self.produce(SetSource::Power(v), sort, id)
+            }
+            v @ CoreVal::Dynamic(_, Sort::Dynamic) => self.whole_power(v, id),
+            CoreVal::Dynamic(..) => unsupported(DeclineRule::OperandSort, "SUBSET of a non-set"),
+        }
+    }
+
     pub(in crate::pipeline::specialize) fn static_power(
         &mut self,
         set: &CanonValue,
