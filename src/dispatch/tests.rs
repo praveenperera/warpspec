@@ -170,7 +170,7 @@ fn internal_failures_cannot_enter_the_retry_policy() {
         ));
         let encoding = ClaimStop::Encoding {
             stage: None,
-            site: NonZeroU64::new(1).unwrap(),
+            site: NonZeroU64::new(warpspec_abi::NO_SITE).unwrap(),
             reason: None,
         };
         assert!(matches!(
@@ -185,6 +185,16 @@ fn internal_failures_cannot_enter_the_retry_policy() {
                 cause: report::EncodingCause::Unnamed,
                 ..
             })
+        ));
+        // the number of a check the model does not have is a broken claim, which no retry hides
+        let unknown = ClaimStop::Encoding {
+            stage: None,
+            site: NonZeroU64::new(1).unwrap(),
+            reason: None,
+        };
+        assert!(matches!(
+            claim_decline(engine, &unknown, UNLISTED, &mut report::Output::default()),
+            Err(Stop::Fault(_))
         ));
         let typed_encoding = ClaimStop::Encoding {
             stage: None,
