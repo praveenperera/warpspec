@@ -1106,11 +1106,12 @@ class RustcComparison(unittest.TestCase):
         self.assertNotIn("sany", readers)
 
     def gated_with(self, source):
-        """The readers once xtask's library holds `source`"""
+        """The readers among xtask's library and the shared test code once the library holds `source`"""
         mutant = ci_impact.Workspace(ci.ROOT)
         path = "xtask/src/lib.rs"
-        mutant.text[path] += source
-        return mutant.gated_by(ci.TEST_RUSTC) - self.workspace.gated_by(ci.TEST_RUSTC)
+        mutant.text = {name: text for name, text in self.workspace.text.items()
+                       if name.startswith("tests/support/")} | {path: source}
+        return mutant.gated_by(ci.TEST_RUSTC)
 
     def test_code_that_reads_the_variable_is_a_reader(self):
         constant = f'const ENGINES: &str = "{ci.TEST_RUSTC}";\n'
