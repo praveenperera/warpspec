@@ -3,11 +3,11 @@
 use std::fmt;
 
 use warpspec_lir::budget::NODE_LIMIT;
-use warpspec_sema::hir::{Bind, Expr, ExprId, ExprKind};
+use warpspec_sema::hir::{Bind, BuiltinId, Expr, ExprId, ExprKind, LocalSlot};
 use warpspec_value::canon::{CanonValue, Node, OpError, ops};
 
 use super::super::env::Env;
-use super::super::folds::Values;
+use super::super::folds::{Values, reads_slot};
 use super::super::{Halt, MAX_LISTED, MAX_UNROLL, Mode, R, Spec, St, Trial, sorts, static_bool};
 use super::SetVal;
 use super::binds::TupleWidth;
@@ -471,6 +471,63 @@ impl<'a> Spec<'a> {
         Ok(kept(tests))
     }
 
+    /// `{E \in SUBSET S : \A e \in E : P}`, where `P` does not name `E`, as `SUBSET {e \in S : P}`:
+    /// the members of a subset of `S` all satisfy `P` exactly where it is a subset of those that do.
+    /// Several such tests joined by `/\` narrow `S` in turn. None where `S` or a test has no
+    /// answer at compile time, where a test fails on a member, which TLC may never reach, and
+    /// where TLC would list more subsets than `-maxSetSize` allows
+    pub(in crate::pipeline::specialize) fn narrowed_power(
+        &mut self,
+        (b, p): (&'a Bind, &'a Expr),
+        env: &Env<'a>,
+        st: &St,
+    ) -> R<Option<CanonValue>> {
+        let mut tests = Vec::new();
+        if b.tuple || !tests_members(p, &mut tests) || tests.is_empty() {
+            return Ok(None);
+        }
+        let whole = LocalSlot { depth: 1, idx: 0 };
+        if tests.iter().any(|(_, test)| reads_slot(test, whole))
+            || self.facts.effects.at(p.id()).any()
+            || self.facts.effects.at(b.set.id()).any()
+        {
+            return Ok(None);
+        }
+        let narrowed = self.try_fold(|s| {
+            let Some((source, at)) = s.unwrap_set_tracked(st, &b.set, env) else {
+                return Ok(None);
+            };
+            let ExprKind::Builtin(BuiltinId::Subset, args) = &source.kind else {
+                return Ok(None);
+            };
+            let [base] = args.as_slice() else {
+                return Ok(None);
+            };
+            let Some(base) = s.known(base, &at, st)? else {
+                return Ok(None);
+            };
+            let id = Some(p.id());
+            let mut members = s.set_members(&base, id)?.to_vec();
+            // no test reads the set itself, so any member of the power set stands for it
+            let none = s.op(s.tree.set(Vec::new()), id)?;
+            let inner = s.bind_context(std::slice::from_ref(b), &[none], env, id)?;
+            for (e, test) in tests {
+                members = s.decided(&members, (e, TupleWidth::Exact), test, &inner, st)?;
+            }
+            let listed = u32::try_from(members.len()).ok();
+            let listed = listed.and_then(|n| 1u64.checked_shl(n));
+            if listed.is_none_or(|n| n > s.vector_limit()) {
+                return Ok(None);
+            }
+            s.op(s.tree.set(members), id).map(Some)
+        });
+        match narrowed {
+            Ok(Some(base)) => self.static_power(&base, Some(b.set.id())).map(Some),
+            Ok(None) | Err(Halt::Fails(_) | Halt::Decline(_)) => Ok(None),
+            Err(halted @ Halt::Halted(_)) => Err(halted),
+        }
+    }
+
     /// The value of a filter `{x \in S : P}` computed whole, over a set known at compile
     /// time: every member's predicate evaluated in order
     pub(in crate::pipeline::specialize) fn filter(
@@ -482,6 +539,9 @@ impl<'a> Spec<'a> {
         e: &'a Expr,
     ) -> R<CoreVal> {
         let id = Some(e.id());
+        if let Some(subsets) = self.narrowed_power((b, p), env, st)? {
+            return Ok(CoreVal::Static(subsets));
+        }
         self.binds_tuples(st, std::slice::from_ref(b), env)?;
         let set = self.value(&b.set, env, st)?;
         let set = self.enumerable(set, id)?;
@@ -568,6 +628,25 @@ impl<'a> Spec<'a> {
         }
         Ok(acc)
     }
+}
+
+/// Whether `p` holds of a set exactly where it holds of each member: `\A e \in E : P` of the set
+/// `E` bound next, or several joined by `/\`. `tests` gets each `P` with its bound
+fn tests_members<'a>(p: &'a Expr, tests: &mut Vec<(&'a Bind, &'a Expr)>) -> bool {
+    if let ExprKind::And(xs) = &p.kind {
+        return xs.iter().all(|x| tests_members(x, tests));
+    }
+    let ExprKind::Quant(true, binds, test) = &p.kind else {
+        return false;
+    };
+    let [e] = binds.as_slice() else {
+        return false;
+    };
+    let ExprKind::Local(LocalSlot { depth: 0, idx: 0 }) = e.set.kind else {
+        return false;
+    };
+    tests.push((e, test));
+    true
 }
 
 /// A union TLC tests `parts` of in `order`, or in one the syntax does not tell

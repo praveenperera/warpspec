@@ -356,3 +356,31 @@ fn a_count_past_32_bits_fails_as_tlc_does() {
         assert_eq!(v["error"]["kind"], "generation", "{v}");
     }
 }
+
+/// A test of each member of a subset narrows the set the subsets are taken of
+#[test]
+fn a_filtered_power_set_lists_what_it_keeps() {
+    let tests = [
+        (
+            "Some",
+            "\\E F \\in {E \\in SUBSET (1..21) : \\A e \\in E : e <= 3} : Cardinality(F) = x + 1",
+        ),
+        (
+            "Both",
+            "Cardinality({E \\in SUBSET (1..18) : (\\A e \\in E : e > 8) /\\ \\A e \\in E : e % 2 = 0}) = 32",
+        ),
+        (
+            "First",
+            "(CHOOSE F \\in {E \\in SUBSET (1..21) : \\A e \\in E : e > 19} : Cardinality(F) = 1) = {20}",
+        ),
+        (
+            "Empty",
+            "{E \\in SUBSET (1..18) : \\A e \\in E : e > 18} = {{}}",
+        ),
+    ];
+    holds("Narrowed", CYCLE, &tests, (3, 4, 3));
+    let drawn = "Init == x \\in {E \\in SUBSET (1..21) : \\A e \\in E : e % 7 = 0}\n\
+         Next == \\E y \\in x : x' = x \\ {y}\n";
+    let tests = [("Inv", "x \\subseteq {7, 14, 21} /\\ Cardinality(x) <= 3")];
+    holds("Drawn", drawn, &tests, (8, 20, 1));
+}

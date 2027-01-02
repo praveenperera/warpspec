@@ -139,6 +139,10 @@ impl<'a> Spec<'a> {
             {
                 return Ok(Stream::Static(rows));
             }
+            // TLC lists the subsets of a set in their order, and a filter keeps it
+            if let Some(subsets) = self.narrowed_power((b, p), env, st)? {
+                return Ok(Stream::Static(self.set_members(&subsets, id)?.to_vec()));
+            }
             if !self.narrows_lazily(st, e, &b.set, class, env)? {
                 return self.whole_stream(e, env, st);
             }
