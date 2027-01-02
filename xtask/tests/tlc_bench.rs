@@ -571,3 +571,25 @@ fn scan_features_examples_matches_the_python_scan() {
         EXAMPLES_ORACLE_TSV
     );
 }
+
+#[test]
+fn scan_features_stops_at_a_manifest_it_cannot_read() {
+    let sb = Sandbox::new();
+    let corpus = scan_examples_fixture(&sb);
+    let manifest = corpus.join("specifications/beta/manifest.json");
+    fs::remove_file(&manifest).unwrap();
+    fs::create_dir(&manifest).unwrap();
+
+    let out = run(sb
+        .xtask(&["scan-features", "examples"])
+        .arg(&corpus)
+        .arg("unreadable"));
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(err.contains("could not read"), "{err}");
+    assert!(err.contains("beta/manifest.json"), "{err}");
+    for suffix in ["-models.tsv", "-summary.md", "-oracle.tsv"] {
+        let output = sb.root().join(format!("unreadable{suffix}"));
+        assert!(!output.exists(), "{}", output.display());
+    }
+}

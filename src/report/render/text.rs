@@ -1,13 +1,17 @@
 //! `warpspec check` for people
-use super::{Finished, Render, UNREAD, Unread, deepest, false_check, json, print, tlc, totals};
-use crate::dispatch::Path;
-use crate::report::answer::{CheckTrace, Publication, Resolved, has_counterexample};
+use super::{
+    Finished, PAUSED, Render, UNREAD, Unread, deepest, false_check, json, print, tlc, totals,
+};
+use crate::report::answer::{Answer, CheckTrace, Publication, Resolved, has_counterexample};
 use crate::report::continued;
+use crate::report::ran::Ran;
 use crate::report::stop::StopCause;
 use crate::report::totals::Search;
-use crate::report::transcript::{Failure, Item, Message, StopTranscript, TraceRow};
-use crate::report::{Output, TraceDisplay};
-use std::process::ExitCode;
+use crate::report::transcript::{
+    Behavior, Failure, Item, Message, StopTranscript, TraceRow, diffed_failure,
+};
+use crate::report::{Output, Paused, TraceDisplay};
+use std::{num::NonZeroU32, process::ExitCode};
 use warpspec_abi::check_order::ContinueExitPolicy;
 use warpspec_interp::{
     ContinueFailure, ContinueKind, PostconditionHeld, PostconditionOutcome, Pruner, Simulation,
@@ -20,12 +24,18 @@ impl Render for Text<'_> {
     fn answer(&self, finished: &Finished<'_>) -> ExitCode {
         let resolved = finished.resolved;
         let a = resolved.answer;
+        let searched = match a {
+            Answer::Finished(r) => r.report.stats.workers,
+            Answer::Settled(_) => None,
+        };
+        heading(self.0, searched);
         if let Some(sim) = a.simulation() {
             self.simulation(sim, resolved.code);
         }
         let traced = finished.display == TraceDisplay::Shown
             && (a.alias().is_some() || has_counterexample(a.verdict()) || a.simulation().is_some());
         if let Verdict::Continued(_) = a.verdict() {
+            alias_notices(a);
             self.kinds(finished);
         } else if traced {
             traced_answer(finished);
@@ -36,6 +46,23 @@ impl Render for Text<'_> {
         }
         finished.diagnostics.text();
         ExitCode::from(resolved.code)
+    }
+
+    fn paused(&self, paused: &Paused, startup: &[Vec<String>]) -> ExitCode {
+        heading(self.0, None);
+        startup.iter().for_each(|p| print(p));
+        let Stats {
+            generated,
+            distinct,
+            depth,
+            ..
+        } = paused.totals;
+        println!("{}", super::paused(paused));
+        println!(
+            "{generated} states generated, {distinct} distinct states found so far, to depth {depth}."
+        );
+        println!("Resume with: --recover {}", paused.saved.dir.as_str());
+        ExitCode::from(PAUSED)
     }
 
     fn stop(&self, transcript: &StopTranscript<'_>) -> ExitCode {
@@ -80,18 +107,48 @@ impl Render for Text<'_> {
     }
 }
 
+/// What to know of the ALIAS's rows before they are shown
+fn alias_notices(a: &Answer) {
+    let aliased = a.aliased();
+    if let Some(error) = json::alias_error(&aliased) {
+        println!("Error: {error}.");
+    }
+    for warning in json::alias_warnings(&aliased) {
+        println!("Warning: {warning}");
+    }
+}
+
+/// The report's first line: what was checked and where. A check no engine took has none
+pub(in crate::report) fn heading(output: &Output, searched: Option<NonZeroU32>) {
+    let (Some(request), Some(ran)) = (&output.request, Ran::of(output, searched)) else {
+        return;
+    };
+    let file = |path: &str| {
+        std::path::Path::new(path)
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    };
+    println!(
+        "warpspec {}: {} {} with {} {ran}",
+        env!("CARGO_PKG_VERSION"),
+        request.mode.verb(),
+        file(&request.spec),
+        file(&request.cfg),
+    );
+}
+
 /// An answer with its counterexample, in TLC's plain wording without its startup messages
 fn traced_answer(finished: &Finished<'_>) {
     let resolved = finished.resolved;
     let a = resolved.answer;
-    for warning in a.alias().map(json::alias_warnings).unwrap_or_default() {
-        println!("Warning: {warning}");
-    }
+    alias_notices(a);
     let plain = tlc::PLAIN;
     // a simulation's error names no initial state, so the state is listed after it
     let mut unnamed = false;
     for item in finished.transcript.items() {
-        match item {
+        match item.told() {
             Item::Print { values, .. } => print(values),
             Item::Message(Message::Failed(failure)) => {
                 pruner(resolved);
@@ -105,6 +162,9 @@ fn traced_answer(finished: &Finished<'_>) {
             Item::Message(Message::Unrecovered(error)) => plain.unrecovered(*error),
             Item::Message(Message::Unresolved(unresolved)) => {
                 println!("Error: {}", unresolved.message)
+            }
+            Item::Message(Message::AlsoViolated(property)) => {
+                plain.failure(&Failure::TemporalProperty(property));
             }
             Item::Behavior(behavior) => plain.behavior(*behavior),
             Item::Row(row) if row.in_header && !unnamed => {}
@@ -127,11 +187,13 @@ fn traced_answer(finished: &Finished<'_>) {
                 | Message::CheckingLiveness(_)
                 | Message::LivenessChecked
                 | Message::Found(_)
+                | Message::Unwritten { .. }
                 | Message::Walked(_)
                 | Message::Completed
                 | Message::Stack(_)
                 | Message::Outdegree(..),
-            ) => {}
+            )
+            | Item::PastThrow(_) => {}
         }
     }
 }
@@ -161,9 +223,8 @@ impl Text<'_> {
     /// An item of an answer whose counterexample, if any, is one block of text
     fn brief(&self, finished: &Finished<'_>, item: &Item<'_>) {
         let resolved = finished.resolved;
-        match item {
+        match item.told() {
             Item::Print { values, .. } => print(values),
-            Item::Message(Message::ComputingInit) => self.depth_first(),
             // what is false beside a temporal property's error is no message of its own
             Item::Message(Message::Failed(Failure::Initial { .. }))
                 if matches!(resolved.answer.verdict(), Verdict::InitTemporalError { .. }) => {}
@@ -184,6 +245,9 @@ impl Text<'_> {
                 println!("{}", resolved.message);
             }
             Item::Message(Message::Unresolved(unresolved)) => println!("{}", unresolved.message),
+            Item::Message(Message::AlsoViolated(property)) => {
+                tlc::PLAIN.failure(&Failure::TemporalProperty(property));
+            }
             Item::Check(check) => brief_check(check),
             Item::Summary(stats) => self.totals(resolved, stats),
             Item::InitDone(_)
@@ -194,17 +258,20 @@ impl Text<'_> {
             | Item::Coverage(_)
             | Item::Message(
                 Message::Startup(_)
+                | Message::ComputingInit
                 | Message::SimulationInit(_)
                 | Message::SearchedLiveness(_)
                 | Message::CheckingLiveness(_)
                 | Message::LivenessChecked
                 | Message::Found(_)
                 | Message::Unrecovered(_)
+                | Message::Unwritten { .. }
                 | Message::Walked(_)
                 | Message::Completed
                 | Message::Stack(_)
                 | Message::Outdegree(..),
-            ) => {}
+            )
+            | Item::PastThrow(_) => {}
         }
     }
 
@@ -212,15 +279,15 @@ impl Text<'_> {
     fn kinds(&self, finished: &Finished<'_>) {
         for item in finished.transcript.items() {
             if let Item::Message(Message::Found(failures)) = item {
-                self.found(failures, Search::of(finished.resolved.answer.verdict()));
+                self.found(finished.resolved, failures);
             } else {
                 self.brief(finished, item);
             }
         }
     }
 
-    fn found(&self, failures: &[ContinueFailure], search: Search) {
-        let status = match search {
+    fn found(&self, resolved: &Resolved<'_>, failures: &[ContinueFailure]) {
+        let status = match Search::of(resolved.answer.verdict()) {
             Search::Stopped => "stopped",
             Search::Finished => "completed",
         };
@@ -241,46 +308,29 @@ impl Text<'_> {
             } else if display == TraceDisplay::Shown
                 && let Some(t) = &f.trace
             {
-                println!("{}", t.text);
+                let message = continued::message(f, ContinueExitPolicy::RankedPrimary);
+                match (diffed_failure(resolved, f), message) {
+                    (Some(rows), Some(message)) => {
+                        println!("Error: {message}");
+                        tlc::PLAIN.behavior(Behavior::Prefix);
+                        for row in rows {
+                            tlc::PLAIN.row(&TraceRow {
+                                source: None,
+                                ..row
+                            });
+                        }
+                    }
+                    _ => println!("{}", t.text),
+                }
             } else if let Some(message) = continued::message(f, ContinueExitPolicy::RankedPrimary) {
                 println!("Error: {message}");
             }
         }
     }
 
-    fn depth_first(&self) {
-        if self.0.dfid.is_some() && !self.0.quiet {
-            println!("Running depth-first search on the CPU (1 thread).");
-        }
-    }
-
     fn simulation(&self, sim: &Simulation, code: u8) {
         if self.0.quiet {
             return;
-        }
-        if let Some(r) = &self.0.request {
-            let file = |s: &str| {
-                std::path::Path::new(s)
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned()
-            };
-            println!(
-                "simulating {} with {} on {}",
-                file(&r.spec),
-                file(&r.cfg),
-                match self.0.path.as_ref().map(|started| &started.path) {
-                    Some(Path::Device(_, name)) => name.as_str(),
-                    Some(
-                        Path::Compiled(_)
-                        | Path::Interpreter
-                        | Path::Fallback(_)
-                        | Path::InitialStates(_),
-                    )
-                    | None => "the CPU",
-                }
-            );
         }
         if code == 0 {
             println!(

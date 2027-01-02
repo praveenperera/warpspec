@@ -302,7 +302,7 @@ fn each_successor_prints_in_order_or_compilation_stops_before_init() {
     assert_eq!(generated.status.code(), Some(1), "{generated:?}");
     assert_eq!(
         String::from_utf8_lossy(&generated.stderr).trim(),
-        format!("error: {refusal:?}")
+        format!("error: {refusal}")
     );
     assert!(generated.stdout.is_empty(), "{generated:?}");
     for artifact in [model, lir, dir.path().join("model.json")] {

@@ -406,7 +406,7 @@ V == <<x, ENABLED ({expr})>>
                 ),
                 (
                     "INIT Many\nNEXT Step\nVIEW V",
-                    "init_evaluation",
+                    "view_evaluation",
                     75,
                     [1, 0, 0, 1],
                 ),

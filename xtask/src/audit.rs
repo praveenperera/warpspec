@@ -170,6 +170,7 @@ const RULES: &[(&str, &[&str])] = &[
             "interacting_failures",
             "possible_dump",
             "stop_order_totals",
+            "trace_end",
         ],
     ),
     (
@@ -301,6 +302,10 @@ const RULES: &[(&str, &[&str])] = &[
             "domain_forms",
             "liveness_atoms",
         ],
+    ),
+    (
+        "crates/gen/src/pipeline/specialize/unlisted",
+        &["unlistable_successor", "lazy_fingerprint"],
     ),
     (
         "crates/gen/src/pipeline/specialize/env",
@@ -599,8 +604,20 @@ const RULES: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "crates/interp/src/check/recovery",
+        &["init_error_totals", "trace_end"],
+    ),
+    ("crates/abi/src/trace_recovery", &["trace_end"]),
+    ("crates/interp/src/eval/lazy", &["init_error_totals"]),
+    ("crates/interp/src/eval/made", &["init_error_totals"]),
+    (
         "crates/interp/src/finalize",
-        &["startup_effects", "interacting_failures", "record_order"],
+        &[
+            "startup_effects",
+            "interacting_failures",
+            "record_order",
+            "trace_end",
+        ],
     ),
     (
         "crates/interp/src/fingerprint",
@@ -668,7 +685,11 @@ const RULES: &[(&str, &[&str])] = &[
     ),
     (
         "crates/interp/src/diagnostic",
-        &["assert_error_text", "tlc_module_errors"],
+        &[
+            "assert_error_text",
+            "init_error_totals",
+            "tlc_module_errors",
+        ],
     ),
     ("crates/interp/src/render", RECORDS),
     (
@@ -1267,6 +1288,13 @@ mod tests {
             ),
             ("src/cache/key.rs", &["continue_invariants", "warm_cache"]),
             ("crates/interp/src/check/store.rs", &["first_failure"]),
+            (
+                "crates/interp/src/check/recovery/init.rs",
+                &["init_error_totals"],
+            ),
+            ("crates/interp/src/diagnostic.rs", &["init_error_totals"]),
+            ("crates/interp/src/eval/lazy.rs", &["init_error_totals"]),
+            ("crates/interp/src/eval/made.rs", &["init_error_totals"]),
             (
                 "crates/interp/src/check/witness/path.rs",
                 &["first_failure"],

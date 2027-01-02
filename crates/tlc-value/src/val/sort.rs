@@ -121,7 +121,7 @@ pub(crate) fn concrete(v: &Value) -> bool {
     match v {
         Value::Int(_) | Value::Bool(_) | Value::Str(_) => true,
         Value::Model(m) => model_type(m).is_some(),
-        Value::Lazy(_) | Value::LazyFun(_) => false,
+        Value::Lazy(_) | Value::LazyFun(_) | Value::Misread(_) => false,
         Value::Set(xs) => xs.iter().all(concrete),
         // a literal asks member.equals(probe), a listed set asks probe.compareTo(member)
         Value::Seq(..) | Value::Rec(..) | Value::Fun(..) => false,

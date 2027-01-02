@@ -88,6 +88,7 @@ jobs:
             . -> target
             xtask -> target
           shared-key: fuzztla-nightly
+          save-if: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/master' }}
 
       - name: Build TLC
         run: |

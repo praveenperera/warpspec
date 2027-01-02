@@ -20,7 +20,8 @@ use std::ffi::c_void;
 use std::fmt;
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use warpspec_abi::FaultKind;
 use warpspec_abi::wire::claim::Request;
@@ -107,7 +108,6 @@ pub(crate) struct CachedInputs<'a> {
     pub(crate) layout: &'a Layout,
     pub(crate) intern: Option<&'a warpspec_lir::ir::Intern>,
     pub(crate) init_stop: Option<&'a InitStop>,
-    pub(crate) unkeyed_init: &'a [warpspec_abi::wire::claim::UnkeyedInit],
     pub(crate) checks_liveness: bool,
 }
 
@@ -213,7 +213,6 @@ impl JitRun {
             cached.layout.clone(),
             cached.intern.cloned(),
             cached.init_stop.cloned(),
-            cached.unkeyed_init.to_vec(),
             lazy_module,
         )?);
         let tables = Tables::new(&model, cached.meta)?;
@@ -341,7 +340,13 @@ impl JitRun {
             dense_key_bits: self.tables.dense_key_bits,
             live_init: live.and_then(LiveModel::init_entry),
             live_atom_fault: live.and_then(LiveModel::atom_fault_entry),
+            compiled_on_demand: Some(compiled_on_demand),
         }
+    }
+
+    /// How long this run has compiled code its search called for
+    pub fn compiled_on_demand(&self) -> Duration {
+        self.model.on_demand.total()
     }
 }
 
@@ -454,8 +459,51 @@ struct JitModel {
     init_stop: Option<InitStop>,
     unkeyed_init: Vec<warpspec_abi::wire::claim::UnkeyedInit>,
     hosts: Hosts,
+    on_demand: OnDemand,
     /// The decoders of the states CONSTRAINT or ACTION_CONSTRAINT prunes, built lazily
     pruned: OnceLock<Result<Decoder, String>>,
+}
+
+/// The time in which a run compiles what its search calls for. Workers that wait for one compile,
+/// or compile at the same time, count that time once, as it passes for the search
+#[derive(Default)]
+struct OnDemand(Mutex<Compiling>);
+
+#[derive(Default)]
+struct Compiling {
+    /// How many callers compile or wait now
+    callers: usize,
+    /// When the first of them came
+    since: Option<Instant>,
+    total: Duration,
+}
+
+impl OnDemand {
+    fn time<T>(&self, compile: impl FnOnce() -> T) -> T {
+        {
+            let mut now = self.now();
+            now.callers += 1;
+            now.since.get_or_insert_with(Instant::now);
+        }
+        let made = compile();
+        let mut now = self.now();
+        now.callers -= 1;
+        if now.callers == 0
+            && let Some(since) = now.since.take()
+        {
+            now.total += since.elapsed();
+        }
+        made
+    }
+
+    fn total(&self) -> Duration {
+        self.now().total
+    }
+
+    /// No compile runs under the lock, so a panic in one leaves the count whole
+    fn now(&self) -> MutexGuard<'_, Compiling> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// Runs `work` on a scoped thread with a large stack so recursive IR walks and Cranelift
@@ -559,6 +607,7 @@ impl JitModel {
             init_stop: m.meta.init_stop.clone(),
             unkeyed_init: m.meta.unkeyed_init.clone(),
             hosts,
+            on_demand: OnDemand::default(),
             pruned: OnceLock::new(),
         })
     }
@@ -569,7 +618,6 @@ impl JitModel {
         layout: Layout,
         intern: Option<warpspec_lir::ir::Intern>,
         init_stop: Option<InitStop>,
-        unkeyed_init: Vec<warpspec_abi::wire::claim::UnkeyedInit>,
         lazy_module: impl FnOnce() -> Result<VerifiedModule, String> + Send + 'static,
     ) -> Result<Self, JitError> {
         let hosts = artifact.model.hosts(meta.runtime.is_some().then(runtime));
@@ -604,36 +652,36 @@ impl JitModel {
             layout,
             init: meta.init.clone(),
             init_stop,
-            unkeyed_init,
+            unkeyed_init: meta.unkeyed_init.clone(),
             hosts,
+            on_demand: OnDemand::default(),
             pruned: OnceLock::new(),
         })
     }
 
     fn traced(&self) -> Result<&TracedModel, &warpspec_cranelift::Error> {
-        self.traced
-            .get_or_init(|| {
-                let module = self
-                    .module
-                    .get()
-                    .map_err(|reason| warpspec_cranelift::Error {
-                        item: "traced".into(),
-                        reason: reason.to_owned(),
-                    })?;
-                on_big_stack("traced-compile", || {
-                    let image = warpspec_cranelift::TracedImage::compile(
-                        module,
-                        self.hosts.runtime.is_some(),
-                    )?;
-                    let model = image.load_in(&self.hosts)?;
-                    if self.capture_traced.load(Ordering::Relaxed)
-                        && let Ok(mut slot) = self.built_traced.lock()
-                    {
-                        *slot = Some(image);
-                    }
-                    Ok(model)
-                })
+        let compile = || {
+            let module = self
+                .module
+                .get()
+                .map_err(|reason| warpspec_cranelift::Error {
+                    item: "traced".into(),
+                    reason: reason.to_owned(),
+                })?;
+            on_big_stack("traced-compile", || {
+                let image =
+                    warpspec_cranelift::TracedImage::compile(module, self.hosts.runtime.is_some())?;
+                let model = image.load_in(&self.hosts)?;
+                if self.capture_traced.load(Ordering::Relaxed)
+                    && let Ok(mut slot) = self.built_traced.lock()
+                {
+                    *slot = Some(image);
+                }
+                Ok(model)
             })
+        };
+        self.traced
+            .get_or_init(|| self.on_demand.time(compile))
             .as_ref()
     }
 
@@ -648,11 +696,12 @@ impl JitModel {
     }
 
     fn pruned(&self) -> Result<&Decoder, &String> {
+        let build = || {
+            let module = self.module.get().map_err(str::to_owned)?;
+            on_big_stack("pruned-decoder", || Decoder::new(module.module()))
+        };
         self.pruned
-            .get_or_init(|| {
-                let module = self.module.get().map_err(str::to_owned)?;
-                on_big_stack("pruned-decoder", || Decoder::new(module.module()))
-            })
+            .get_or_init(|| self.on_demand.time(build))
             .as_ref()
     }
 
@@ -746,7 +795,7 @@ impl JitModel {
             }
         }
 
-        let module = self.module.get().ok()?.module();
+        let module = self.on_demand.time(|| self.module.get()).ok()?.module();
         let (builds, total) = on_big_stack_sized("ordered-interp", |stack_bytes| {
             let interpreter = interp::Interp::new(module)
                 .ok()?
@@ -1302,6 +1351,12 @@ unsafe fn stream_successors(
             })
         };
     });
+}
+
+/// SAFETY: `ctx` is the installed table's [`JitModel`]
+unsafe fn compiled_on_demand(ctx: *mut c_void) -> Duration {
+    // SAFETY: the caller's contract
+    unsafe { &*ctx.cast::<JitModel>() }.on_demand.total()
 }
 
 unsafe extern "C" fn traced_successors(

@@ -1750,6 +1750,61 @@ Inv == x <= Width + 2",
     )
 }
 
+/// An error on an initial state from comparing, looking up or updating a function, whose scalar
+/// parts hold no source in TLC's second pass and whose tuples may, in a set named or not
+fn init_part_error(rng: &mut Rng, n: i64) -> TextSpec {
+    let (part, value) = *rng.pick(&[
+        ("scalar_part", "k"),
+        ("tuple_part", "<<k>>"),
+        ("function_part", r"[j \in {0} |-> k]"),
+        // `SUBSET` makes these as it lists them, with no source
+        ("subset_part", "{k}"),
+    ]);
+    let wrong = value.replace('k', "\"a\"");
+    let states = match part {
+        "subset_part" => r"[{0} -> SUBSET (1..2)]".to_string(),
+        _ => format!(r"{{[i \in {{0}} |-> {value}] : k \in 1..N}}"),
+    };
+    let operations = [
+        ("part_compare", format!(r"x = [i \in {{0}} |-> {wrong}]")),
+        ("part_lookup", "x[0][7] = 0".to_string()),
+        ("part_missing", "x[7] = 0".to_string()),
+        ("part_update", r#"[x EXCEPT ![0]["a"] = 1] = x"#.to_string()),
+        ("part_cast", "x + 1 = 2".to_string()),
+        ("part_set", format!("x = {{x, {wrong}}}")),
+        // TLC lists the value a filter draws from only where something lists the filter
+        ("part_filtered", r"{j \in x[0] : j = 7} = {7}".to_string()),
+        ("part_constructed", r"[j \in x[0] |-> j][7] = 1".to_string()),
+        // `\cup` returns the function itself, with a source
+        ("part_returned", format!(r"({{}} \cup x) = [i \in {{0}} |-> {wrong}]")),
+        // TLC sorts no keys of a function an unbuilt one holds
+        (
+            "part_held",
+            r"LET h[i \in {1, 2}] == IF i = 1 THEN [j \in {[a |-> 0], <<1, 2>>} |-> x] ELSE h[1] IN h # <<>>".to_string(),
+        ),
+    ];
+    let (operation, test) = rng.pick(&operations);
+    let (written, set) = match rng.chance(1, 2) {
+        true => ("named_states", "States"),
+        false => ("states_in_place", states.as_str()),
+    };
+    let mut spec = small_case(
+        "",
+        format!(
+            r"N == {n}
+States == {states}
+Init == x \in {set}
+Next == UNCHANGED x
+Inv == {test}"
+        ),
+        "INVARIANT Inv\n",
+        false,
+        operation,
+    );
+    spec.features.extend([part, written]);
+    spec
+}
+
 fn init_order(rng: &mut Rng) -> TextSpec {
     if draw_boundary(rng) {
         // more than one full worker window, without VIEW, symmetry or a time bound
@@ -1776,6 +1831,7 @@ Inv == x > 0"#
     }
     let n = rng.range(2, 12);
     let (feature, init, check, config) = match rng.below(8) {
+        0 | 4 if rng.chance(1, 2) => return init_part_error(rng, n),
         0 => (
             "late_init",
             r"x \in 0..N \/ x = 1 \div 0",
@@ -6747,6 +6803,7 @@ mod tests {
                 | Template::Multiplicity
                 | Template::Symmetry
                 | Template::LazyFunction
+                | Template::InitOrder
                 | Template::Subseq
                 | Template::RuntimeClassSet
                 | Template::SetQuantifier => 2048,
@@ -6993,6 +7050,22 @@ mod tests {
                     "init_composition",
                     "init_unchanged",
                     "late_init",
+                    "scalar_part",
+                    "tuple_part",
+                    "function_part",
+                    "subset_part",
+                    "part_compare",
+                    "part_lookup",
+                    "part_missing",
+                    "part_update",
+                    "part_cast",
+                    "part_set",
+                    "part_filtered",
+                    "part_constructed",
+                    "part_returned",
+                    "part_held",
+                    "named_states",
+                    "states_in_place",
                     "eval_init",
                     "pruned_invariant",
                     "pruned_property",

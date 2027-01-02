@@ -86,6 +86,8 @@ pub enum AstStep {
     Child(usize),
     /// The body of the LET definition named `String`
     LetDef(String),
+    /// The name of the LET definition named `String`, where a path ends
+    LetName(String),
     /// The body of a [`Ast::Let`] expression
     LetBody,
 }
@@ -194,6 +196,17 @@ fn find_def_body<'a>(module: &'a ast::Module, def_name: &str) -> Option<&'a ast:
     found
 }
 
+/// The definitions of `def_name` a LET holds
+fn let_defs<'a>(
+    items: &'a [LetItem],
+    def_name: &str,
+) -> impl DoubleEndedIterator<Item = &'a ast::Def> {
+    items.iter().filter_map(move |item| match item {
+        LetItem::Def(d) if name(&d.name.name) == def_name => Some(d),
+        _ => None,
+    })
+}
+
 fn walk_op_or_expr(arg: &OpOrExpr, path: &[AstStep]) -> Option<Range> {
     match arg {
         OpOrExpr::Expr(e) => walk_expr(e, path),
@@ -216,16 +229,17 @@ fn walk_expr(mut e: &ast::Expr, path: &[AstStep]) -> Option<Range> {
     match (&e.kind, first) {
         (ExprKind::Let(_, body), AstStep::LetBody) => walk_expr(body, rest),
         (ExprKind::Let(items, _), AstStep::LetDef(def_name)) => {
-            let mut found = None;
-            for item in items {
-                if let LetItem::Def(d) = item
-                    && name(&d.name.name) == *def_name
-                    && let DefKind::Op { body, .. } = &d.kind
-                {
-                    found = Some(body);
-                }
-            }
-            walk_expr(found?, rest)
+            let body = let_defs(items, def_name)
+                .rev()
+                .find_map(|d| match &d.kind {
+                    DefKind::Op { body, .. } => Some(body),
+                    _ => None,
+                })?;
+            walk_expr(body, rest)
+        }
+        (ExprKind::Let(items, _), AstStep::LetName(def_name)) => {
+            let d = let_defs(items, def_name).next_back()?;
+            rest.is_empty().then_some(d.name.range)
         }
         (kind, &AstStep::Child(idx)) => match kind {
             ExprKind::Name(id) => {

@@ -13,7 +13,7 @@ use std::num::NonZeroU64;
 
 use device::{ConstraintNames, DeviceExit, DeviceRequest, DeviceStop};
 use warpspec_abi::wire::NonEmpty;
-use warpspec_abi::wire::claim::{Request, Search};
+use warpspec_abi::wire::claim::{Request, Search, UnkeyedInit};
 use warpspec_gen::pipeline::{CompileOptions, CompileRequest, CompileTarget, CompiledPackage};
 use warpspec_lir::{Dialect, RunnableGpu, ir::Module, lower_module, verify};
 use warpspec_metal::{
@@ -198,6 +198,11 @@ pub fn all_pruned() -> (CompiledPackage, RunnableGpu, i64) {
     ir.meta.init.clear();
     ir.meta.init_generated = 1;
     ir.meta.init_at = vec![0];
+    let [UnkeyedInit::Pruned { at, state }] = ir.meta.unkeyed_init.as_mut_slice() else {
+        panic!("the pruned Init state has no words")
+    };
+    assert_eq!((*at, state.as_slice()), (1, &[1][..]));
+    *at = 0;
     let verified = verify(ir).unwrap();
     let decoder = warpspec_lir::pruned::Decoder::new(verified.module()).unwrap();
     let [warpspec_lir::ir::VisitOp::Int(x)] = decoder.init_var(0, 0) else {

@@ -36,9 +36,11 @@ pub struct OpDef {
     pub uses_cfg_replace: bool,
     /// Whether this operator reaches itself, directly or mutually, through global definitions
     pub recursive: bool,
-    /// Whether this operator was written in a bundled standard or library module, some of whose
-    /// operators TLC computes in Java rather than unfolding in `processConfigProps`
+    /// Whether this operator was written in a bundled standard or library module
     pub library: bool,
+    /// Whether TLC computes this operator in Java, so that its lookup finds a method rather than
+    /// a definition `processConfigProps` could unfold
+    pub java: bool,
     /// Whether this definition is a recursive function, including parameterized instances,
     /// which TLC represents as a lazy `FcnLambdaValue` (`OPCODE_rfs`) and never builds eagerly
     /// at startup

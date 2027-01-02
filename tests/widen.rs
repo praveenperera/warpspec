@@ -142,49 +142,6 @@ fn an_open_bound_has_the_room_of_its_own_flag() {
             ["--set-cap", "17"],
         ),
     ] {
-<<<<<<< 8a7564f476a9cb68fcb3bd866ccadc7956451f6e
-        let flags = [flags, &["--no-auto-widen"]].concat();
-        for backend in crate::harness::active_backends(&[AUTO_COLD, "auto", "jit", "rustc"]) {
-            let v = check(name, backend, &flags, 1);
-            validator.validate(&v).unwrap();
-            assert_eq!(v["result"], "stopped");
-            assert_eq!(v["error"]["kind"], "encoding_overflow");
-            assert_eq!(v["error"]["cause"]["kind"], kind);
-            assert_eq!(v["error"]["cause"]["at"], at);
-            for field in [
-                "stats",
-                "stopped_bfs",
-                "compiled_bfs",
-                "violation",
-                "violations",
-                "trace",
-                "lasso_trace",
-                "simulation",
-                "tier0",
-            ] {
-                assert!(v[field].is_null(), "{field}: {v}");
-||||||| 7e32ce302
-        let flags = [flags, &["--no-auto-widen"]].concat();
-        for backend in [AUTO_COLD, "auto", "jit", "rustc"] {
-            let v = check(name, backend, &flags, 1);
-            validator.validate(&v).unwrap();
-            assert_eq!(v["result"], "stopped");
-            assert_eq!(v["error"]["kind"], "encoding_overflow");
-            assert_eq!(v["error"]["cause"]["kind"], kind);
-            assert_eq!(v["error"]["cause"]["at"], at);
-            for field in [
-                "stats",
-                "stopped_bfs",
-                "compiled_bfs",
-                "violation",
-                "violations",
-                "trace",
-                "lasso_trace",
-                "simulation",
-                "tier0",
-            ] {
-                assert!(v[field].is_null(), "{field}: {v}");
-=======
         for lock in [&[][..], &["--no-auto-widen"]] {
             for flags in [&short[..], &[&short[..], &others].concat()] {
                 let flags = [flags, lock].concat();
@@ -218,7 +175,6 @@ fn an_open_bound_has_the_room_of_its_own_flag() {
                     let trace = v["trace"].as_array().unwrap();
                     assert_eq!(trace.len(), totals.2 as usize, "{at}");
                 }
->>>>>>> 91f62232cf46e4e0d27d8b655573aaa8b28a7d88
             }
         }
     }
@@ -274,6 +230,33 @@ fn intermediate_sequences_and_pruned_successors_keep_every_element() {
         assert_eq!(lengths(&v, "s"), [25, 26]);
         assert_eq!(v["trace"][1]["vars"]["s"][25], 6);
         assert_eq!(v["trace"][1]["pruned"], true);
+    }
+}
+
+/// The bound on another sequence still sizes it where no flag asks for more room
+#[test]
+fn cap_room_keeps_the_bounds_after_the_cap_it_widens() {
+    for backend in crate::harness::active_backends(&[AUTO_COLD, "jit", "rustc", "interp"]) {
+        // TLC: Safe fails on Grow's pruned successor, s with 26 elements, while t's Len <= 30
+        // still sizes t for Init's 27 elements
+        let v = check("CapRoomDropsBound", backend, &[], 12);
+        assert_eq!(v["violation"]["property"], "Safe", "{backend}: {v}");
+        assert_eq!(lengths(&v, "s"), [25, 26], "{backend}: {v}");
+    }
+}
+
+/// A successor past the usual width and one that breaks Inv share a level, on one thread or many
+#[test]
+fn a_violation_beside_a_wide_successor_is_reported_on_any_thread_count() {
+    for backend in crate::harness::active_backends(&[AUTO_COLD, "jit", "rustc", "interp"]) {
+        for threads in ["1", "8"] {
+            let v = check("WidenSameLevel", backend, &["--threads", threads], 12);
+            assert_eq!(
+                v["violation"]["property"], "Inv",
+                "{backend}, {threads}: {v}"
+            );
+            assert_eq!(trace_of(&v, "x"), [0, 1], "{backend}, {threads}: {v}");
+        }
     }
 }
 

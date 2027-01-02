@@ -86,7 +86,8 @@ fn quantifier_errors_follow_the_member_taken_first() {
     Case::regress("MapQuant", "MapQuantOrder").compiles(invariant_error("Order"), (2, 2, 1));
     // bfs::search counts both initial states before checking Err on the first
     let err = Case::regress("MapQuant", "MapQuantErr").run();
-    assert_eq!(err.reference.end, End::Refused);
+    assert_eq!(err.reference.end, invariant_error("Err"));
+    assert_eq!(err.reference.counts, Some((1, 1, 1)));
     err.compiled
         .expect("MapQuantErr snapshot")
         .expect("MapQuantErr compiles")
@@ -116,8 +117,18 @@ fn comparisons_of_unlike_keys() {
         (2, 2, 1),
         Decline::Identity,
     );
-    Case::regress("MapTupleModel", "MapTupleModelConst").stops(End::Refused, None, None);
+    Case::regress("MapTupleModel", "MapTupleModelConst").stops(
+        invariant_error("Const"),
+        Some((1, 1, 1)),
+        None,
+    );
+    Case::regress("MapSortShapes", "MapSortShapesMixed").stops(
+        End::NextError,
+        Some((2, 2, 1)),
+        Some(TrapReason::SetCharge),
+    );
     Case::regress("MapTupleSource", "MapTupleSourceSet").stops(End::Pass, Some((2, 4, 1)), None);
+    Case::regress("MapSortInterval", "MapSortIntervalInt").compiles(End::Pass, (3, 5, 2));
     Case::regress("MapSortInterval", "MapSortIntervalModel").stops(
         End::NextError,
         Some((2, 3, 1)),
@@ -195,7 +206,8 @@ fn merges_compare_the_keys_tlc_compares() {
     .compiles(End::Pass, (600, 1200, 1));
     merged(
         "EmptyMerge",
-        r"DOMAIN (<<>> @@ m) = DOMAIN m /\ DOMAIN (m @@ <<>>) = DOMAIN m",
+        r"/\ DOMAIN (<<>> @@ m) = DOMAIN m /\ DOMAIN (m @@ <<>>) = DOMAIN m
+       /\ (<<>> @@ m) = (m @@ <<>>)",
     )
     .compiles(End::Pass, (13200, 40200, 6));
 }
@@ -392,12 +404,7 @@ Inv == {inv}"#
     varying("VaryingBool", "m # (d = {})").compiles(invariant_error("Inv"), (1, 1, 1));
     Case::new(
         "UnionOfRecords",
-        r#"EXTENDS Naturals
-VARIABLE m
-Msg == [t : {"a"}] \cup [t : {"b"}, q : Nat]
-Init == m = [t |-> "a"]
-Next == m' = IF m.t = "a" THEN [t |-> "b", q |-> 2] ELSE [t |-> "a"]
-TypeOK == m \in Msg"#,
+        "EXTENDS Naturals\nVARIABLE m\nMsg == [t : {\"a\"}] \\cup [t : {\"b\"}, q : Nat]\nInit == m = [t |-> \"a\"]\nNext == m' = IF m.t = \"a\" THEN [t |-> \"b\", q |-> 2] ELSE [t |-> \"a\"]\nTypeOK == m \\in Msg",
         "INIT Init\nNEXT Next\nINVARIANT TypeOK\n",
     )
     .compiles(End::Pass, (2, 3, 2));
@@ -502,4 +509,39 @@ Sym == Permutations(P)",
         "CONSTANTS p1 = p1 p2 = p2\nINIT Init\nNEXT Next\nSYMMETRY Sym\nCHECK_DEADLOCK FALSE\n",
     )
     .compiles(End::Pass, (3, 7, 3));
+}
+
+#[test]
+fn union_with_infinite_set_infers_variable_from_init() {
+    Case::new(
+        "UnionInt",
+        "EXTENDS Integers\nVARIABLE b\nInit == b = [i \\in 1..2 |-> \"none\"]\nNext == b' = [b EXCEPT ![1] = \"none\"]\nTypeOK == b \\in [1..2 -> {\"none\"} \\cup Int]",
+        "INIT Init\nNEXT Next\nINVARIANT TypeOK\n",
+    )
+    .compiles(End::Pass, (1, 2, 1));
+}
+
+#[test]
+fn ewd998_pcal_bag_keys_settle() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../corpus/examples/specifications/ewd998");
+    if !dir.is_dir() {
+        eprintln!("skipped: corpus/examples is not checked out");
+        return;
+    }
+    let compiled = Case::repo(
+        "corpus/examples/specifications/ewd998",
+        "EWD998PCal",
+        "EWD998PCal",
+    )
+    .compile_only()
+    .expect("EWD998PCal must settle and compile");
+    let schema = &compiled.package.plan().schema;
+    assert!(
+        !schema.vars.is_empty(),
+        "expected compiled EWD998PCal state schema"
+    );
+    assert!(schema.state_words > 0, "expected nonzero state words");
+    assert!(schema.uses_intern, "expected interned bag arena");
+    assert!(compiled.lir().intern.is_some(), "expected LIR intern table");
 }

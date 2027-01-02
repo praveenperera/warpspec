@@ -45,7 +45,7 @@ fn refused(tla: &std::path::Path, cfg: &std::path::Path, why: Refusals) {
                     code,
                     &v,
                     Decline::Runner(
-                        "compact tables, spill budgets and fixed frontiers require a compiled CPU search",
+                        "compact tables and spill budgets require a compiled CPU search",
                     ),
                 );
             } else {

@@ -11,3 +11,34 @@
 # case = "RuntimePrint"
 # modes = ["jit"]  # none for an option list
 # reason = "why losing this answer is accepted for now"
+#
+# A change of what gpu.json says of a case needs the new file's digest:
+#
+# [gpu_record]
+# sha256 = "the new file's SHA-256"
+# reason = "why the release's answer is different now"
+
+[[change]]
+case = "EncodingOverflow"
+row_sha256 = "3b42bd43fea0016d34ed022424c2d175aa561790f2393e87297979e790f2d697"
+reason = "Only a comment of the spec changed. TLC and v0.4.0 were asked again and gave the same answers"
+
+[[change]]
+case = "MapSortShapesMixed"
+row_sha256 = "a081fd00a6851309723455f49db1c838a98ba88805594f95ece1da8237d8a833"
+reason = "Only a comment of the spec changed. Asked again, TLC ends depth-first search with exit 255 on the first state in some runs and on the second in others, so the row keeps the failure without the one trace it had. Every other answer is the same"
+
+[[change]]
+case = "MapSortShapesTuple"
+row_sha256 = "fe65393c6b5839bd653ca6f9617b7e64dc8f3b40b1182682199072c276b736b0"
+reason = "Only a comment of the spec changed. TLC and v0.4.0 were asked again and gave the same answers"
+
+[[change]]
+case = "MapTupleModelConst"
+row_sha256 = "c10157bd0d05e217d74ea3c2c380a3912c864cbf518aa18d542452b9df5c2ff2"
+reason = "Only a comment of the spec changed. TLC and v0.4.0 were asked again and gave the same answers"
+
+[[change]]
+case = "MapTupleModelTuple"
+row_sha256 = "5925b61c45028cf0e2ed6e588d1c12fb392b3737d8c1986f0548c765f56f15f0"
+reason = "Only a comment of the spec changed. TLC and v0.4.0 were asked again and gave the same answers"

@@ -49,6 +49,7 @@ fn op(params: &[u32], body: Expr) -> OpDef {
         uses_cfg_replace: false,
         recursive: false,
         library: false,
+        java: false,
         rec_fn: false,
         rec_dom_owner: None,
     }

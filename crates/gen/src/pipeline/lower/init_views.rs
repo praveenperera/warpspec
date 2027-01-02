@@ -250,14 +250,15 @@ pub(in crate::pipeline) fn initial_evidence(
     use warpspec_lir::ir::InitStop;
 
     let gpu = input.request.target().is_gpu();
-    if meta.view || !gpu {
-        for p in &init.pruned {
-            let state = p
-                .words
-                .clone()
-                .ok_or_else(|| DeclineRule::PrunedInitOutsideLayout.into_reason())?;
-            meta.unkeyed_init
-                .push(UnkeyedInit::Pruned { at: p.at, state });
+    for p in &init.pruned {
+        match &p.words {
+            Some(state) => meta.unkeyed_init.push(UnkeyedInit::Pruned {
+                at: p.at,
+                state: state.clone(),
+            }),
+            // a GPU search reads a pruned state only to name a failure, which it then declines
+            None if gpu && !meta.view => {}
+            None => return Err(DeclineRule::PrunedInitOutsideLayout.into_reason().into()),
         }
     }
     meta.init_stop =

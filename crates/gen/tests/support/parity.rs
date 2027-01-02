@@ -69,7 +69,6 @@ pub enum Decline {
     Set,
     Startup,
     InitialEvaluation,
-    StateArithmetic,
     Integer,
     Interned,
     DeviceLiveness,
@@ -82,13 +81,12 @@ impl From<&DeclineReason> for Decline {
             DeclineReason::Expansion(_) | DeclineReason::Budget { .. } => Self::Budget,
             DeclineReason::InitialEvaluation => Self::InitialEvaluation,
             DeclineReason::IntegerWidth => Self::Integer,
-            DeclineReason::StateArithmetic => Self::StateArithmetic,
             DeclineReason::IdentitySensitive { .. } => Self::Identity,
             DeclineReason::StartupAdmission { .. } => Self::Startup,
             DeclineReason::UnsupportedEffect { .. } => Self::Effect,
             DeclineReason::UnboundedRecursion { .. } => Self::Recursion,
             DeclineReason::InternedHandle { .. } => Self::Interned,
-            DeclineReason::LayoutLimit { .. } => Self::Layout,
+            DeclineReason::LayoutLimit { .. } | DeclineReason::StateWidth { .. } => Self::Layout,
             DeclineReason::ResourceLimit { .. } => Self::Resource,
             DeclineReason::UnboundedSet { .. } => Self::Set,
             DeclineReason::UnsupportedFeature { .. } => Self::Feature,
@@ -499,7 +497,7 @@ impl From<Result<Report, Stop>> for Reference {
 fn totals(r: &Report) -> Option<Counts> {
     let at = match &r.verdict {
         Verdict::InitError {
-            at: InitStep::State(t),
+            at: InitStep::State(_, t),
             ..
         }
         | Verdict::InvariantError {
@@ -594,12 +592,8 @@ fn compile(
         }
         LowerError::Internal(why) => panic!("{name}: a compiler defect: {why}"),
     };
-    let package = pipeline::compile(&input, options).map_err(declined)?;
-    // the same passes without the optimizer, whose output must be the package's
-    let solved = analyze(&input, options).expect("a second analysis");
-    let core = verify_core(specialize(infer_schema(solved).expect("a layout")).expect("Core"))
-        .expect("verified Core");
-    let (CompiledArtifact::Verdict(raw), layout) = lower_raw(&core).expect("raw LIR") else {
+    let (package, (raw, layout)) = pipeline::compile_with_raw(&input, options).map_err(declined)?;
+    let CompiledArtifact::Verdict(raw) = raw else {
         panic!("{name}: a verdict request gives a verdict module");
     };
     assert_eq!(&layout, package.layout(), "{name}");

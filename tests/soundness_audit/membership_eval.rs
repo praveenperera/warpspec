@@ -272,6 +272,14 @@ fn empty_interval_function_to_rcd_and_to_tuple_match_tlc() {
     ] {
         initial_error(inv, &two(inv), cfg, Decline::Receiver("check equality of"));
     }
+    // the run builds this function, so the compiled search declines as it reaches the comparison
+    let inv = "[a |-> 0] # [i \\in 2..3 |-> x]";
+    initial_error(
+        inv,
+        &two(inv),
+        cfg,
+        Decline::RuntimeReceiver("check equality of"),
+    );
     let inv = "[i \\in 2..3 |-> x] \\notin Seq({0})";
     assert_verdict_declined(
         inv,
@@ -761,5 +769,219 @@ fn packet_deadlock(name: &str, counts: (u64, u64, u64), trace: &[serde_json::Val
             let v = assert_report(&at, code, v, &Tlc::Deadlock(trace));
             assert_eq!(stopped_counts(&v), counts, "{at}: {v}");
         }
+    }
+}
+
+#[test]
+fn interval_past_max_set_size_is_walked_and_listing_matches_tlc() {
+    use crate::harness::{AUTO_COLD, counts};
+    use crate::support::{check, write_spec};
+
+    let cfg = "INIT Init\nNEXT Next\n";
+    let extra = [
+        "--no-cache".to_string(),
+        "--max-set-size".to_string(),
+        "10".to_string(),
+    ];
+
+    let ok_tla = "---- MODULE Main ----\nEXTENDS Integers\nVARIABLE x\n\
+        ASSUME (1..1000001) \\subseteq Nat\n\
+        ASSUME ~((-1..12) \\subseteq Nat)\n\
+        ASSUME (1..12) \\subseteq (0..12)\n\
+        ASSUME ~((1..12) \\subseteq (2..12))\n\
+        ASSUME (0..2147483647) \\subseteq (Nat \\cup STRING)\n\
+        ASSUME (1..12) \\subseteq {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20}\n\
+        ASSUME ~((1..22) \\subseteq {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20})\n\
+        Init == x = 0\nNext == x' = x\n====\n";
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (spec, conf) = write_spec(dir.path(), "Main", ok_tla, cfg);
+    for backend in ["interp", AUTO_COLD, "jit"] {
+        let (code, v) = check(&spec, &conf, backend, &extra);
+        assert_eq!(code, Some(0), "sub_checks on {backend}: {v}");
+        assert_eq!(v["result"], "ok", "sub_checks on {backend}: {v}");
+        assert_eq!(counts(&v), (1, 2, 1), "sub_checks on {backend}: {v}");
+    }
+
+    let err_cases = [
+        (
+            "str_first",
+            "---- MODULE Main ----\nEXTENDS Integers\nVARIABLE x\n\
+             ASSUME (0..12) \\subseteq (STRING \\cup Nat)\n\
+             Init == x = 0\nNext == x' = x\n====\n",
+        ),
+        (
+            "list_past_bound",
+            "---- MODULE Main ----\nEXTENDS Integers, FiniteSets\nVARIABLE x\n\
+             ASSUME Cardinality({i \\in 1..12 : TRUE}) = 12\n\
+             Init == x = 0\nNext == x' = x\n====\n",
+        ),
+    ];
+    for (name, tla) in err_cases {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (spec, conf) = write_spec(dir.path(), "Main", tla, cfg);
+        for backend in ["interp", AUTO_COLD, "jit"] {
+            let (code, v) = check(&spec, &conf, backend, &extra);
+            assert_eq!(code, Some(10), "{name} on {backend}: {v}");
+            assert_eq!(v["error"]["kind"], "assumption", "{name} on {backend}: {v}");
+        }
+    }
+}
+
+#[test]
+fn choose_and_set_equality_follow_tlc_value_order() {
+    use crate::harness::{AUTO_COLD, counts};
+    use crate::support::{check, write_spec};
+
+    let cfg = "INIT Init\nNEXT Next\n";
+    let wrap = |body: &str| {
+        format!("---- MODULE Main ----\n{body}\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n")
+    };
+    let ok_cases = [
+        (
+            "tlcorder",
+            wrap(
+                r#"EXTENDS FiniteSets, Naturals
+ASSUME (CHOOSE t \in {<<0, 0>>, <<1>>} : TRUE) = <<1>>
+ASSUME (CHOOSE E \in SUBSET {1, 2} : 2 \in E) = {2}
+ASSUME (CHOOSE r \in {[a |-> 0, b |-> 0], [z |-> 1]} : TRUE) = [z |-> 1]
+ASSUME (CHOOSE f \in {[i \in {2, 3} |-> 0], [i \in {5} |-> 0]} : TRUE) = [i \in {5} |-> 0]
+ASSUME (CHOOSE f \in {<<0, 0>>, [i \in {7} |-> 0]} : TRUE) = [i \in {7} |-> 0]
+ASSUME [a |-> 0] = [i \in {"a"} |-> 0]
+ASSUME Cardinality({[a |-> 0], [i \in {"a"} |-> 0]}) = 1
+ASSUME Cardinality({[{} -> Nat], [{1} -> {0, 1}]} \cup {{<<0>>, <<1>>, <<2>>}, [{} -> Nat]}) = 3
+ASSUME (CHOOSE S \in {{<<0>>}, [{} -> Nat], [{1} -> {0, 1}]} : TRUE) = {<<>>}"#,
+            ),
+        ),
+        (
+            "large",
+            wrap(&format!(
+                "EXTENDS Naturals\n{}",
+                r#"ASSUME (CHOOSE S \in {(1..512) \X (1..256), (2..257) \X (1..512)} : TRUE) # {}"#
+            )),
+        ),
+        (
+            "forms",
+            wrap(&format!(
+                "EXTENDS Naturals\n{}",
+                r#"ASSUME <<{0} \X {0}>> \in {<<{<<0, 0>>}>>, <<{<<1, 1>>, <<2, 2>>}>>}"#
+            )),
+        ),
+    ];
+    for (name, tla) in ok_cases {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (spec, conf) = write_spec(dir.path(), "Main", &tla, cfg);
+        for backend in ["interp", AUTO_COLD, "jit"] {
+            let (code, v) = check(&spec, &conf, backend, &["--no-cache".to_string()]);
+            assert_eq!(code, Some(0), "{name} on {backend}: {v}");
+            assert_eq!(v["result"], "ok", "{name} on {backend}: {v}");
+            assert_eq!(counts(&v), (1, 2, 1), "{name} on {backend}: {v}");
+        }
+    }
+
+    let lex_tla = wrap(r#"ASSUME (CHOOSE E \in SUBSET {1, 2} : 2 \in E) = {1, 2}"#);
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (spec, conf) = write_spec(dir.path(), "Main", &lex_tla, cfg);
+    for backend in ["interp", AUTO_COLD, "jit"] {
+        let (code, v) = check(&spec, &conf, backend, &["--no-cache".to_string()]);
+        assert_eq!(code, Some(10), "lexorder on {backend}: {v}");
+        assert_eq!(
+            v["error"]["kind"], "assumption",
+            "lexorder on {backend}: {v}"
+        );
+        let msg = v["error"]["message"].as_str().expect("error message");
+        assert!(
+            msg.contains("of module Main is false"),
+            "lexorder on {backend}: {msg}"
+        );
+    }
+}
+
+#[test]
+fn permutations_past_eight_elements_stay_described() {
+    use crate::harness::{AUTO_COLD, counts};
+    use crate::support::{check, write_spec};
+
+    let tla = "---- MODULE Main ----\nEXTENDS Naturals, FiniteSets, TLC\nVARIABLE x\n\
+        ASSUME <<1, 2, 3, 4, 5, 6, 7, 8, 9>> \\in Permutations(1..9)\n\
+        ASSUME <<9, 2, 3, 4, 5, 6, 7, 8, 1>> \\in Permutations(1..9)\n\
+        ASSUME ~(<<2, 2, 3, 4, 5, 6, 7, 8, 9>> \\in Permutations(1..9))\n\
+        ASSUME Cardinality(Permutations({1, 2})) = 2\n\
+        Init == x = 0\nNext == x' = x\n====\n";
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (spec, conf) = write_spec(dir.path(), "Main", tla, "INIT Init\nNEXT Next\n");
+    for backend in ["interp", AUTO_COLD, "jit"] {
+        let (code, v) = check(&spec, &conf, backend, &["--no-cache".to_string()]);
+        assert_eq!(code, Some(0), "perms9 on {backend}: {v}");
+        assert_eq!(v["result"], "ok", "perms9 on {backend}: {v}");
+        assert_eq!(counts(&v), (1, 2, 1), "perms9 on {backend}: {v}");
+    }
+}
+
+#[test]
+fn powersets_take_one_form_across_representations() {
+    use crate::harness::{AUTO_COLD, counts};
+    use crate::support::{check, write_spec};
+
+    let cfg = "INIT Init\nNEXT Next\n";
+    let main = r#"EXTENDS Naturals, FiniteSets
+ASSUME Cardinality({SUBSET {1}, {{}, {1}}}) = 1
+ASSUME {E \in SUBSET (1..13) : TRUE} = SUBSET (1..13)
+ASSUME Cardinality({{E \in SUBSET (1..13) : TRUE}, SUBSET (1..13)}) = 1
+ASSUME (SUBSET {1}) \in SUBSET SUBSET {1, 2}
+ASSUME Cardinality({{E \in SUBSET [a : 1..21] : \A e \in E : e.a = 1}, SUBSET [a : {1}]}) = 1
+ASSUME (SUBSET (1..13)) \in SUBSET {E \in SUBSET (1..21) : \A e \in E : e <= 13}"#;
+    let ok_tla =
+        format!("---- MODULE Main ----\n{main}\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n");
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (spec, conf) = write_spec(dir.path(), "Main", &ok_tla, cfg);
+    for backend in ["interp", AUTO_COLD, "jit"] {
+        let (code, v) = check(&spec, &conf, backend, &["--no-cache".to_string()]);
+        assert_eq!(code, Some(0), "powersets on {backend}: {v}");
+        assert_eq!(v["result"], "ok", "powersets on {backend}: {v}");
+        assert_eq!(counts(&v), (1, 2, 1), "powersets on {backend}: {v}");
+    }
+
+    let diff_body = "EXTENDS Naturals\nASSUME SUBSET (1..13) = SUBSET (1..14)";
+    let diff_tla = format!(
+        "---- MODULE Main ----\n{diff_body}\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n"
+    );
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (spec, conf) = write_spec(dir.path(), "Main", &diff_tla, cfg);
+    for backend in ["interp", AUTO_COLD, "jit"] {
+        let (code, v) = check(&spec, &conf, backend, &["--no-cache".to_string()]);
+        assert_eq!(code, Some(10), "powersetsdiffer on {backend}: {v}");
+        assert_eq!(
+            v["error"]["kind"], "assumption",
+            "powersetsdiffer on {backend}: {v}"
+        );
+        let msg = v["error"]["message"].as_str().expect("error message");
+        assert!(
+            msg.contains("of module Main is false"),
+            "powersetsdiffer on {backend}: {msg}"
+        );
+    }
+}
+
+#[test]
+fn sort_seq_follows_tlc_insertion_sort_order() {
+    use crate::harness::{AUTO_COLD, counts};
+    use crate::support::{check, write_spec};
+
+    let tla = r#"---- MODULE Main ----
+EXTENDS Naturals, TLC
+VARIABLE x
+ASSUME SortSeq(<<3, 1, 2, 1>>, <) = <<1, 1, 2, 3>>
+ASSUME SortSeq(<<<<1, "a">>, <<0, "b">>, <<1, "c">>>>, LAMBDA a, b : a[1] <= b[1]) = <<<<0, "b">>, <<1, "c">>, <<1, "a">>>>
+Init == x = 0
+Next == x' = x
+====
+"#;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (spec, conf) = write_spec(dir.path(), "Main", tla, "INIT Init\nNEXT Next\n");
+    for backend in ["interp", AUTO_COLD, "jit"] {
+        let (code, v) = check(&spec, &conf, backend, &["--no-cache".to_string()]);
+        assert_eq!(code, Some(0), "sortseq on {backend}: {v}");
+        assert_eq!(v["result"], "ok", "sortseq on {backend}: {v}");
+        assert_eq!(counts(&v), (1, 2, 1), "sortseq on {backend}: {v}");
     }
 }

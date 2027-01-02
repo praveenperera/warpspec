@@ -110,6 +110,33 @@ fn dispatch_measurements_ride_beside_the_outcome() {
     assert_eq!(decoded.outcome(), &outcome);
 }
 
+#[test]
+fn the_search_time_rides_beside_the_outcome() {
+    let request = request(Search::Bfs);
+    let outcome = stopped(
+        Stop::Unsettled {
+            reason: NonEmpty(String::from("cannot test membership")),
+            trap: None,
+            stage: None,
+        },
+        Progress::Unavailable,
+    );
+    let claim = ExitClaim::new(request.clone(), outcome.clone()).unwrap();
+    assert_eq!(claim.seconds(), 0.0);
+    let decode = |claim: &ExitClaim| {
+        let encoded = serde_json::to_vec(claim).unwrap();
+        ExitClaim::decode(&encoded, &request).unwrap()
+    };
+    assert_eq!(decode(&claim).seconds(), 0.0);
+    let took = core::time::Duration::from_millis(1500);
+    let decoded = decode(&claim.clone().with_elapsed(took));
+    assert_eq!(decoded.seconds(), 1.5);
+    assert_eq!(decoded.outcome(), &outcome);
+    // a time past the field's width keeps its widest value
+    let most = claim.with_elapsed(core::time::Duration::MAX);
+    assert_eq!(decode(&most).seconds(), most.seconds());
+}
+
 const STAGES: [(TrapStage, &str); 5] = [
     (TrapStage::Next, "next"),
     (TrapStage::Constraint, "constraint"),
@@ -266,6 +293,7 @@ fn claims_bind_startup_completion_and_pause_to_the_request() {
         Search::Bfs,
         SearchExit::Bfs(BfsExit::Paused(Checkpoint {
             sequence: 0,
+            roots: 1,
             frontier: FRONTIER,
         })),
         ClosingTotals::Unavailable,
@@ -418,11 +446,19 @@ fn inconsistent_checkpoint_and_reserved_sites_never_reach_replay() {
     };
     reject(SearchExit::Bfs(BfsExit::Paused(Checkpoint {
         sequence: 1,
+        roots: 1,
         frontier: BfsFrontier {
             width: TWO,
             ..FRONTIER
         },
     })));
+    for roots in [0, 2] {
+        reject(SearchExit::Bfs(BfsExit::Paused(Checkpoint {
+            sequence: 0,
+            roots,
+            frontier: FRONTIER,
+        })));
+    }
     reject(stopped(
         Stop::Capacity {
             limit: CapacityKind::TableFull,

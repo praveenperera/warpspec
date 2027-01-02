@@ -13,12 +13,12 @@ use super::classify::{
 };
 use super::identity::interval_len;
 use super::items::{Items, no_values};
-use super::iterate::{first_empty, step_odometer, walk};
+use super::iterate::{check_enumerator_init, first_empty, step_odometer, steps_cannot_fail, walk};
 use super::lazy::{Lazy, LazySet, Origin, Walk};
 use super::member::{member, walkable};
 use super::receiver::Raised;
 use super::report::{contains_failed_filter, filter_failure};
-use super::size::{lazy_len, tlc_is_empty};
+use super::size::{SetCount, lazy_count, lazy_len, listing_size, set_count, tlc_is_empty};
 use super::{Dom, RecordForm, Value};
 
 /// Which elements of the left interval to retain in [`narrow_interval_pair`]
@@ -97,9 +97,27 @@ impl Value {
         self.members_inner(budget, Listing::Normalized)
     }
 
-    /// [`Value::members`] for an operand of the operation a receiver is running
+    /// [`Value::members`] where TLC is known to call `toSetEnum`, which asks an interval or a
+    /// `SUBSET` its `size()` to allocate an array for it. Any other set grows its list
+    pub fn set_enum(&self, budget: Budget<'_>) -> R<Items<Value>> {
+        self.listed_by_size(self.members(budget), budget)
+    }
+
+    /// `listed`, this set's members, or the error TLC's `toSetEnum` raises asking the size of
+    /// an interval or a `SUBSET` the interpreter refused to list
+    fn listed_by_size(&self, listed: R<Items<Value>>, budget: Budget<'_>) -> R<Items<Value>> {
+        // only a set past the interpreter's own limit can be past TLC's
+        if let (Err(Fault::Unsupported(_)), Value::Lazy(l)) = (&listed, self)
+            && let Lazy::Interval(..) | Lazy::Subset(_) = &**l
+        {
+            listing_size(self, budget)?;
+        }
+        listed
+    }
+
+    /// [`Value::set_enum`] for an operand of the operation a receiver is running
     pub(super) fn to_set_enum(&self, budget: Budget<'_>) -> Raised<Items<Value>> {
-        Ok(self.members(budget)?)
+        Ok(self.set_enum(budget)?)
     }
 
     /// The members of a set for lazy iteration (`.elements()` in TLC), which does not grow a
@@ -161,7 +179,9 @@ pub(crate) fn fun_in_order(
     let n = kv.len();
     if consecutive_from(1) {
         return Ok(Value::Seq(
-            budget.entries_from(n, kv.into_iter().map(|(_, v)| v), order)?,
+            budget
+                .entries_from(n, kv.into_iter().map(|(_, v)| v), order)?
+                .noting_misread(),
             dom,
         ));
     }
@@ -179,19 +199,19 @@ pub(crate) fn fun_in_order(
             }),
             order,
         )?;
-        return Ok(Value::Rec(fields, RecordForm::Function));
+        return Ok(Value::Rec(fields.noting_misread(), RecordForm::Function));
     }
     let dom = match (dom, &kv[0].0) {
         (Dom::Interval, Value::Int(lo)) if consecutive_from(*lo) => Dom::Interval,
         (Dom::Unbuilt, _) => Dom::Unbuilt,
         _ => Dom::Listed,
     };
-    Ok(Value::Fun(budget.entries(kv, order)?, dom))
+    Ok(Value::Fun(budget.entries(kv, order)?.noting_misread(), dom))
 }
 
-/// `v` as TLC keeps it inside a value or a state: see [`Value::normalized`]. An interval
-/// kept is one the interpreter could list, as it lists it to compare or hash it, and any
-/// other lazy set is listed into a [`Lazy::Held`] that keeps the set TLC holds. TLC keeps
+/// `v` as TLC keeps it inside a value or a state: see [`Value::normalized`]. An interval is
+/// kept by its ends, whatever its size, which only its fingerprint asks. Any other lazy set is
+/// listed into a [`Lazy::Held`] that keeps the set TLC holds. TLC keeps
 /// the set unlisted there and lists it only when it must (to compare, print or fingerprint
 /// it), so an error listing it here, such as passing `-maxSetSize`, is one TLC raises later
 /// or never: the set stays as it was built, and whatever lists it later raises the error
@@ -200,16 +220,7 @@ pub(super) fn normalize_in_place(v: &mut Value, budget: Budget<'_>) -> R<()> {
         return Ok(());
     };
     match &**l {
-        Lazy::Any => return Ok(()),
-        Lazy::Interval(a, b) => {
-            let n = interval_len(*a, *b);
-            if n > LIST_LIMIT {
-                return Err(Fault::unsupported(format!(
-                    "keeping the interval {a}..{b} of {n} members, more than the interpreter lists"
-                )));
-            }
-            return Ok(());
-        }
+        Lazy::Any | Lazy::Interval(..) => return Ok(()),
         // TLC holds an unsorted set enumeration or a lazy SetPredValue inside a value without
         // forcing it: SetEnumValue sorts only when listed/deepNormalized, and SetPredValue's
         // deepNormalize only normalizes its base set
@@ -372,6 +383,28 @@ fn product_repeats<'a>(
     Ok(())
 }
 
+/// Raises the size error of TLC's growing `ValueVec` for a set of `n` members that `l` lists
+/// one by one. Opening the enumerator comes first in `toSetEnum()`, with its own errors
+fn check_growing_list(l: &Lazy, n: u64, budget: Budget<'_>) -> R<()> {
+    if n > value_vec_limit(budget.max_set_size) {
+        check_enumerator_init(&Value::Lazy(LazySet::new(l.clone())), budget)?;
+    }
+    budget.check_set_size(n)
+}
+
+/// Checks whether walking `set` alone adds enough elements to exceed `-maxSetSize` after
+/// `already` entries, when `set` is known to yield all its elements without raising an error
+fn check_added_bound(already: u64, set: &Value, budget: Budget<'_>) -> R<()> {
+    if !steps_cannot_fail(set, budget)? {
+        return Ok(());
+    }
+    match set_count(set, budget)? {
+        SetCount::Exact(n) => budget.check_set_size(already.saturating_add(n)),
+        SetCount::OverU64 => budget.check_set_size(u64::MAX),
+        SetCount::Unknown => Ok(()),
+    }
+}
+
 pub(super) fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value> {
     if matches!(l, Lazy::Any) {
         return Err(Fault::eval("cannot enumerate ANY"));
@@ -525,9 +558,18 @@ pub(super) fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool)
                 budget,
             ));
         }
-        // SetCupValue.toSetEnum adds every entry each side's walk meets, a nested union's
-        // repeats included
+        // SetCupValue.toSetEnum opens both enumerators, then adds every entry each side's
+        // walk meets (nested union repeats included) into a -maxSetSize-bounded ValueVec
+        if check_bound {
+            check_enumerator_init(a, budget)?;
+            check_enumerator_init(b, budget)?;
+            check_added_bound(0, a, budget)?;
+        }
         let ma = walk(a, budget)?;
+        if check_bound {
+            budget.check_set_size(ma.len() as u64)?;
+            check_added_bound(ma.len() as u64, b, budget)?;
+        }
         let mb = walk(b, budget)?;
         let total = (ma.len() as u64).saturating_add(mb.len() as u64);
         if check_bound {
@@ -555,6 +597,24 @@ pub(super) fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool)
                 "Attempted to enumerate the non-enumerable set UNION {s}"
             )));
         }
+        // `UNION (SUBSET B)` walks `|B| * 2^(|B| - 1)` raw entries into ValueVec without needing
+        // to materialize all 2^|B| subsets when that count already exceeds `-maxSetSize`
+        if check_bound
+            && let Value::Lazy(sl) = s
+            && let Lazy::Subset(base) = &**sl
+            && steps_cannot_fail(base, budget)?
+        {
+            let base_items = base.members(budget).map_err(|f| sl.caught(f, budget))?;
+            let k = base_items.len() as u64;
+            let raw = if k == 0 {
+                0u128
+            } else if k >= 64 {
+                u128::MAX
+            } else {
+                u128::from(k).saturating_mul(1u128 << (k - 1))
+            };
+            budget.check_set_size(raw.min(u64::MAX as u128) as u64)?;
+        }
         let ms = walk(s, budget)?;
         let mut xs = Vec::new();
         for m in ms.iter() {
@@ -564,6 +624,10 @@ pub(super) fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool)
                     "Attempted to enumerate UNION(s), but some element of s is nonenumerable."
                         .into(),
                 ));
+            }
+            if check_bound {
+                check_enumerator_init(m, budget)?;
+                check_added_bound(xs.len() as u64, m, budget)?;
             }
             let mm = walk(m, budget)?;
             let next_total = (xs.len() as u64).saturating_add(mm.len() as u64);
@@ -601,12 +665,12 @@ pub(super) fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool)
     {
         return Ok(Value::empty_set());
     }
-    match lazy_len(l, budget)? {
-        Some(n) => {
+    match lazy_count(l, budget)? {
+        SetCount::Exact(n) => {
             // TLC's IntervalValue.toSetEnum and SubsetValue.toSetEnum pre-allocate their
             // exact size, bypassing ValueVec.ensureCapacity and therefore -maxSetSize
             if check_bound && !matches!(l, Lazy::Interval(..) | Lazy::Subset(_) | Lazy::Perms(_)) {
-                budget.check_set_size(n)?;
+                check_growing_list(l, n, budget)?;
             }
             if n > LIST_LIMIT {
                 return Err(Fault::unsupported(format!(
@@ -614,7 +678,17 @@ pub(super) fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool)
                 )));
             }
         }
-        None => {
+        SetCount::OverU64 => {
+            if check_bound && !matches!(l, Lazy::Interval(..) | Lazy::Subset(_) | Lazy::Perms(_)) {
+                check_growing_list(l, u64::MAX, budget)?;
+            }
+            let mut s = String::new();
+            l.write_unlisted(&mut s);
+            return Err(Fault::unsupported(format!(
+                "listing the non-enumerable or very large set {s}"
+            )));
+        }
+        SetCount::Unknown => {
             // written unlisted, as writing it listed would list it again
             let mut s = String::new();
             l.write_unlisted(&mut s);
@@ -852,7 +926,11 @@ pub fn to_set_enum(v: Value, cached: bool, budget: Budget<'_>) -> R<Value> {
         Lazy::Unreduced(_, Walk::Elements, Origin::Enum) if !cached => return Ok(v),
         _ => {}
     }
-    let walked = walk(&v, budget)?;
+    let walked = match walk(&v, budget) {
+        // the vector of a set too large to walk passes `-maxSetSize` first
+        Err(Fault::Unsupported(_)) if lists_into_vector(l) => v.members(budget),
+        walked => v.listed_by_size(walked, budget),
+    }?;
     if lists_into_vector(l) {
         budget.check_set_size(walked.len() as u64)?;
     }

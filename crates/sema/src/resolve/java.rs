@@ -112,8 +112,10 @@ pub fn java_def_body(
             let (op, _) = JavaNative::of(om, on).expect("matched Some");
             Some(java_body(BuiltinId::Java(op), 0))
         }
-        _ if let Some((_, n)) = JavaNative::of(om, on) => {
-            if n == params.len() {
+        _ if let Some((op, n)) = JavaNative::of(om, on) => {
+            if n == params.len() && n > 0 && id.takes_values() && params.iter().all(|&k| k == 0) {
+                Some(java_body(BuiltinId::Java(op), n))
+            } else if n == params.len() {
                 Some(unsupported(format!(
                     "{om}!{on} passed as an operator, which the interpreter computes only where it is applied"
                 )))

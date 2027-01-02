@@ -202,6 +202,10 @@ fn dfid_credits_the_original_vector_once_even_before_the_bound() {
             fault: fault(),
         };
         reject(search.clone(), exit(cut));
+        // the failed successor is in the vector, and no emission lists it
+        let mut cut = e.clone();
+        cut.failure = fingerprint(occ(2), fault());
+        assert_eq!(round(search.clone(), exit(cut)), dfid(6, 2));
         e.history.rows[0].visit = Visit::Iteration {
             limit: nz(2),
             depth: nz(1),
@@ -338,6 +342,7 @@ fn frontier() -> BfsFrontier {
 fn pause(frontier: BfsFrontier) -> SearchExit {
     SearchExit::Bfs(BfsExit::Paused(Checkpoint {
         sequence: 0,
+        roots: frontier.distinct.saturating_sub(frontier.width.get()),
         frontier,
     }))
 }
@@ -462,6 +467,7 @@ fn cycle() -> Lasso {
             })
             .collect(),
         close_to: 0,
+        views: None,
         acceptance: Acceptance::Sets {
             witnesses: vec![0, 2],
         },
@@ -516,6 +522,38 @@ fn lasso_uses_real_transitions_and_not_product_node_count() {
     l.history.rows.truncate(1);
     l.status = TemporalStatus::Partial;
     reject(Search::Bfs, exit(l));
+}
+
+/// A walk of views holds whole turns through the same tableau nodes, and the state its last step
+/// reaches, which a listed step must name
+#[test]
+fn a_walk_of_views_gives_whole_turns_and_its_arrival() {
+    let claimed = |edit: &dyn Fn(&mut Lasso, &mut ViewTurns)| {
+        let mut h = chain();
+        h.rows.push(row(3, vec![emit(0, seen(0))]));
+        let mut lasso = cycle();
+        for (i, n) in lasso.nodes.iter_mut().enumerate() {
+            n.tableau = i as u32 % 2;
+        }
+        let mut views = ViewTurns {
+            nodes: 2,
+            arrival: vec![0],
+        };
+        edit(&mut lasso, &mut views);
+        lasso.views = Some(views);
+        SearchExit::Bfs(BfsExit::Lasso(LassoExit {
+            history: h,
+            lasso,
+            status: TemporalStatus::Complete,
+        }))
+    };
+    assert_eq!(round(Search::Bfs, claimed(&|_, _| ())), bfs(1, 5, 4, 0, 4));
+    for turn in [0, 3, 5] {
+        reject(Search::Bfs, claimed(&|_, v| v.nodes = turn));
+    }
+    reject(Search::Bfs, claimed(&|l, _| l.nodes[2].tableau = 1));
+    reject(Search::Bfs, claimed(&|_, v| v.arrival = vec![1]));
+    reject(Search::Bfs, claimed(&|_, v| v.arrival = vec![0, 0]));
 }
 
 fn walks(selected_walk: Option<u64>) -> Search {
@@ -622,6 +660,13 @@ fn simulation_counts_complete_emissions_only_even_when_pruned() {
         ClosingTotals::Unavailable
     );
     reject(walks(None), sim(1, 1, 0, raised));
+    // the simulator fingerprints no state
+    let listed = WalkEnd::Failure {
+        path: path(0),
+        successors: vec![],
+        failure: fingerprint(occ(1), fault()),
+    };
+    reject(walks(None), sim(1, 2, 0, listed));
     let t = WalkEnd::TemporalEvalError {
         path: path(2),
         property: check(),
@@ -1561,6 +1606,29 @@ fn the_first_fatal_error_freezes_the_search_in_both_breadth_first_modes() {
     }
 }
 
+/// TLC's error for a value it cannot list to fingerprint the state `occurrence` generated
+fn fingerprint(occurrence: Occurrence, fault: Fault) -> ExpansionFault {
+    ExpansionFault::Fingerprint { occurrence, fault }
+}
+
+#[test]
+fn a_fingerprint_fault_counts_the_state_no_emission_lists() {
+    let raise = |occurrence, fault| {
+        stopped(
+            history(vec![row(0, vec![child(1)])]),
+            fingerprint(occurrence, fault),
+        )
+    };
+    assert_eq!(
+        round(Search::Bfs, raise(occ(2), fault())),
+        bfs(1, 3, 2, 1, 2)
+    );
+    // a state an emission lists was fingerprinted
+    reject(Search::Bfs, raise(occ(1), fault()));
+    let raised = RaisedKind::Unknown;
+    reject(Search::Bfs, raise(occ(2), Fault { raised, ..fault() }));
+}
+
 #[test]
 fn a_constraint_fault_needs_a_build_of_its_own() {
     let raise = |occurrence, fault| {
@@ -1891,6 +1959,10 @@ fn a_failed_expansion_carries_only_the_liveness_step_its_search_makes() {
         StoppedStep::Passed,
         StoppedStep::Raised(raised_step(real(2))),
         StoppedStep::Raised(raised_step(Edge::Stutter {})),
+        StoppedStep::Violated {
+            property: check(),
+            path: path(1),
+        },
     ];
     let mut unchecked = request(Search::Bfs);
     unchecked.liveness = false;
@@ -1903,6 +1975,32 @@ fn a_failed_expansion_carries_only_the_liveness_step_its_search_makes() {
     // the step leaves the parent of the last row, by a successor of that row
     let elsewhere = StoppedStep::Raised(raised_step(real(1)));
     reject(Search::Bfs, exit(Some(elsewhere)));
+    // a second violation walks the search's own steps
+    let mut off = path(1);
+    off.steps[0].state = vec![9];
+    let property = check();
+    reject(
+        Search::Bfs,
+        exit(Some(StoppedStep::Violated {
+            property,
+            path: off,
+        })),
+    );
+}
+
+#[test]
+fn an_error_beside_the_kept_orbits_needs_liveness_and_an_evaluation_error() {
+    let exit = |site| {
+        SearchExit::Bfs(BfsExit::OrbitsRaised(OrbitsRaised {
+            atom: check(),
+            fault: Fault { site, ..fault() },
+        }))
+    };
+    assert_eq!(round(Search::Bfs, exit(17)), ClosingTotals::Unavailable);
+    reject(Search::Bfs, exit(INCOMPLETE_SITE));
+    let mut unchecked = request(Search::Bfs);
+    unchecked.liveness = false;
+    assert!(ExitClaim::new(unchecked, exit(17)).is_err());
 }
 
 #[test]

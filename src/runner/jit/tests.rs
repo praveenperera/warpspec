@@ -601,6 +601,31 @@ fn deeply_nested_conjuncts_lazily_compile_traced_on_worker_threads() {
     .unwrap();
 }
 
+/// The time moves from the search to the build, so it may not exceed what passed
+#[test]
+fn compile_time_counts_once_for_workers_that_wait_or_nest() {
+    let took = Duration::from_millis(50);
+    let on_demand = OnDemand::default();
+    let compiled = OnceLock::new();
+    let began = Instant::now();
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                on_demand.time(|| {
+                    compiled.get_or_init(|| on_demand.time(|| std::thread::sleep(took)));
+                });
+            });
+        }
+    });
+    let passed = began.elapsed();
+    let first = on_demand.total();
+    assert!(took <= first && first <= passed, "{first:?} of {passed:?}");
+
+    on_demand.time(|| std::thread::sleep(took));
+    let both = on_demand.total();
+    assert!(first + took <= both && both <= began.elapsed(), "{both:?}");
+}
+
 #[test]
 fn lazy_traced_compile_error_never_panics_or_passes_silently() {
     use warpspec_lir::build::{ModuleBuilder, StagedVal as V};

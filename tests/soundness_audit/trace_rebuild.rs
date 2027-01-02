@@ -208,8 +208,8 @@ fn the_matching_action_sets_the_limit_of_recovery() {
         let (code, text) = tlc(d, b, &["TraceSameAction"]);
         assert_eq!(code, Some(12), "TraceSameAction {b}: {text}");
         assert!(
-            text.contains("State 1:")
-                && text.contains("x = 0")
+            text.contains("State 1: <Initial predicate>\nx = 0")
+                && text.contains("The exception was a tlc2.tool.EvalException")
                 && !text.contains("State 2:")
                 && text.contains(
                     "2 states generated, 2 distinct states found, 0 states left on queue."
@@ -370,28 +370,23 @@ fn module(name: &str, next: &str, inv: &str) -> String {
 /// step from the whole of the failing successor's action, and an error doing so stops it
 /// there. TLC 2026.11.28 (`-workers 1`) stops each of these with 2 generated and 2 distinct,
 /// none left on the queue, and only `x = 0` of the trace: `-maxSetSize 4` against the eight
-/// successors of one action, for a false invariant (75) or one that fails to evaluate (75),
-/// and a division by zero later in the action, for a false invariant (255) or one that fails
-/// to evaluate (255). The search once reported the false invariant and went on (exit 0, 9
-/// distinct), printed the two-state trace, or kept the successor queued. These printer exceptions
-/// interrupt the usual failure handling, so
-/// no engine may use the verdict and counts of a completed replay
+/// successors of one action (75), and a division by zero later in the action (255). The
+/// search once reported the false invariant and went on (exit 0, 9 distinct), printed the
+/// two-state trace, or kept the successor queued. A false invariant has no replay to give the
+/// exit, so no engine answers
 #[test]
 fn continue_stops_where_tlc_fails_printing_a_trace() {
     let dir = tempfile::tempdir().expect("temp dir");
     let d = dir.path();
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
-    let raising = "IF x = 1 THEN <<1>>[2] = 1 ELSE TRUE";
     let wide = "Next == x = 0 /\\ x' \\in 1..8";
     let same = "Next == x = 0 /\\ \\E i \\in 1..2 : x' = IF i = 2 THEN 1 \\div 0 ELSE i";
-    let cases: [(&str, &str, &str, &[&str]); 4] = [
-        ("ContinueWide", wide, "x # 1", &["-maxSetSize", "4"]),
-        ("ContinueWideRaise", wide, raising, &["-maxSetSize", "4"]),
-        ("ContinueSameAction", same, "x # 1", &[]),
-        ("ContinueSameActionRaise", same, raising, &[]),
+    let cases: [(&str, &str, &[&str]); 2] = [
+        ("ContinueWide", wide, &["-maxSetSize", "4"]),
+        ("ContinueSameAction", same, &[]),
     ];
-    for (name, next, inv, flags) in cases {
-        write_spec(d, name, &module(name, next, inv), cfg);
+    for (name, next, flags) in cases {
+        write_spec(d, name, &module(name, next, "x # 1"), cfg);
         for b in crate::harness::active_backends(&CONTINUE) {
             let mut args = vec!["-continue"];
             args.extend_from_slice(flags);
@@ -401,16 +396,65 @@ fn continue_stops_where_tlc_fails_printing_a_trace() {
             assert!(!text.contains("State 2:"), "{name} on {b}: {text}");
         }
     }
-    // without -continue, TLC's error printing the trace to an invariant's own error ends the
-    // run before the replay that gives its exit (76 with 9 distinct): it exits 75 with 2
-    // generated and 2 distinct
-    for b in crate::harness::active_backends(&CONTINUE) {
-        let (code, text) = tlc(d, b, &["-maxSetSize", "4", "ContinueWideRaise"]);
-        assert_eq!(code, Some(1), "ContinueWideRaise on {b}: {text}");
-        assert!(
-            !text.contains("State 2:"),
-            "ContinueWideRaise on {b}: {text}"
+}
+
+/// The last step of an invariant's own error cannot be printed where its action raises on a
+/// later successor or passes `-maxSetSize`. TLC 2026.11.28 reports the printer's exception
+/// (`ModelChecker.printTraceAndStop` catches it) and still replays the step, which meets the
+/// same error building the action and takes its exit: a division by zero (255), a false Assert
+/// (14), and nine states past a limit of 4 (75), each with 2 generated and only `x = 0`
+/// printed. A pruned successor is not counted among the distinct states. `-continue` prints the
+/// trace again for each time it reports the error and ends the same way
+#[test]
+fn an_invariant_error_whose_trace_cannot_be_printed_exits_as_its_replay() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let d = dir.path();
+    let raises = "IF x = 1 THEN <<1>>[2] = 1 ELSE TRUE";
+    let asserts = "x # 1 \\/ Assert(FALSE, \"no\")";
+    let same = "x = 0 /\\ \\E i \\in 1..2 : x' = IF i = 2 THEN 1 \\div 0 ELSE i";
+    let late = "x < 2 /\\ \\E i \\in 1..2 : x' = IF i = 2 THEN Assert(FALSE, \"late\") ELSE x + i";
+    let wide = "x = 0 /\\ x' \\in 1..8";
+    let cases = [
+        ("PrinterSame", same, raises, false, 255),
+        ("PrinterSameAssert", same, asserts, false, 255),
+        ("PrinterSamePruned", same, raises, true, 255),
+        ("PrinterSamePrunedAssert", same, asserts, true, 255),
+        ("PrinterLate", late, raises, false, 14),
+        ("PrinterLateAssert", late, asserts, false, 14),
+        ("PrinterWide", wide, raises, false, 75),
+        ("PrinterWideAssert", wide, asserts, false, 75),
+        ("PrinterWidePruned", wide, raises, true, 75),
+    ];
+    for (name, next, inv, pruned, want) in cases {
+        write_spec(
+            d,
+            name,
+            &format!(
+                "---- MODULE {name} ----\nEXTENDS Integers, Sequences, TLC\nVARIABLE x\nInit == x = 0\nNext == {next}\nInv == {inv}\nKeep == x = 0\n====\n"
+            ),
+            &format!(
+                "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n{}",
+                if pruned { "CONSTRAINT Keep\n" } else { "" }
+            ),
         );
+        let distinct = if pruned { 1 } else { 2 };
+        for b in crate::harness::active_backends(&CONTINUE) {
+            for continues in [false, true] {
+                let mut args = vec!["-maxSetSize", "4"];
+                args.extend(continues.then_some("-continue"));
+                args.push(name);
+                let (code, text) = tlc(d, b, &args);
+                let at = format!("{name} {args:?} on {b}: {text}");
+                assert_eq!(code, Some(want), "{at}");
+                let totals = format!(
+                    "2 states generated, {distinct} distinct states found, 0 states left on queue."
+                );
+                assert!(text.contains(&totals), "{at}");
+                let traces = text.matches("State 1: <Initial predicate>").count();
+                assert!(traces == 1 || continues && traces > 1, "{at}");
+                assert!(!text.contains("State 2:"), "{at}");
+            }
+        }
     }
 }
 

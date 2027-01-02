@@ -252,3 +252,65 @@ fn a_write_through_one_hard_link_is_read_through_the_other() {
         assert_eq!(read(dir.path(), "link.json"), "[1]", "{b}");
     }
 }
+
+/// Startup runs a process whose command names the clock, and an invariant then fails: the
+/// ALIAS of that state runs nothing again, where the clock would name another command (exit
+/// 12, `n = 0`, one run)
+#[cfg(unix)]
+const TIMED: &str = r#"---- MODULE Rp ----
+EXTENDS Naturals, TLC, IOUtils
+VARIABLE x
+ASSUME IOExec(<<"sh", "-c", "echo run >> log.txt", ToString(JavaTime)>>).exitValue = 0
+Init == x = 0
+Next == x' = x
+Inv == x # 0
+Al == [n |-> x]
+====
+"#;
+
+#[cfg(unix)]
+#[test]
+fn an_after_check_evaluation_never_runs_a_startup_process_again() {
+    for b in BACKENDS {
+        let dir = workdir(
+            TIMED,
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nALIAS Al\n",
+            |_| {},
+        );
+        let (code, v) = check(dir.path(), b);
+        assert_eq!(code, Some(12), "{b}: {v}");
+        assert_eq!(v["violation"], json!({"property": "Inv"}), "{b}: {v}");
+        let trace = v["trace"].as_array().expect("a trace");
+        assert_eq!(trace.len(), 1, "{b}: {v}");
+        assert_eq!(trace[0]["vars"], json!({"n": 0}), "{b}: {v}");
+        assert_eq!(read(dir.path(), "log.txt"), "run\n", "{b}");
+    }
+}
+
+/// An ASSUME reads a file, the next replaces it and a third reads what was written: each read
+/// sees the file as it stands there, whichever engine searches after (exit 0)
+#[test]
+fn a_replayed_run_reads_what_the_first_run_read() {
+    let spec = r#"---- MODULE Rp ----
+EXTENDS Naturals, Json
+VARIABLE x
+ASSUME JsonDeserialize("d.json") = <<0>>
+ASSUME JsonSerialize("d.json", <<1>>)
+ASSUME JsonDeserialize("d.json") = <<1>>
+Init == x = 0
+Next == x' = x
+Inv == TRUE
+====
+"#;
+    for b in BACKENDS {
+        let dir = workdir(spec, "INIT Init\nNEXT Next\nINVARIANT Inv\n", |d| {
+            std::fs::write(d.join("d.json"), "[0]").expect("write d.json");
+        });
+        let (code, v) = check(dir.path(), b);
+        assert_eq!(code, Some(0), "{b}: {v}");
+        assert_eq!(v["stats"]["distinct"], 1, "{b}: {v}");
+        assert_eq!(v["stats"]["generated"], 2, "{b}: {v}");
+        let written = std::fs::read_to_string(dir.path().join("d.json")).expect("read d.json");
+        assert_eq!(written, "[1]", "{b}");
+    }
+}

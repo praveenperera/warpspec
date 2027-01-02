@@ -22,7 +22,7 @@ fn claim() -> ExitClaim {
         deadlock: true,
         liveness: false,
         seen_states: false,
-        search: Search::Bfs,
+        search: Search::Continue,
     };
     let state = |n: u64| vec![n, n % 7];
     let emission = |slot: u32, n: u64, admission| Emission {
@@ -56,7 +56,10 @@ fn claim() -> ExitClaim {
         state: state(0),
         admission: Admission::New,
     }];
-    let outcome = SearchExit::Bfs(BfsExit::Recorded(History { roots, rows }));
+    let outcome = SearchExit::Continue(ContinueExit::Finished {
+        violations: vec![],
+        counts: FinishedCounts::Recorded(History { roots, rows }),
+    });
     ExitClaim::new(request, outcome).unwrap()
 }
 
@@ -68,7 +71,9 @@ fn decoding_holds_a_bounded_number_of_bytes_for_each_state() {
     assert_eq!(decoded, claim);
     drop(decoded);
     let (tree, one_tree) = heap::peak(|| serde_json::from_slice::<Value>(&bytes).unwrap());
-    let rows = tree["outcome"]["data"]["data"]["rows"].as_array().unwrap();
+    let rows = tree["outcome"]["data"]["data"]["counts"]["data"]["rows"]
+        .as_array()
+        .unwrap();
     assert_eq!(rows.len() as u64, STATES);
     let per_state = |bytes: usize| bytes as u64 / STATES;
     println!(

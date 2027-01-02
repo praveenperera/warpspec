@@ -17,8 +17,8 @@ use crate::reach::{ActiveCode, Activity, ops_reaching_expr};
 /// What a definition does with functions over domains its text does not list
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Sharing {
-    /// Any function it builds is only applied to keys, so each use reads its text and startup
-    /// need not compute it
+    /// Any function it builds is only applied to keys, or only its own unread value holds it, so
+    /// each use reads its text and startup need not compute it
     Inline,
     /// It builds or reads a function another reader can see, so startup settles it in its place
     SharedLazy,
@@ -28,17 +28,30 @@ pub(crate) enum Sharing {
 pub(super) struct SharingPlan(Vec<Sharing>);
 
 impl SharingPlan {
-    pub(super) fn of(active: &ActiveCode<'_>) -> Self {
+    /// The plan of the code that runs, where startup computes the definitions `shows` picks in
+    /// their place for what else they do
+    pub(super) fn of(active: &ActiveCode<'_>, shows: impl Fn(OpId) -> bool) -> Self {
         let ops = active.ops();
         let builders = Builders::of(ops, &FunctionUse::of(active));
-        let shared = ops_reaching_expr(ops, |e| builders.shares(e, ops));
+        let built = ops_reaching_expr(ops, |e| builders.shares(e, ops));
+        let read = active.read(shows);
+        // the one object TLC keeps for a definition without parameters. A definition with some
+        // builds its function anew for each call
+        let kept: Vec<bool> = (ops.iter().zip(built.iter().zip(&read)))
+            .map(|(op, (built, read))| *built && *read && op.params.is_empty())
+            .collect();
+        let reads_kept = ops_reaching_expr(
+            ops,
+            |e| matches!(e.kind, ExprKind::Call(id, _) | ExprKind::OpRef(id) if kept[id.index()]),
+        );
         Self(
-            shared
-                .into_iter()
-                .map(|shared| match shared {
-                    true => Sharing::SharedLazy,
-                    false => Sharing::Inline,
-                })
+            (built.iter().zip(read).zip(reads_kept))
+                .map(
+                    |((built, read), reads_kept)| match (built, read || reads_kept) {
+                        (true, true) => Sharing::SharedLazy,
+                        (true, false) | (false, _) => Sharing::Inline,
+                    },
+                )
                 .collect(),
         )
     }

@@ -6,6 +6,7 @@ mod diagnostics;
 mod draft;
 mod dump;
 mod fallback;
+mod hint;
 mod model;
 pub(crate) use dfid::Dfid;
 pub(crate) use dump::Staged;
@@ -14,6 +15,8 @@ pub(crate) use fallback::{
     CompiledCompareSide, Decline, Fallback, FallbackKind, Route, Tier0CompareOutcome,
     Tier0CompareSide,
 };
+pub(crate) use hint::Hint;
+mod ran;
 mod render;
 mod simulate;
 mod stop;
@@ -22,7 +25,9 @@ pub(crate) mod transcript;
 use crate::dispatch::{CheckEffects, Path};
 
 use crate::progress::{self, Deepening, Human, Reporter};
+use crate::request::settings::{GraphBudget, Note};
 use crate::request::{Backend, Cpu, Mode, Request};
+use crate::runner::storage::Storage;
 pub(crate) use answer::Answer;
 use answer::ResolveStop;
 use diagnostics::Diagnostics;
@@ -40,8 +45,10 @@ use warpspec_abi::{
     finalization::CheckKind,
     wire::{CheckpointReport, LivenessStats, VisitedIndex},
 };
-use warpspec_gen::pipeline::CompiledPackage;
-use warpspec_interp::{LiveEffects, PostconditionHeld, ReadyRun, Stop};
+use warpspec_gen::pipeline::{CompiledPackage, DeclineReason};
+use warpspec_interp::{
+    IntegerPolicy, LiveEffects, PostconditionHeld, ReadyRun, Stats, Stop, Verdict,
+};
 
 /// What the compiled search that gave an answer used, which only a report of that answer shows
 #[derive(Default)]
@@ -53,11 +60,18 @@ pub(crate) struct SearchEvidence {
     pub(crate) checkpoint: Option<CheckpointReport>,
 }
 
+/// A search that saved a checkpoint and ended there, to be resumed
+pub(crate) struct Paused {
+    pub(crate) saved: CheckpointReport,
+    /// What it had counted when it saved the checkpoint, the runs it resumed included
+    pub(crate) totals: Stats,
+}
+
 /// What a check came to. Only an answer carries what its search found, and only
 /// [`Output::settle`] publishes one
 pub(crate) enum Completion {
     /// The search was saved here before it ended
-    Paused(CheckpointReport),
+    Paused(Box<Paused>),
     RunnerFault(String),
     /// The rustc runner cannot be compiled for want of cargo
     NoCargo,
@@ -116,11 +130,40 @@ pub(crate) enum CompileDeadline {
     Retry,
 }
 
+/// How a check goes through the states
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SearchMode {
+    Exhaustive,
+    Dfid,
+    Simulate,
+}
+
+impl SearchMode {
+    /// A JSON report's `mode`
+    fn name(self) -> &'static str {
+        match self {
+            Self::Exhaustive => "exhaustive",
+            Self::Dfid => "dfid",
+            Self::Simulate => "simulate",
+        }
+    }
+
+    /// What a text report says the check was doing
+    fn verb(self) -> &'static str {
+        match self {
+            Self::Exhaustive | Self::Dfid => "checking",
+            Self::Simulate => "simulating",
+        }
+    }
+}
+
 struct Invocation {
     spec: String,
     cfg: String,
-    mode: &'static str,
+    mode: SearchMode,
     workers: u32,
+    /// Whether `--frontier` sized the buffers of a GPU search
+    frontier: bool,
     requested: String,
     started: Instant,
 }
@@ -176,13 +219,16 @@ pub(crate) struct Output {
     /// The cache entry the compiled code came from, none when the check compiled nothing or
     /// cached nothing
     cache: Option<crate::cache::CodeUse>,
+    /// Where the check may keep what it compiles
+    keeping: crate::cache::health::Keeping,
     request: Option<Invocation>,
     usage_mode: Option<&'static str>,
     json: bool,
     pub(crate) dfid: Option<Dfid>,
     /// The levels a depth-first search started, once its live reports ended
     deepened: Vec<Deepening>,
-    pub(crate) hint: Option<&'static str>,
+    /// What the user can change where the check stops
+    pub(crate) hint: Option<Hint>,
     /// The state dump the search writes beside its destination
     state_dump: Option<Staged>,
     /// Held from the first file the check writes for its own output until its report is done,
@@ -194,6 +240,13 @@ pub(crate) struct Output {
     no_trace: bool,
     continued: Option<warpspec_abi::check_order::ContinueExitPolicy>,
     trace_limit: Option<u64>,
+    progress_interval: Option<Duration>,
+    /// What the check says about the settings it read
+    settings: Vec<Note>,
+    /// The budget the options give a temporal check's state graph, which only a compiled
+    /// search keeps
+    pub(crate) graph_budget: Option<GraphBudget>,
+    integers: IntegerPolicy,
 }
 
 /// How far a check got, which says who a refusal comes from
@@ -422,6 +475,7 @@ impl Output {
             None if self.json || self.quiet => return,
             None => Human::for_stderr(),
         };
+        let cadence = cadence.or_every(self.progress_interval);
         self.progress = Some(Reporter::start(render, cadence));
     }
 
@@ -432,6 +486,7 @@ impl Output {
             return;
         }
         let (render, cadence) = Human::for_stderr();
+        let cadence = cadence.or_every(self.progress_interval);
         self.progress = Some(Reporter::start(render, cadence));
     }
 
@@ -440,12 +495,28 @@ impl Output {
         self.progress.take();
     }
 
+    fn hint(&self) -> Option<String> {
+        self.hint.as_ref().map(|hint| hint.to_string())
+    }
+
     pub(crate) fn record_fallback(&mut self, kind: FallbackKind) {
         self.compile_stop = Some(CompileStop::Cause(kind));
     }
 
-    pub(crate) fn capacity_stop(&mut self, limit: warpspec_abi::CapacityKind) -> Stop {
+    /// Records why the compiler declined the spec, and what would let its model compile
+    pub(crate) fn record_decline(&mut self, reason: &DeclineReason) {
+        self.record_fallback(reason.into());
+        self.hint = Hint::of_decline(reason);
+    }
+
+    /// The stop of a CPU search that filled `limit` of `storage`
+    pub(crate) fn capacity_stop(
+        &mut self,
+        limit: warpspec_abi::CapacityKind,
+        storage: &Storage,
+    ) -> Stop {
         self.compile_stop = Some(CompileStop::Capacity(limit));
+        self.hint = Hint::of_capacity(limit, storage);
         Stop::Limit(format!("search capacity exhausted: {}", limit.as_wire()))
     }
 
@@ -478,7 +549,7 @@ impl Output {
     /// already started
     pub(crate) fn spent_building(&mut self, build: Duration) {
         if let Some(model) = &mut self.model {
-            model.build = build;
+            model.build += build;
         }
         if let Some(started) = &mut self.path {
             started.at += build;
@@ -490,18 +561,76 @@ impl Output {
         self.progress.as_ref().map(Reporter::first)
     }
 
+    /// Names on stderr each setting the check ignores, which `--json` reports among its notes
+    /// and `--quiet` leaves out
+    pub(crate) fn show_settings(&self) {
+        if self.notes_on_stderr() {
+            for note in &self.settings {
+                eprintln!("note: {note}");
+            }
+        }
+    }
+
+    fn notes_on_stderr(&self) -> bool {
+        // `warpspec tlc` keeps stdout for TLC's messages and is quiet about its own
+        !self.json && (!self.quiet || self.tlc.is_some())
+    }
+
+    /// The budget of a temporal check's state graph, where the interpreter searched without it
+    fn unspilled(&self) -> Option<Note> {
+        let started = self.path.as_ref()?;
+        let interpreted = match started.path {
+            Path::Interpreter | Path::Fallback(_) => true,
+            Path::Compiled(_) | Path::Device(..) | Path::InitialStates(_) => false,
+        };
+        self.graph_budget
+            .filter(|_| interpreted)
+            .map(Note::GraphInMemory)
+    }
+
     /// Ends the live reports, so nothing they show comes after the answer begins
     fn end_progress(&mut self) {
-        let note = (!self.json && !self.quiet && self.tlc.is_none())
-            .then(|| self.decline.as_ref().filter(|d| d.is_fallback()))
+        let declined = (!self.json && !self.quiet && self.tlc.is_none())
+            .then(|| self.decline.as_ref().filter(|d| d.went_to_cpu()))
             .flatten()
             .map(|d| d.note());
-        match (self.progress.take(), note) {
-            (Some(reporter), Some(note)) => reporter.note(note),
-            (None, Some(note)) => eprintln!("{note}"),
-            (_, None) => {}
+        let unspilled = self.unspilled().filter(|_| self.notes_on_stderr());
+        let reporter = self.progress.take();
+        for note in declined
+            .into_iter()
+            .chain(unspilled.map(|note| format!("note: {note}")))
+        {
+            match &reporter {
+                Some(reporter) if self.tlc.is_none() => reporter.note(note),
+                Some(_) | None => eprintln!("{note}"),
+            }
         }
+        drop(reporter);
+        self.warn_of_cache();
         self.deepened = progress::take_deepened();
+    }
+
+    /// Records where the check may keep what it compiles
+    pub(crate) fn keep_in(&mut self, keeping: crate::cache::health::Keeping) {
+        self.keeping = keeping;
+    }
+
+    /// Warns on stderr, once, that the check could not use the cache it was given. Only code
+    /// that came from the cache shows that it could. The answer does not depend on the cache,
+    /// so nothing else changes, not even where stderr takes no more text. `tlc` has no option
+    /// for fewer notes, and its messages go to stdout
+    fn warn_of_cache(&mut self) {
+        let keeping = std::mem::take(&mut self.keeping);
+        let silent = self.json || (self.quiet && self.tlc.is_none());
+        if silent || self.cache.as_ref().is_some_and(|code| code.hit) {
+            return;
+        }
+        if let Some(why) = keeping.problem() {
+            let _ = std::io::Write::write_fmt(
+                &mut std::io::stderr(),
+                format_args!("warning: the cache cannot be used: {why}\n"),
+            );
+        }
     }
 
     /// Records the cache entry the compiled code came from, once its runner has exited
@@ -526,9 +655,9 @@ impl Output {
             crate::request::Output::Text { quiet } => (false, quiet),
         };
         let mode = match r.mode {
-            Mode::Bfs | Mode::Continue => "exhaustive",
-            Mode::Dfid(_) => "dfid",
-            Mode::Walk(_) => "simulate",
+            Mode::Bfs | Mode::Continue => SearchMode::Exhaustive,
+            Mode::Dfid(_) => SearchMode::Dfid,
+            Mode::Walk(_) => SearchMode::Simulate,
         };
         let cpu_name = |cpu| match cpu {
             Cpu::Auto => "auto",
@@ -555,11 +684,13 @@ impl Output {
             comparison: None,
             compile_deadline: None,
             cache: None,
+            keeping: crate::cache::health::Keeping::Nothing,
             request: Some(Invocation {
                 spec: r.spec.display().to_string(),
                 cfg: r.cfg.display().to_string(),
                 mode,
                 workers: r.options.workers.max(1),
+                frontier: r.features.frontier.is_some(),
                 requested,
                 started: Instant::now(),
             }),
@@ -575,6 +706,10 @@ impl Output {
             no_trace: r.effects.no_trace,
             continued: matches!(r.mode, Mode::Continue).then_some(r.options.continue_policy),
             trace_limit: r.features.trace_limit,
+            progress_interval: r.settings.progress_interval,
+            settings: r.settings.notes.clone(),
+            graph_budget: None,
+            integers: r.options.integers,
         }
     }
 
@@ -594,14 +729,7 @@ impl Output {
         self.report_size_limit();
         let state_dump = self.state_dump.take();
         match run {
-            Ok(Completion::Paused(saved)) => {
-                if self.json {
-                    println!("{}", draft::paused(&self, &saved, 3, &startup));
-                } else {
-                    println!("Search paused. Checkpoint saved in {}", saved.dir.as_str());
-                }
-                ExitCode::from(3)
-            }
+            Ok(Completion::Paused(paused)) => self.renderer().paused(&paused, &startup),
             Ok(Completion::RunnerFault(message)) => stop::fault(&self, message, &startup),
             Ok(Completion::NoCargo) => stop::no_cargo(&self, &startup),
             Ok(Completion::Answer(answer, evidence)) => {
@@ -653,8 +781,8 @@ impl Output {
             Err(ResolveStop::Verdict(why)) => {
                 return stop::show(self, &Stop::Unsupported(why), startup);
             }
-            Err(ResolveStop::Checks(why)) => {
-                return stop::checks(self, why, answer.final_checks(), startup);
+            Err(ResolveStop::Checks { why, hint }) => {
+                return stop::checks(self, why, hint, answer.final_checks(), startup);
             }
         };
         let transcript = match OrderedTranscript::of(&resolved) {
@@ -709,6 +837,18 @@ impl Completion {
     }
     pub(crate) fn settled(report: warpspec_interp::StartupReport) -> Self {
         Self::Answer(Answer::Settled(Box::new(report)), Box::default())
+    }
+    /// Whether this is the answer that the model passes
+    pub(crate) fn passed(&self) -> bool {
+        match self {
+            Self::Answer(answer, _) => *answer.verdict() == Verdict::Passed,
+            Self::Paused(_)
+            | Self::RunnerFault(_)
+            | Self::NoCargo
+            | Self::Overflow(_)
+            | Self::RunnerEncoding { .. }
+            | Self::Declined(_) => false,
+        }
     }
     /// The stop of a check whose only engine is the compiler, which declined it for `why`
     pub(crate) fn declined(why: String) -> Self {

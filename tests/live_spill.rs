@@ -202,7 +202,8 @@ fn forced_spills_match_the_pass_in_memory() {
 
 /// A state the spilled map moved to a run is still known, so the cycle back to x = 0 closes on
 /// the state the search found first. No compiled search reads a level, which an invariant that
-/// held only on a new state would need, so that check stops with no answer
+/// held only on a new state would need, so a named one stops with no answer. The automatic
+/// choice answers with the interpreter and says that the budget had no effect
 #[test]
 fn an_ordered_search_knows_states_in_spilled_runs() {
     let dir = fresh_dir("ordered");
@@ -234,11 +235,33 @@ fn an_ordered_search_knows_states_in_spilled_runs() {
             "{backend}: {v}"
         );
     }
+    let (spec, cfg) = (
+        "specs/regress/LiveRuntimeReturn.tla",
+        "specs/regress/LiveRuntimeReturn.cfg",
+    );
+    let spill = ["--spill", d, "--spill-ram", "0"];
+    let out = check(spec, cfg, &spill);
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(0), "{v}");
+    assert_eq!(counts(&v), (101, 102, 101), "{v}");
+    assert_eq!(v["cpu_backend"], "interp", "{v}");
+    let noted = |v: &Value| {
+        let notes = v["notes"].as_array().expect("notes").iter();
+        let about = |n: &&Value| n.as_str().is_some_and(|n| n.starts_with("--spill had no"));
+        notes.filter(about).count()
+    };
+    assert_eq!(noted(&v), 1, "{v}");
+    let out = check(
+        spec,
+        cfg,
+        &[&spill[..], &["--cpu-backend", "interp"]].concat(),
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", json(&out));
     assert_eq!(left_in(&dir), Vec::<String>::new());
 }
 
 #[test]
-fn a_spilled_lasso_without_its_trace_and_under_a_budget() {
+fn a_spilled_lasso_without_its_trace_and_in_tlcs_output() {
     let dir = fresh_dir("no-trace");
     let d = dir.to_str().expect("utf-8 path");
     let (spec, cfg) = ("specs/regress/LiveLoop.tla", "specs/regress/LiveLoop.cfg");
@@ -281,26 +304,55 @@ fn a_spilled_lasso_without_its_trace_and_under_a_budget() {
     }
     assert_eq!(left_in(&cache.join("v1/spill")), Vec::<String>::new());
 
-    // the interpreter writes TLC's messages about a temporal check, and its graph cannot spill
-    let framed = budget(
-        &[
-            "tlc",
-            "-config",
-            "CounterLiveness.cfg",
-            "tests/specs/tlc/Counter",
-        ],
-        "0",
+    // `warpspec tlc` has no spill flags, and the interpreter writes its messages about a
+    // temporal check. Its graph stays in memory, so the budget changes a note on stderr alone
+    let args = [
+        "tlc",
+        "-config",
+        "CounterLiveness.cfg",
+        "tests/specs/tlc/Counter",
+    ];
+    // TLC's messages from the violation through the counts, which carry no timings
+    let verdict = |o: &Output| -> Vec<String> {
+        stdout(o)
+            .lines()
+            .skip_while(|l| !l.contains("Temporal property"))
+            .take_while(|l| !l.contains("distinct states found"))
+            .map(str::to_owned)
+            .collect()
+    };
+    let unused = "WARPSPEC_LIVE_SPILL_RAM had no effect: the interpreter searched";
+    let stderr = |o: &Output| String::from_utf8_lossy(&o.stderr).into_owned();
+    // a blank value is no budget
+    let (mem, spilled) = (budget(&args, ""), budget(&args, "0"));
+    assert_eq!(mem.status.code(), Some(13));
+    assert!(!stderr(&mem).contains(unused), "{}", stderr(&mem));
+    assert_eq!(spilled.status.code(), Some(13));
+    assert!(stderr(&spilled).contains(unused), "{}", stderr(&spilled));
+    assert!(!stdout(&spilled).contains(unused), "{}", stdout(&spilled));
+    let v = verdict(&spilled);
+    assert!(
+        v.first()
+            .is_some_and(|l| l.contains("Temporal property ReachesFive was violated")),
+        "{}",
+        stdout(&spilled)
     );
-    assert_eq!(framed.status.code(), Some(1));
-    let all = format!(
-        "{}{}",
-        stdout(&framed),
-        String::from_utf8_lossy(&framed.stderr)
+    assert!(v.iter().any(|l| l.contains("Stuttering")), "{v:?}");
+    assert!(
+        stdout(&spilled).contains("4 states generated, 3 distinct states found"),
+        "{}",
+        stdout(&spilled)
     );
-    assert!(all.contains("WARPSPEC_LIVE_SPILL_RAM requires"), "{all}");
+    assert_eq!(v, verdict(&mem));
+    assert_eq!(left_in(&cache.join("v1/spill")), Vec::<String>::new());
+    let bad = budget(&args, "lots");
+    assert_eq!(bad.status.code(), Some(1));
+    let all = format!("{}{}", stdout(&bad), stderr(&bad));
+    assert!(all.contains("WARPSPEC_LIVE_SPILL_RAM"), "{all}");
     assert!(!all.contains("distinct states found"), "{all}");
 
     // a value that is no byte count stops the run rather than pass for no budget
+    let args = ["check", spec, cfg, "--cpu", "--json", "--no-trace"];
     let bad = budget(&args, "lots");
     assert_ne!(bad.status.code(), Some(13));
     let all = format!("{}{}", stdout(&bad), String::from_utf8_lossy(&bad.stderr));

@@ -2,13 +2,14 @@
 use super::{
     Output, TraceDisplay,
     answer::{AnswerKind, VerdictOutcome},
+    render::json::next_kind,
     totals::Search,
 };
 use serde_json::{Value, json};
 use warpspec_abi::check_order::{
     CheckMode, ContinueExitPolicy, ReportRank, later_invariant_error_exit, replay_exit,
 };
-use warpspec_interp::{ContinueFailure, ContinueKind as K, ContinueRaise};
+use warpspec_interp::{ContinueFailure, ContinueKind as K, ContinueRaise, Replay};
 
 fn rank(f: &ContinueFailure) -> ReportRank {
     match f.kind {
@@ -50,7 +51,12 @@ pub(super) fn outcome(items: &[ContinueFailure], policy: ContinueExitPolicy) -> 
                 ContinueRaise::Kept { own, replay } => {
                     later_invariant_error_exit(CheckMode::Continue, Some(own), replay)
                 }
-                ContinueRaise::Pruned(raised) => replay_exit(raised),
+                ContinueRaise::Pruned { own, replay } => match replay {
+                    Replay::Raised { kind, .. } => kind.and_then(replay_exit),
+                    Replay::Deadlock | Replay::Quiet | Replay::Skipped | Replay::Violated(_) => {
+                        replay_exit(own)
+                    }
+                },
             },
             format!("Evaluating invariant {name} failed: {message}"),
         ),
@@ -69,26 +75,11 @@ pub(super) fn outcome(items: &[ContinueFailure], policy: ContinueExitPolicy) -> 
 }
 
 fn fields(f: &ContinueFailure) -> (&'static str, Option<&str>) {
-    use warpspec_interp::NextCause;
     match &f.kind {
         K::Invariant(name) => ("invariant", Some(name)),
         K::InvariantError { name, .. } => ("evaluation", Some(name)),
         K::InitError { .. } | K::InitIncomplete { .. } => ("init_evaluation", None),
-        K::NextError { action, cause, .. } => (
-            match cause {
-                NextCause::Assert | NextCause::ConstraintAssert(_) => "assert",
-                NextCause::Composed => "composed_evaluation",
-                NextCause::Incomplete => "incomplete_successor",
-                NextCause::Eval
-                | NextCause::Module
-                | NextCause::Overflow
-                | NextCause::ConstraintNotBoolean(_)
-                | NextCause::ConstraintEval(_)
-                | NextCause::ConstraintModule(_)
-                | NextCause::ConstraintOverflow(_) => "next_evaluation",
-            },
-            action.as_deref(),
-        ),
+        K::NextError { action, cause, .. } => (next_kind(*cause), action.as_deref()),
         K::Deadlock => ("deadlock", None),
     }
 }

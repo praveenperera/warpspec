@@ -7,6 +7,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use warpspec_abi::wire::claim::UnkeyedInit;
 use warpspec_abi::{FaultCause, FaultKind, InitEffect, TrapReason};
 use warpspec_gen::pipeline::core_ir::{InitAction, verify_core};
 use warpspec_gen::pipeline::lower::init::{
@@ -201,13 +202,16 @@ fn a_check_of_no_variables_is_not_an_init_that_generates_no_state() {
             decline(init),
             "the specification states no initial predicate"
         );
-        let init = evidence(&EMPTY_INIT, target);
+    }
+    let pkg = package(&EMPTY_INIT, CompileTarget::Cpu(EffectGrant::Denied)).unwrap();
+    assert_eq!(meta(&pkg).init_emission(), Ok(InitEmission::Empty));
+    assert_eq!(fingerprints(&pkg), [0u64; 0]);
+    for c in [
+        evidence(&EMPTY_INIT, CompileTarget::Gpu).map(drop),
+        package(&EMPTY_INIT, CompileTarget::Gpu).map(drop),
+    ] {
         assert_eq!(
-            decline(init),
-            "no state the search generates gives variable x a value"
-        );
-        assert_eq!(
-            decline(package(&EMPTY_INIT, target)),
+            decline(c),
             "no state the search generates gives variable x a value"
         );
     }
@@ -634,19 +638,16 @@ fn pruned_initial_states_keep_their_places_between_kept_ones() {
         let lowered = &pkg.lir().unwrap().meta;
         assert_eq!(lowered.init_at, [1, 3, 2]);
         assert_eq!(lowered.init_pruned, [1]);
-        if !target.is_gpu() {
-            use warpspec_abi::wire::claim::UnkeyedInit;
-            assert_eq!(
-                lowered.unkeyed_init,
-                init.pruned
-                    .iter()
-                    .map(|p| UnkeyedInit::Pruned {
-                        at: p.at,
-                        state: p.words.clone().unwrap()
-                    })
-                    .collect::<Vec<_>>()
-            );
-        }
+        assert_eq!(
+            lowered.unkeyed_init,
+            init.pruned
+                .iter()
+                .map(|p| UnkeyedInit::Pruned {
+                    at: p.at,
+                    state: p.words.clone().unwrap()
+                })
+                .collect::<Vec<_>>()
+        );
         assert_eq!(m.init_generated, 5);
         assert_eq!(
             m.init_evidence().unwrap().items().collect::<Vec<_>>(),
@@ -683,6 +684,32 @@ fn pruned_initial_states_keep_their_places_between_kept_ones() {
         assert_eq!(pkg.lir().unwrap().meta.init_at, [1, 3]);
         assert_eq!(m.init_emission(), Ok(InitEmission::of(5)));
         assert_eq!(m.first_init_failure(&[0, 0], &fingerprints(&pkg)), Ok(None));
+    }
+}
+
+/// A state of one word is its own key in a dense bitmap on every target, which the run's
+/// `--no-dense-bitmap` may turn off
+#[test]
+fn a_one_word_state_is_a_dense_key_on_every_target() {
+    let body = r"VARIABLES x, y
+Init == x = 0 /\ y = 0
+Next == \/ x < 255 /\ x' = x + 1 /\ y' = y
+        \/ y < 255 /\ y' = y + 1 /\ x' = x
+V == x";
+    for (cfg, bits) in [
+        ("INIT Init\nNEXT Next", 16),
+        ("INIT Init\nNEXT Next\nVIEW V", 0),
+    ] {
+        let case = Case {
+            name: "Dense",
+            body,
+            cfg,
+        };
+        for target in TARGETS {
+            let pkg = package(&case, target).unwrap();
+            let meta = &pkg.lir().unwrap().meta;
+            assert_eq!(meta.dense_key_bits, bits, "{cfg} on {target:?}");
+        }
     }
 }
 

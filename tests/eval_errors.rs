@@ -335,9 +335,9 @@ fn an_error_a_constraint_may_raise_is_tier_0s() {
     }
 }
 
-/// OpenIntLimit's `y` passes the 5 bits an open integer has, with and without
-/// `--no-auto-widen`, before TLC's violation in the 51st state. EncodingOverflow's `x` reaches
-/// 40, which its guard proves, so every engine holds it
+/// OpenIntLimit's `y` passes the 5 bits an open integer has under `--no-auto-widen` before
+/// TLC's violation in the 51st state. EncodingOverflow's `x` reaches 40, which its guard
+/// proves, so every engine holds it
 #[test]
 fn an_encoding_overflow_stops_only_a_forced_compiled_check() {
     let check = |spec: &str, backend: &str, tier0: &str, flags: &[&str]| {
@@ -350,47 +350,14 @@ fn an_encoding_overflow_stops_only_a_forced_compiled_check() {
         let v = json(&out);
         (out, v)
     };
-<<<<<<< 8a7564f476a9cb68fcb3bd866ccadc7956451f6e
-    for backend in crate::harness::active_backends(&["jit", "rustc"]) {
-        let (out, v) = check(backend, "off");
-        assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
-        assert_eq!(v["result"], "stopped", "{backend}: {v}");
-        assert_eq!(v["error"]["kind"], "encoding_overflow", "{backend}: {v}");
-        assert_eq!(
-            v["error"]["cause"],
-            serde_json::json!({"kind": "int", "at": "x", "detail": "needs 6 integer bits, has 5"}),
-            "{backend}: {v}"
-        );
-        assert_eq!(v["stats"], Value::Null, "{backend}: {v}");
-        assert_eq!(v["trace"], Value::Null, "{backend}: {v}");
-    }
-    for backend in ["interp", "auto"] {
-        let (out, v) = check(backend, "off");
-        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
-        assert_eq!(v["result"], "ok", "{backend}: {v}");
-        assert_eq!(harness::counts(&v), (41, 41, 41), "{backend}: {v}");
-||||||| 7e32ce302
-    for backend in ["jit", "rustc"] {
-        let (out, v) = check(backend, "off");
-        assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
-        assert_eq!(v["result"], "stopped", "{backend}: {v}");
-        assert_eq!(v["error"]["kind"], "encoding_overflow", "{backend}: {v}");
-        assert_eq!(
-            v["error"]["cause"],
-            serde_json::json!({"kind": "int", "at": "x", "detail": "needs 6 integer bits, has 5"}),
-            "{backend}: {v}"
-        );
-        assert_eq!(v["stats"], Value::Null, "{backend}: {v}");
-        assert_eq!(v["trace"], Value::Null, "{backend}: {v}");
-    }
-    for backend in ["interp", "auto"] {
-        let (out, v) = check(backend, "off");
-        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
-        assert_eq!(v["result"], "ok", "{backend}: {v}");
-        assert_eq!(harness::counts(&v), (41, 41, 41), "{backend}: {v}");
-=======
     for flags in [&[][..], &["--no-auto-widen"]] {
-        for backend in ["jit", "rustc"] {
+        // without the flag a forced compiled check can search again with more room
+        let fixed: &[_] = if flags.is_empty() {
+            &[]
+        } else {
+            &["jit", "rustc"]
+        };
+        for backend in crate::harness::active_backends(fixed) {
             let (out, v) = check("OpenIntLimit", backend, "off", flags);
             assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
             assert_eq!(v["result"], "stopped", "{backend}: {v}");
@@ -405,13 +372,12 @@ fn an_encoding_overflow_stops_only_a_forced_compiled_check() {
             assert_eq!(v["violation"]["property"], "Inv", "{backend}: {v}");
             assert_eq!(harness::counts(&v), (51, 51, 51), "{backend}: {v}");
         }
-        for backend in ["jit", "rustc", "interp", "auto"] {
+        for backend in crate::harness::active_backends(&["jit", "rustc", "interp", "auto"]) {
             let (out, v) = check("EncodingOverflow", backend, "off", flags);
             assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
             assert_eq!(v["result"], "ok", "{backend}: {v}");
             assert_eq!(harness::counts(&v), (41, 41, 41), "{backend}: {v}");
         }
->>>>>>> 91f62232cf46e4e0d27d8b655573aaa8b28a7d88
     }
 }
 

@@ -9,6 +9,7 @@ use crate::error::{Fault, R};
 use crate::eval::Machine;
 use crate::eval::context::Ctx;
 use crate::eval::env::{Binding, Env, Frame, lookup};
+use crate::eval::function::long_key_refusal;
 use crate::eval::memo::Memo;
 use crate::eval::op_cache::Fold;
 use crate::value::{self, Value};
@@ -29,6 +30,19 @@ impl EntryState {
         match self {
             Self::Use => cx,
             Self::Startup => &Ctx::CONSTANT,
+        }
+    }
+
+    /// Refuses a key longer than the `binds` of a recursive function startup kept. Every use
+    /// shares that function, and startup's domain alone does not tell whether one converted it
+    pub(super) fn tests_key_width(self, binds: &[Bind], key: &Value) -> R<()> {
+        match (self, key) {
+            (Self::Startup, Value::Seq(parts, _))
+                if binds.len() > 1 && parts.len() > binds.len() =>
+            {
+                Err(long_key_refusal(binds.len(), parts.len()))
+            }
+            (Self::Startup | Self::Use, _) => Ok(()),
         }
     }
 }
@@ -226,7 +240,9 @@ impl<'p> Machine<'p> {
             },
             None => self.recursive_function(owner_id, binds, cx)?,
         };
-        let key = self.check_function_key(self.eval(arg, env, cx)?, binds, &sets)?;
+        let key = self.eval(arg, env, cx)?;
+        state.tests_key_width(binds, &key)?;
+        let key = self.check_function_key(key, binds, &sets)?;
         let (body, env) = function_entry(&op.body, None, Vec::new(), key, None)?;
         Ok(RecursiveEntry { body, env, state })
     }
@@ -264,13 +280,6 @@ impl<'p> Machine<'p> {
             return Ok(arg);
         }
         let parts = self.to_tuple(&arg)?.ok_or_else(pattern)?;
-        if parts.len() > binds.len() {
-            return Err(Fault::unsupported(format!(
-                "applying a function of {} bounds at a tuple of length {}",
-                binds.len(),
-                parts.len()
-            )));
-        }
         for (index, (bind, set)) in binds.iter().zip(sets).enumerate() {
             let Some(part) = parts.get(index) else {
                 return Err(self.evaluator_fault(format!(

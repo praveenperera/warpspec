@@ -1,6 +1,20 @@
 use serde_json::Value;
-use std::{fs, process::Command};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+    time::{Duration, SystemTime},
+};
 use warpspec_cranelift::wscode::Artifact;
+
+/// Flips every byte of a file the cache wrote past the 8 that say it did. Without those it would
+/// be somebody else's, which no check replaces
+fn damage(path: &std::path::Path) {
+    let mut bytes = fs::read(path).unwrap();
+    assert!(bytes.len() > 8);
+    bytes[8..].iter_mut().for_each(|byte| *byte = !*byte);
+    fs::write(path, bytes).unwrap();
+}
 
 #[test]
 fn rebuilds_corruption_and_keys_imports_flags_and_checks() {
@@ -40,7 +54,7 @@ fn rebuilds_corruption_and_keys_imports_flags_and_checks() {
     let files = entries();
     assert_eq!(files.len(), 1);
     let good = fs::read(&files[0]).unwrap();
-    fs::write(&files[0], "damaged").unwrap();
+    damage(&files[0]);
     assert_eq!(check(&[]).0, Some(0));
     assert_eq!(fs::read(&files[0]).unwrap(), good);
     assert_eq!(entries(), files);
@@ -168,13 +182,14 @@ fn failed_rustc_builds_keep_a_managed_target_at_most_and_no_model_entry() {
     let failed = run(&["check", "M.tla", "--cpu-backend", "rustc"]);
     assert_eq!(failed["error"]["kind"], "build", "{failed}");
     let status = run(&["cache", "status"]);
-    let entries = status["entries"].as_array().unwrap();
+    let entries = status["entry_list"].as_array().unwrap().iter();
+    let entries: Vec<_> = entries.filter(|entry| entry["area"] != "locks").collect();
     assert_eq!(entries.len(), 1, "{status}");
-    assert_eq!(entries[0]["area"], "target", "{status}");
+    assert_eq!(entries[0]["area"], "build", "{status}");
     assert_eq!(entries[0]["old"], false, "{status}");
     assert!(!root.join("selected/v1/models").exists());
-    assert_eq!(run(&["cache", "clean", "--models"])["removed_entries"], 0);
-    assert_eq!(run(&["cache", "clean", "--target"])["removed_entries"], 1);
+    assert_eq!(run(&["cache", "clean", "--models"])["removed_count"], 0);
+    assert_eq!(run(&["cache", "clean", "--target"])["removed_count"], 1);
     assert_eq!(run(&["cache", "status"])["total_bytes"], 0);
 }
 
@@ -437,7 +452,7 @@ Small == x < 4
     let key = warm["cache"]["key"].as_str().unwrap();
     let meta_path = cache.join(format!("v1/meta/{key}.wsmeta"));
     assert!(meta_path.is_file());
-    fs::write(&meta_path, b"corrupt wsmeta bytes").unwrap();
+    damage(&meta_path);
     let (code_recover, recover) = run(&[]);
     assert_eq!(code_recover, Some(12), "{recover}");
     assert_eq!(recover["trace"], cold["trace"], "{recover}");
@@ -887,7 +902,7 @@ Next == A \\/ B
 
     // Corrupting .wswarm falls through cleanly and still answers accurately
     for path in warm_files() {
-        fs::write(&path, b"corrupt-warm-entry").unwrap();
+        damage(&path);
     }
     let (c3, r3) = run(&["--threads", "1"]);
     assert_eq!(c3, Some(0), "{r3}");
@@ -1583,4 +1598,194 @@ Next == \\/ (x.tag = \"num\" /\\ x' = [tag |-> \"seq\", v |-> <<1, 2>>])
         upgraded_again.model.has_traced(),
         "warm fallthrough must re-persist lazy trace walks into .wscode"
     );
+}
+
+const DAY: Duration = Duration::from_secs(86_400);
+
+fn jit_check(tla: &Path, cache: &Path, code_limit: Option<&str>) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+    command
+        .args(["check", "--cpu", "--cpu-backend", "jit", "--json"])
+        .arg(tla)
+        .arg("--cache-dir")
+        .arg(cache)
+        .env_remove("WARPSPEC_CACHE_MAX")
+        .env_remove("WARPSPEC_CODE_CACHE_MAX")
+        .env("WARPSPEC_NO_GPU", "1");
+    if let Some(limit) = code_limit {
+        command.env("WARPSPEC_CODE_CACHE_MAX", limit);
+    }
+    command.output().unwrap()
+}
+
+/// The report of a JIT check that must hold with `distinct` states
+fn holds(tla: &Path, cache: &Path, code_limit: Option<&str>, distinct: u64) -> Value {
+    let output = jit_check(tla, cache, code_limit);
+    let report: Value =
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("{output:?}"));
+    assert_eq!(output.status.code(), Some(0), "{report}");
+    assert_eq!(report["cpu_backend"], "jit", "{report}");
+    assert_eq!(report["stats"]["distinct"], distinct, "{report}");
+    report
+}
+
+/// Writes a model that counts through `n` states
+fn ring(dir: &Path, name: &str, n: u64) -> PathBuf {
+    let tla = dir.join(format!("{name}.tla"));
+    fs::write(
+        &tla,
+        format!(
+            "---- MODULE {name} ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % {n}\n====\n"
+        ),
+    )
+    .unwrap();
+    fs::write(tla.with_extension("cfg"), "INIT Init\nNEXT Next\n").unwrap();
+    tla
+}
+
+fn images(cache: &Path) -> Vec<PathBuf> {
+    fs::read_dir(cache.join("v1/code"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect()
+}
+
+fn only_image(cache: &Path) -> PathBuf {
+    match images(cache).as_slice() {
+        [image] => image.clone(),
+        images => panic!("{images:?}"),
+    }
+}
+
+fn modified(path: &Path) -> SystemTime {
+    fs::metadata(path).unwrap().modified().unwrap()
+}
+
+fn age(path: &Path, age: Duration) -> SystemTime {
+    let file = fs::File::options().write(true).open(path).unwrap();
+    file.set_modified(SystemTime::now() - age).unwrap();
+    drop(file);
+    modified(path)
+}
+
+/// A hit reads its own image. Another image and the partial file a killed check left are what
+/// only a write tidies
+#[test]
+fn a_warm_check_maps_its_file_and_leaves_the_rest_of_the_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let tla = ring(dir.path(), "Ring", 5);
+    let cold = holds(&tla, &cache, None, 5);
+    assert_eq!(cold["cache"]["hit"], false, "{cold}");
+    let image = only_image(&cache);
+    let stale = image.with_file_name(format!("{}.wscode", "a".repeat(64)));
+    let partial = image.with_extension("wscode.partial-1-0");
+    for (path, old) in [(&stale, DAY), (&partial, DAY / 12)] {
+        fs::copy(&image, path).unwrap();
+        age(path, old);
+    }
+    let before = modified(&image);
+
+    let warm = holds(&tla, &cache, None, 5);
+    assert_eq!(warm["cache"]["hit"], true, "{warm}");
+    for count in ["generated", "distinct", "depth"] {
+        assert_eq!(warm["stats"][count], cold["stats"][count], "{warm}");
+    }
+    assert!(stale.exists() && partial.exists(), "{:?}", images(&cache));
+    // a file used within the hour is not touched again
+    assert_eq!(modified(&image), before);
+
+    age(&image, DAY);
+    let warm = holds(&tla, &cache, None, 5);
+    assert_eq!(warm["cache"]["hit"], true, "{warm}");
+    assert!(modified(&image) > SystemTime::now() - DAY / 24);
+}
+
+/// The states of this model hold handles into the value arena its compiled code calls
+#[test]
+fn a_model_with_an_interned_value_arena_maps_its_file_against_a_fresh_arena() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let tla = Path::new(env!("CARGO_MANIFEST_DIR")).join("specs/regress/InternShapes.tla");
+    let cold = holds(&tla, &cache, None, 107);
+    assert_eq!(cold["cache"]["hit"], false, "{cold}");
+    let image = only_image(&cache);
+    let written = modified(&image);
+
+    let warm = holds(&tla, &cache, None, 107);
+    assert_eq!(warm["cache"]["hit"], true, "{warm}");
+    for count in ["generated", "distinct", "depth"] {
+        assert_eq!(warm["stats"][count], cold["stats"][count], "{warm}");
+    }
+    assert_eq!(modified(&image), written);
+}
+
+/// A terabyte under the name of the model's own image is refused by its size before any of it
+/// is read
+#[test]
+fn a_file_larger_than_any_the_cache_writes_is_a_miss_and_is_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let tla = ring(dir.path(), "Huge", 5);
+    holds(&tla, &cache, None, 5);
+    let image = only_image(&cache);
+    let size = fs::metadata(&image).unwrap().len();
+    fs::File::options()
+        .write(true)
+        .open(&image)
+        .unwrap()
+        .set_len(1 << 40)
+        .unwrap();
+    let again = holds(&tla, &cache, None, 5);
+    assert_eq!(again["cache"]["hit"], false, "{again}");
+    assert_eq!(fs::metadata(&image).unwrap().len(), size);
+    let warm = holds(&tla, &cache, None, 5);
+    assert_eq!(warm["cache"]["hit"], true, "{warm}");
+}
+
+/// Under a limit with room for one image and a half, each write evicts the images before it
+/// and none evicts the one written after it
+#[test]
+fn concurrent_writes_keep_the_newest_files_within_the_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let probe = dir.path().join("probe");
+    holds(&ring(dir.path(), "Probe", 5), &probe, None, 5);
+    let size = fs::metadata(only_image(&probe)).unwrap().len();
+    let limit = (size + size / 2).to_string();
+    let cache = dir.path().join("cache");
+    std::thread::scope(|scope| {
+        for n in 5..=10 {
+            let (dir, cache, limit) = (dir.path(), &cache, limit.as_str());
+            scope.spawn(move || {
+                let tla = ring(dir, &format!("Race{n}"), n);
+                holds(&tla, cache, Some(limit), n);
+            });
+        }
+    });
+    let left = fs::metadata(only_image(&cache)).unwrap().len();
+    assert!(left <= size + size / 2, "{left} of {limit}");
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_code_dir_never_reads_touches_writes_or_removes_external_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let warm = dir.path().join("warm");
+    let tla = ring(dir.path(), "SymCode", 5);
+    holds(&tla, &warm, None, 5);
+    let image = only_image(&warm);
+    let external = dir.path().join("external");
+    fs::create_dir_all(&external).unwrap();
+    let outside = external.join(image.file_name().unwrap());
+    fs::copy(&image, &outside).unwrap();
+    let before = age(&outside, 2 * DAY);
+    let cache = dir.path().join("cache");
+    fs::create_dir_all(cache.join("v1")).unwrap();
+    std::os::unix::fs::symlink(&external, cache.join("v1/code")).unwrap();
+
+    let report = holds(&tla, &cache, Some("1"), 5);
+    assert_ne!(report["cache"]["hit"], true, "{report}");
+    assert_eq!(images(&cache).len(), 1);
+    assert_eq!(fs::read(&outside).unwrap(), fs::read(&image).unwrap());
+    assert_eq!(modified(&outside), before);
 }

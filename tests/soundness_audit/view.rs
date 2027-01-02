@@ -24,28 +24,30 @@ fn view(
         format!("INIT Init\nNEXT Next\nINVARIANT I\nVIEW V\n{cfg}"),
     )
     .unwrap();
-    let (code, text) = tlc(dir, AUTO_COLD, &["-view", name]);
-    match shown {
-        Ok([first, second]) => {
-            assert_eq!(code, Some(12), "{name}: {text}");
-            let states = between(&text, "State 1:", " states generated")
-                .lines()
-                .map(|l| match l.starts_with("State 2: <Next") {
-                    true => "State 2: <Next>",
-                    false => l,
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            assert_eq!(
-                states,
-                format!("State 1: <Initial predicate>\n{first}\nState 2: <Next>\n{second}"),
-                "{name}: {text}"
-            );
-        }
-        Err(why) => {
-            assert_eq!(code, Some(1), "{name}: {text}");
-            assert!(text.contains(why), "{name}: {text}");
-            assert!(!text.contains("<Initial predicate>"), "{name}: {text}");
+    for b in [AUTO_COLD, "jit"] {
+        let (code, text) = tlc(dir, b, &["-view", name]);
+        match shown {
+            Ok([first, second]) => {
+                assert_eq!(code, Some(12), "{b} {name}: {text}");
+                let states = between(&text, "State 1:", " states generated")
+                    .lines()
+                    .map(|l| match l.starts_with("State 2: <Next") {
+                        true => "State 2: <Next>",
+                        false => l,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert_eq!(
+                    states,
+                    format!("State 1: <Initial predicate>\n{first}\nState 2: <Next>\n{second}"),
+                    "{b} {name}: {text}"
+                );
+            }
+            Err(why) => {
+                assert_eq!(code, Some(1), "{b} {name}: {text}");
+                assert!(text.contains(why), "{b} {name}: {text}");
+                assert!(!text.contains("<Initial predicate>"), "{b} {name}: {text}");
+            }
         }
     }
     for b in BACKENDS.into_iter().chain(["interp"]) {
@@ -97,4 +99,47 @@ fn a_view_prints_as_tlc_or_stops() {
         Err("VIEW V reads the constants C, D, E, F"),
         [json!({"a":0,"b":0}), json!({"a":1,"b":1})],
     );
+}
+
+/// A state kept under a VIEW still holds its sets as its step built them, here unions of model
+/// values nothing has listed. TLC `-workers 1` exits 12 with 5 states generated, 5 distinct,
+/// depth 3, and prints the three states. Recovering them compares values, not forms: TLC's walk
+/// builds the same states, so a difference in form is no other state
+#[test]
+fn a_trace_through_unlisted_sets_is_recovered_under_a_view() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    write_module(
+        dir.path(),
+        "HiddenCount",
+        "EXTENDS Naturals\nCONSTANT S\nVARIABLES s, n\n\
+         Init == s = {} /\\ n = 0\n\
+         Next == \\E v \\in S \\ s : s' = s \\cup {v} /\\ n' = n + 1\n\
+         V == s\nI == n < 2",
+    );
+    let config = dir.path().join("HiddenCount.cfg");
+    for set in ["{a, b, c}", "{1, 2, 3}", "{\"a\", \"b\", \"c\"}"] {
+        let cfg = format!("CONSTANT S = {set}\nINIT Init\nNEXT Next\nINVARIANT I\nVIEW V\n");
+        std::fs::write(&config, cfg).unwrap();
+        for b in BACKENDS.into_iter().chain(["interp"]) {
+            let at = format!("{b} {set}");
+            let tla = dir.path().join("HiddenCount.tla");
+            let (code, report) = check(&tla, &config, b, &[]);
+            assert_eq!(code, Some(12), "{at}: {report}");
+            assert_eq!(counts(&report), (5, 5, 3), "{at}: {report}");
+            assert_eq!(report["violation"]["property"], "I", "{at}: {report}");
+            let trace = report["trace"].as_array().expect("a trace");
+            let held = |s: &Value| {
+                (
+                    s["vars"]["s"].as_array().unwrap().len(),
+                    s["vars"]["n"].clone(),
+                )
+            };
+            let held: Vec<_> = trace.iter().map(held).collect();
+            assert_eq!(
+                held,
+                [(0, json!(0)), (1, json!(1)), (2, json!(2))],
+                "{at}: {report}"
+            );
+        }
+    }
 }

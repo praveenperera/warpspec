@@ -2,6 +2,7 @@
 
 use std::fs;
 
+use xtask::bench::host::py_round;
 use xtask::util::{Catalog, Counts, ManifestModel, load_manifest, py_splitlines, slug, tail_lines};
 use xtask::verify::expected::Expected;
 use xtask::verify::sweep::{SweepAnswer, expected, expected_unrun, judge};
@@ -356,6 +357,9 @@ fn python_formatting_helpers_match_the_old_scripts() {
         slug("specs/regress/IntOverflow.cfg"),
         "specs_regress_intoverflow"
     );
+    assert_eq!(py_round(2.0, 4), "2.0");
+    assert_eq!(py_round(0.123_456, 4), "0.1235");
+    assert_eq!(py_round(1234.5, 3), "1234.5");
     assert_eq!(py_splitlines("a\r\nb\rc\n\nd\n"), ["a", "b", "c", "", "d"]);
     assert_eq!(tail_lines("a\nb\nc\n", 2), "b\nc\n");
     assert_eq!(tail_lines("", 3), "");
