@@ -166,7 +166,7 @@ impl<'a> Spec<'a> {
                 }
                 _ => match self.walked_product(&b.set, env, st)? {
                     Some(Factored::Parts(parts, join)) => {
-                        self.charge_walk(&parts, Some(b.set.id()))?;
+                        self.charge_parts(&parts, Some(b.set.id()))?;
                         let parts = parts.into_iter().map(|v| Domain::Set(v.into_set()));
                         BoundWalk::Joined(parts.collect(), join)
                     }
@@ -276,7 +276,7 @@ impl<'a> Spec<'a> {
 
     /// What a loop over `domain` walks. A run of integers known at compile time needs no listing:
     /// its first and last member say it all, in the same order
-    fn walked(&self, domain: Domain) -> Domain {
+    fn as_run(&self, domain: Domain) -> Domain {
         let Domain::Set(CoreVal::Static(set)) = &domain else {
             return domain;
         };
@@ -304,7 +304,7 @@ impl<'a> Spec<'a> {
         &mut self,
         domain: Domain,
     ) -> (PlanBound, CoreVal) {
-        let domain = self.walked(domain);
+        let domain = self.as_run(domain);
         let sort = match &domain {
             Domain::Set(set) => sorts::elem(&sorts::of(set)),
             Domain::Interval { .. } => Sort::Int,

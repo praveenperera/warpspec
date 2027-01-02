@@ -1609,7 +1609,7 @@ fn every_liveness_module_emits() {
 /// Whether the liveness pass takes `m`, whose properties its kernels then check
 fn has_liveness_module(m: &ProbeModule) -> bool {
     matches!(m.live, warpspec_lir::ir::Liveness::Lowered(_))
-        && !(m.meta.pruned_checks || m.meta.symmetry || m.meta.view)
+        && !(m.meta.checks.needs_pruned_checks() || m.meta.symmetry || m.meta.view)
 }
 
 /// The inlined emit path checks a new state's invariants unless `FLAG_DEFER_INV` leaves them

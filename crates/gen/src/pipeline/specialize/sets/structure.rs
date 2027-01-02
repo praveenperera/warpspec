@@ -11,7 +11,7 @@ use super::super::{Halt, MAX_UNROLL, R, Spec, St, sorts, static_int, too_large, 
 use super::{SetVal, SetVals};
 use crate::pipeline::analysis::FuncKind;
 use crate::pipeline::core_ir::{ArenaOp, CoreBinOp, CoreVal, Sort};
-use crate::pipeline::types::{DeclineReason, TrapReason};
+use crate::pipeline::types::TrapReason;
 
 /// The field names a record candidate may have
 pub(super) enum RecordNames {
