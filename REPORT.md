@@ -7,13 +7,11 @@ Mode: 1 "permissionMode":"auto"
 
 **Closes:** all three parts. Graph storage, warm starts, the `VIEW` with `SYMMETRY` rule and the place of spilled files each have one owner. `NextWitness` is settled. Lost answers this branch makes: none.
 
-**Merge now:** the tip above. No product change is planned; what still runs can only add evidence or a fix.
+**Merge now:** the tip above. No product change is half done.
 
-**Ran on this tip or on the same product code:** see Checks. Nothing failed that this branch caused.
+**Ran on this tip or on the same product code:** see Checks. Every failure seen is a test that needs the missing `corpus/examples` files.
 
-**Missing:** most of the 59 audit modules and the slower root suites. They run now, one after the other. Each test with the `rustc` backend compiles several programs, so they take hours here.
-
-Work is on `cloud/one-owner`, this file alone on `cloud/one-owner-report`. An earlier session wrote the first part; this one continued from `6e95057b`, checked its claims and finished the rest.
+**Missing:** READY and not DONE, because the brief asks for every suite the branch reaches and 65 root suites, most of `check.rs` and 46 audit modules did not finish here. The root session asked to stop, so they are listed under Left open and need a run elsewhere. No known wrong answer, and no answer lost by this branch. One speed row is open: `--auto-ram 64K`.
 
 ## Setup
 
@@ -54,8 +52,8 @@ Peak resident memory and best wall time of three runs, release builds, `jit`, 4 
 
 | Run | v0.4.0 | now |
 |---|---|---|
-| `--auto-ram 64K` | 119 MiB, 0.89 s | 36 MiB, 1.85 s (beside another suite) |
-| `--auto-ram 8M` | 119 MiB, 0.44 s | 36 MiB, 0.12 s |
+| `--auto-ram 64K`, timed again on an idle machine, best of five | 119 MiB, 0.61 s | 33 MiB, 1.21 s |
+| `--auto-ram 8M`, the same | 119 MiB, 0.36 s | 32 MiB, 0.08 s |
 | default | 119 MiB, 0.33 s | 33 MiB, 0.04 s |
 | graph, `WARPSPEC_LIVE_SPILL_RAM=0` | 119 MiB, 16.55 s | 82 MiB, 0.67 s |
 | graph, `WARPSPEC_LIVE_SPILL_RAM=16M` | 119 MiB, 1.30 s | 86 MiB, 0.62 s |
@@ -108,18 +106,50 @@ Decisions:
 | `live_spill`, `code_cache`, `fp128`, `dfid`, `alias`, `backend_contract` | 7, 19, 17, 41, 15, 19, all pass |
 | `action_plan_parity`, `applied_actions`, `applied_values`, `baseline_wide_quant_lowering` | 3, 4, 5, 7, all pass |
 | `tests/check.rs`, the five spill and signal tests | 5 of 5 |
-| audit: `skipped_liveness`, `symmetry_liveness`, `symmetry_storage`, `property_setup` | 1, 7, 7, 3, all pass |
-| audit: the `NextWitness` test alone | passes |
-| `gen`, `interp`, audit `view_liveness`, `liveness_atoms`, `fixed_table` and others | running |
+| `gen`, all targets | 549 pass, 4 ignored by their own mark |
+| `interp`, all targets | 631 pass, 8 fail for the missing corpus (named below) |
+| `bag_bounds_parity`, `bitwise_jit`, `cache_doctor`, `cache_eviction`, `claim_decode_and_view_replay`, `cli_surface` | 12, 9, 3, 16, 17, 44, all pass |
+| `codegen_budget`, `cold_selection`, `compiled_admission`, `compiled_stop`, `compiler_growth`, `composite_lazy_eq_parity`, `conform` | 4, 5, 28, 1, 2, 8, 44, all pass |
+| `device_capabilities`, `device_capacity_mock`, `device_emission`, `device_result`, `device_walks`, `cuda_package`, `dispatch_faults` | 9, 7, 4, 29, 19, 1, 4, all pass |
+| `cuda_matrix` | 27 ignored, no GPU |
+| `cross_product`, stopped by me | 12 pass, among them all the JIT and cold default cells of packed, interned and nullable values that ran; `packed_on_rustc` and later ones did not finish |
+| `check.rs` | 32 more run one by one, all pass; 36 different ones of 227 in all |
+| audit, whole modules | `skipped_liveness` 1, `symmetry_liveness` 7, `symmetry_storage` 7, `property_setup` 3, `fixed_table` 7, `full_table` 3, `table_growth_order` 3, `dense_bitmap` 3, `check_order` 4, `init_check_order` 16, `check_order_table` 26, `tier0_race` 3, all pass |
+| audit `view_liveness` | 13 of 15 pass, 2 need the corpus |
+| audit `liveness_atoms` | 28 pass, then my time limit of one hour; the `NextWitness` test passes alone |
+| audit `liveness_after_stop` | 2 pass, 4 not reached |
 
-Two tests need `corpus/examples`, the `tlaplus/Examples` repository, which this session may not read. They fail here at once because the files are not there, and need a run elsewhere: `trace_n_and_vector_clocks_use_the_log_read_at_startup` (`crates/interp/tests/community.rs`) and `view_liveness::liveness_under_a_view_with_a_constraint_checks_on_tier_0`. The second one reaches this branch's `VIEW` rule.
+These need `corpus/examples`, the `tlaplus/Examples` repository, which this session may not read. Each fails at once with "No such file or directory", so they say nothing about this branch:
+
+- `crates/interp/tests/community.rs`: `trace_n_and_vector_clocks_use_the_log_read_at_startup`
+- `crates/interp/tests/parity.rs`: `lazy_subset_and_funset_membership_and_filtered_iteration`, `mc_inner_serial_matches_tlc_counts_and_verdict`, `parallel_bfs_matches_single_worker_deterministically`
+- `crates/interp/tests/scoped_corpus.rs`: both `least_circular_substring_*` and both `paxos_*` tests
+- `tests/corpus_gap.rs`: 8 tests
+- audit `view_liveness`: `liveness_under_a_view_with_a_constraint_checks_on_tier_0` and `unbounded_sequences_under_a_view_require_concrete_closure`. Run these two first: they reach the `VIEW` rule
 
 An earlier round ran beside a release build of `crates/host`. About thirty tests stopped for lack of memory. That round is void and was started again.
 
-## Open
+## Left open
 
-- Once, with very little free memory, `auto --no-cache` stopped with "the search held 0 MiB more resident memory than it started with" where the compiled search might have answered. Not investigated; it is not one of this brief's rules.
-- `SYMMETRY {}`: v0.4.0 answered where TLC crashes. The base already refuses it on purpose, with a test (`crates/interp/tests/review.rs`), so this branch leaves it alone. The owner may want to know.
+| Case | TLC | v0.4.0 | now |
+|---|---|---|---|
+| `VIEW` with `SYMMETRY {}`, `(x = 0) ~> (x = 2)` and `[]<>(x = 0)` | crash, exit 255 | exit 0, 26/6/3 | stops with exit 1 |
+| the same, `<>[](x = 0)` | crash, exit 255 | exit 13, 26/6/3 | stops with exit 1 |
+| `VIEW` with a `SYMMETRY` that moves values, temporal property | 14/3/3 | stops | stops with exit 1, as `AGENTS.md` demands |
+| `auto --no-cache` on a small spec while almost no memory was free | not asked | not asked | stopped once: "the search held 0 MiB more resident memory than it started with". With free memory it answers as TLC does |
+
+- `SYMMETRY {}`: v0.4.0 gave the mathematically right answer, and the base `7e32ce302` refuses it on purpose (`crates/interp/src/check/symmetry.rs`, test in `crates/interp/tests/review.rs`). This branch did not cause it or change it. It is a lost answer that only the owner can accept.
+- The low-memory stop is not one of this brief's rules. I saw it once and did not look for the cause.
+- **Slower than v0.4.0:** `--auto-ram 64K` on 512,000 states takes 1.21 s against 0.61 s, with 33 MiB against 119 MiB and the same answer. v0.4.0 never went below 119 MiB, so it probably wrote far less to disk; I did not measure that. The base was not timed, so I cannot say whether this branch or the base caused it. With `--auto-ram 8M` and in every other row the branch is faster.
+
+**Checks that did not run.** Each test with the `rustc` backend compiles several programs, one to three minutes each here.
+
+- `tests/check.rs`: 191 of 227 tests, and all of `tests/tlc.rs`.
+- Rest of `cross_product`.
+- Root suites: `dispatch_soundness`, `display_matrix`, `duplicate_init`, `effect_grants`, `emission_order`, `eval_errors`, `everystate_cli_parity`, `finalize_fixtures`, `fixture_startup`, `forced_backends`, `function_domain_error_parity`, `fv_parallel_interp_liveness`, `fv_speculation_adoption`, `gen_outputs`, `generate_mode`, `gpu_report`, `handles`, `init_constraint`, `instance`, `integer_policy`, `invariant_startup`, `lazy_product_read_ahead`, `metal_matrix`, `metal_package`, `metamorphic`, `native_package`, `nested_temporal`, `parallel_cdot_count_parity`, `parallel_search`, `parity_modes_and_determinism`, `pcal`, `perf_interp_scaling`, `perf_packed_queues_cli`, `perf_temp_set_masks_cli`, `pre_freeze_soundness`, `print_order`, `progress`, `protocol_models`, `pruned_init`, `pruned_sim_and_rep_join`, `rereadable_inputs`, `runner_wire`, `rustc_package`, `sany`, `schema`, `seq_errors`, `shape_union_soundness`, `single_binary`, `sparse_limits`, `symmetry`, `symmetry_generated`, `syntax_pcal_lowering`, `tier0`, `tier0_io`, `tier0_liveness`, `tlc_ints`, `tool_frames`, `trap_reasons`, the unit tests of `src`, `upgrade`, `v050_boundary_parity`, `varying_maps`, `view_identity`, `warm_traced_cache`, `widen`.
+- Audit modules: `evaluation_order`, 15 tests of `liveness_atoms`, 4 of `liveness_after_stop`, `allocation`, `continue_invariants`, `dfid`, `effect_order`, `emitted_stop`, `exit_codes`, `first_failure`, `first_stop`, `gen_error_class`, `generator_record`, `init_effects`, `intern_order`, `interp_recursion_ops`, `invariant_order`, `invariant_replay`, `lasso_recovery`, `lazy_filter_errors`, `let_effects`, `possible_dump`, `print_order`, `pruned_invariant`, `record_order`, `replay_raise`, `runtime_effects`, `same_level`, `sim_effects`, `sim_order`, `sim_stats`, `speculative`, `startup_checks`, `startup_effects`, `startup_errors`, `stop_counts`, `stop_totals`, `tier0_values`, `tlc_seed`, `tlcget_keys`, `tlcget_modes`, `tool_answers`, `trace_rebuild`, `value_order`, `view_symmetry_cmp`, `widths`.
+- `xtask` tests (they compile), and clippy for the workspace again after the last two commits.
+- Anything on a GPU.
 
 ## For the merge
 
