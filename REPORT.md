@@ -13,6 +13,8 @@ A new session continues from the handover below, which it has read. Everything i
 | 0.4.0 | release binary, checksum matches |
 | Free disk | 60 GB |
 
+**State at 14:46 UTC:** part 1 (the invariant that is no Boolean) is committed and pushed with its tests, `aa81e91` and `bc1d3ed`; its full test runs are still to come. Part 2 (message 6, the IOUtils records) builds locally and is in test. The records of the check from `FROM=400` also showed one WRONG answer on `interp` and `auto` (seed 708, where 0.4.0 stops): printing a set sorts its records for good in TLC, and here it did not. That is a fault for every record, not only those of IOUtils, and is being fixed with part 2.
+
 Message 6 of the owner has arrived (its text is at the end of "Messages received after the brief"). Order of work: the invariant that is no Boolean, then the four IOUtils record cases of message 6.
 
 # CLI losses
