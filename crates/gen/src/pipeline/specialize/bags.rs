@@ -15,11 +15,14 @@ use crate::pipeline::core_ir::{ArenaOp, CoreBinOp, Domain, FoldSource, IterPlan,
 pub(super) enum Combine {
     Sum,
     Difference,
+    /// Whether `Difference` leaves no key
+    Subset,
 }
 
 impl<'a> Spec<'a> {
-    /// Java converts both operands before checking counts. Difference casts only
-    /// matching right counts, so an invalid bag cannot use the sum's diagnostic
+    /// Java converts both operands before checking counts. Difference and subset cast only
+    /// matching right counts, so an invalid bag cannot use the sum's diagnostic. TLC stops at
+    /// the first key of a subset with too many copies, and no later key of a valid bag can fail
     pub(super) fn combine_bags(
         &mut self,
         op: Combine,
@@ -45,7 +48,7 @@ impl<'a> Spec<'a> {
                 self.trap_unless(
                     valid,
                     TrapReason::Unsupported,
-                    "bag difference with uncertain count casts",
+                    "a bag with uncertain count casts",
                     id,
                 )?;
             }
@@ -76,7 +79,7 @@ impl<'a> Spec<'a> {
         }
         let keys = match op {
             Combine::Sum => self.set_op(SetOp::Union, l.clone(), r.clone(), [true, true], id)?,
-            Combine::Difference => l.clone(),
+            Combine::Difference | Combine::Subset => l.clone(),
         };
         let count = |s: &mut Self, k: CoreVal| {
             let copies = |s: &mut Self, bag, domain| {
@@ -98,7 +101,7 @@ impl<'a> Spec<'a> {
                     )?;
                     s.arith(CoreBinOp::Add, x, y, id)
                 }
-                Combine::Difference => s.arith(CoreBinOp::Sub, x, y, id),
+                Combine::Difference | Combine::Subset => s.arith(CoreBinOp::Sub, x, y, id),
             }
         };
         if let CoreVal::Static(keys) = &keys
@@ -112,11 +115,19 @@ impl<'a> Spec<'a> {
             }
             return self.make_function(pairs, id);
         }
-        let seed = self.make_seq(Vec::new(), id)?;
         let (bound, key) = self.bound(Domain::Set(keys));
         let source = FoldSource::Members(IterPlan {
             bounds: vec![bound],
         });
+        if op == Combine::Subset {
+            let seed = self.bool(true);
+            return self.fold_loop(seed, source, id, |s, acc| {
+                let n = count(s, key.clone())?;
+                let covered = s.compare(CoreBinOp::Le, n, s.int(0)?, id)?;
+                s.cond(acc, |_| Ok(covered), |s| Ok(s.bool(false)))
+            });
+        }
+        let seed = self.make_seq(Vec::new(), id)?;
         self.fold_loop(seed, source, id, |s, acc| {
             let n = count(s, key.clone())?;
             let keep = s.compare(CoreBinOp::Gt, n.clone(), s.int(0)?, id)?;
