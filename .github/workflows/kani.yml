@@ -87,6 +87,8 @@ jobs:
     name: verify (${{ matrix.package }})
     strategy:
       fail-fast: false
+      # a pull request starts this beside CI, which needs the machines for its first jobs
+      max-parallel: ${{ github.event_name == 'pull_request' && 3 || 20 }}
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90

@@ -1,0 +1,294 @@
+{
+  "case": {
+    "id": "VariantConstraintLocal",
+    "spec": "specs/regress/VariantConstraintLocal.tla",
+    "cfg": "VariantConstraintLocal"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "VariantConstraintLocal.cfg": "cbbe7cfd5646b8016374e44a6c056a4a1108d7c81eb8fa731037fa43839b848e",
+    "VariantConstraintLocal.tla": "9c8a2f5f92e3550f54ce2b35d1d5f4124df2fcd0b5042913cd4819c47a4d6d43"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 75,
+        "counts": {
+          "generated": 2,
+          "distinct": 1,
+          "depth": 1
+        },
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [
+          {
+            "s": "<<(\"q\" :> 0)>>",
+            "useLiteral": "TRUE",
+            "x": "0"
+          },
+          {
+            "s": "<<(\"q\" :> 0)>>",
+            "useLiteral": "FALSE",
+            "x": "1"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 75,
+        "counts": {
+          "generated": 2,
+          "distinct": 1,
+          "depth": 1
+        },
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [
+          {
+            "s": "<<(\"q\" :> 0)>>",
+            "useLiteral": "TRUE",
+            "x": "0"
+          },
+          {
+            "s": "<<(\"q\" :> 0)>>",
+            "useLiteral": "FALSE",
+            "x": "1"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 255,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [
+          {
+            "s": "<<(\"q\" :> 0)>>",
+            "useLiteral": "TRUE",
+            "x": "0"
+          },
+          {
+            "s": "<<(\"q\" :> 0)>>",
+            "useLiteral": "FALSE",
+            "x": "1"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 255,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [
+          {
+            "s": "<<(\"q\" :> 0)>>",
+            "useLiteral": "TRUE",
+            "x": "0"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 255,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [
+          {
+            "s": "<<(\"q\" :> 0)>>",
+            "useLiteral": "TRUE",
+            "x": "0"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_cold": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "auto_warm": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_unprobed": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_table": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_fp128": {
+      "matched_tlc": {
+        "engine": "interp",
+        "fallback": null
+      }
+    },
+    "jit_fp128": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_compact": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_compact": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_spill": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_spill": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_checkpoint": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_checkpoint": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_recover": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_recover": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_continue": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_continue": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_dfid": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "jit_dfid": {
+      "matched_tlc": {
+        "engine": "jit",
+        "fallback": null
+      }
+    },
+    "auto_simulate": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the simulation stopped on an error the CONSTRAINT raised on a successor of action Next: TLC's simulator checks that successor's invariants and action properties before its CONSTRAINT, and warpspec checks them after it, so warpspec cannot answer as TLC does"
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the simulation stopped on an error the CONSTRAINT raised on a successor of action Next: TLC's simulator checks that successor's invariants and action properties before its CONSTRAINT, and warpspec checks them after it, so warpspec cannot answer as TLC does"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the simulation stopped on an error the CONSTRAINT raised on a successor of action Next: TLC's simulator checks that successor's invariants and action properties before its CONSTRAINT, and warpspec checks them after it, so warpspec cannot answer as TLC does"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "runner",
+        "message": "the simulation stopped on an error the CONSTRAINT raised on a successor of action Next: TLC's simulator checks that successor's invariants and action properties before its CONSTRAINT, and warpspec checks them after it, so warpspec cannot answer as TLC does"
+      }
+    }
+  }
+}

@@ -348,7 +348,6 @@ fn bad_arguments_and_unsupported_requests_never_publish_search_results() {
         &["--max-code-mb", "17592186044416"],
         &["-postCondition", "X"],
         &["-view", "-dfid", "3"],
-        &["-lncheck", "off"],
     ] {
         assert_eq!(
             frames(&run(&[&["tlc", "-tool"], args, &["Missing"]].concat()), 1),
@@ -367,6 +366,8 @@ fn bad_arguments_and_unsupported_requests_never_publish_search_results() {
         &["-continue"][..],
         &["-checkpoint", "1", "-metadir", "dir"],
         &["-recover", "dir"],
+        &["-metadir", "dir"],
+        &["-lncheck", "off"],
     ] {
         assert_eq!(
             frames(&run(&[&["tlc", "-tool"], args, &["Missing"]].concat()), 151),

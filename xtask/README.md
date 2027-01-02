@@ -84,7 +84,9 @@ still matches. `xtask/src/completion.rs` is the only place that decides whether 
 | Either search answers differently, or contradicts the reviewed or TLC answer | `AnswerChanged` |
 | A process times out, crashes or reports something contradictory, or a binary has no row | `Undecided` |
 
-`Undecided` always fails and no ledger entry can cover it.
+`Undecided` always fails and no ledger entry can cover it. Only `continuous-check` can go on
+without whole receipts: `compare_partial` then compares process by process, for a model whose
+previous binary left no evidence or that `specs/continuous/manifest.toml` lists with a gap.
 
 `Mode::Auto` is the automatic search as users get it, where a fast interpreter may win the
 tier 0 race. `Mode::Diagnostic` turns the race off. Only the first is completion evidence.
@@ -591,7 +593,8 @@ A row also says what v0.4.0 did in each mode. A mode is an engine and a way to s
 A row names all 24 modes, and a mode v0.4.0 refused says so. A run that
 ran out of time or memory is `not_captured`, which is neither an answer nor a stop. Each answer names the engine that
 gave it and, after a fallback, the reason. On a default check the interpreter's probe may finish
-first and hide that the compiled model stops, so `auto` also runs with `WARPSPEC_TIER0=off`.
+first and hide that the compiled model stops. Only the modes where no probe runs are held to the
+engine, so `auto` also runs with `WARPSPEC_TIER0=off`.
 
 `options.toml` lists command lines, each with a row under `options/`. `warpspec tlc` and TLC run
 with the same options, and `warpspec check` with options that ask TLC the same, where it has them.
@@ -602,38 +605,72 @@ must still work.
 cargo xtask verify kept-answers check                # build this checkout and judge it
 cargo xtask verify kept-answers check --scope engines  # only each engine's plain search
 cargo xtask verify kept-answers check --commit SHA   # the same for another commit
+cargo xtask verify kept-answers build --out DIR      # build this checkout for check --build DIR
+cargo xtask verify kept-answers judge FILE...        # judge what check --evidence FILE saved
 cargo xtask verify kept-answers baseline             # v0.4.0 still does what the rows say
-cargo xtask verify kept-answers history --base REF   # no row changed without an entry
+cargo xtask verify kept-answers history --base REF   # no row changed, no open loss added without an entry
+cargo xtask verify kept-answers open-losses FILE...  # write the open losses from a full check's evidence
 ```
 
 For a pull request there is `--scope engines`, which no workflow runs yet. It has four modes: `interp`, `auto` with
 and without the interpreter's probe, and `jit`. They cover the answers, the prints, the registers
 and the engine that answers. The scope leaves out a warm cache, the hash table, `--fp128`,
 `--compact`, `--spill`, `--checkpoint`, `--recover`, `--continue`, `--dfid`, `--simulate` and
-`--generate`, and the check prints that list. The nightly run and releases run all 24 modes.
+`--generate`, and the check prints that list. The nightly run uses `--scope full`, with
+all 24 modes, and a release `--scope release`, which also refuses undocumented differences.
+
+In CI one job builds `warpspec` once for the four parts of the check. `build` records the commit
+and the binary's SHA-256, and `check --build` refuses a binary that does not match them or is of
+another commit. Each part saves its evidence, and `judge` reads all of it at the end, so a part
+that did not run fails. A part with no case fails too.
+
+`baseline --passed FILE` saves a pass and does not run again within a week while these are the same:
+the rows, the specs and cfgs they name, v0.4.0's archive, and the sources of `xtask` and of the
+crates it is built from. It prints that it did not run, or what made it run. Where there is no
+earlier pass to compare, it runs. `--always` makes it run, as for a release.
 
 | Result | Meaning |
 |---|---|
 | `LOST` | v0.4.0 reached TLC's verdict in this mode or with these options and the build stops, or does not write a file v0.4.0 wrote. Also where v0.4.0's compiled model answered and the build falls back to the interpreter |
 | `WRONG` | The build answers, but not as TLC does. The line names each part that differs |
+| `OPEN` | `--scope release` only: `open-losses.toml` has entries. The other scopes print how many they passed over |
 | `BROKEN` | The run ran out of time or memory, or wrote no readable report |
-| `MISSING`, `STALE` | The evidence lacks a case or a mode, or is of another commit or record |
+| `MISSING`, `STALE` | The evidence lacks a case or a mode, or is of another commit or record. `STALE` also names an entry that no longer applies |
+| `ADDED`, `CHANGED` | `history` only: an open loss or a row that the base does not have, without an entry in `changes.toml` |
+| `UNDOCUMENTED` | `--scope release` only: a listed difference that `docs/tlc-compatibility.md` does not explain |
+| `DIFFERS` | The build gives TLC's verdict, and `differences.toml` lists each other part that is not TLC's. It does not fail |
 | `EXCUSED` | The build stops where v0.4.0's verdict was wrong, where v0.4.0 ran out of time or memory, or where an entry allows the stop. It does not fail |
 
 TLC decides what is right, so an answer that differs from TLC's fails even where v0.4.0 gave the
-same one, and an answer must have the counts and names v0.4.0 left out. Where TLC's answer is a
-bug listed in `docs/tlc-compatibility.md`, giving it fails. Four rules cover what TLC does not
+same one. `results/kept-answers/differences.toml` lists the known differences, one entry for each
+case and part (`counts`, `depth`, `trace`, `prints`, `repeated-prints`, `registers` or
+`other-properties`), with the modes and a reason. An entry holds only while the part is what
+v0.4.0 gave, and fails once it is TLC's. None can name a wrong verdict. A release also needs
+`documented`, a heading of `docs/tlc-compatibility.md`. Where TLC's answer is a
+bug listed in `docs/tlc-compatibility.md`, giving it fails. These rules cover what TLC does not
 decide:
 
 - The lines TLC prints again while it rebuilds a counterexample are compared as
   `repeated-prints`, apart from the search's own. A resumed search may print only the end of the
   sequence.
-- `--dfid`, `--simulate` and `--generate` are not held to TLC's totals. TLC walks with three
-  seeds, and where the seed changes its answer, a walk is held to the verdicts it gave.
+- `--dfid`, `--simulate` and `--generate` are not held to TLC's totals. TLC walks with up
+  to sixteen seeds, and where the seed changes its answer, a walk is held to the verdicts it gave. A model
+  that draws values at random is treated the same in every search, as is `-dfid` where it finds
+  a failure, since TLC draws the order it deepens in. A row where v0.4.0 gave TLC's answer
+  under seed 0 keeps that one.
+- TLC exits 255 for some errors in a model, for its own crashes and for a search it does not
+  support. Only an error in the model is an answer. For the others the build is held to v0.4.0's.
+- After `-continue` a row has the failure TLC's exit code is for, as a report's top-level trace has.
+- A search TLC did not finish, as where `-continue` never ends, is not run. The check prints how
+  many there are.
+- Where TLC names no invariant, no property or no totals, any that WarpSpec gives are accepted.
 - TLC's `-continue` exits 0 after violated invariants, where `check --continue` exits 12, as
   `docs/cli.md` says. That difference alone is not a failure.
-- WarpSpec's integers have 64 bits by default, so a model on which TLC's 32-bit integers
-  overflow is checked with `tlc_ints = true`.
+- WarpSpec's integers have 64 bits by default, so TLC decides a model on which its 32-bit
+  integers overflow only with `tlc_ints = true`. Without it, the previous release's answer counts.
+- `tests/specs/tier0/OneBig.tla` is no case. Each run builds a value of 2.5 million entries, so its
+  24 modes take over 20 minutes. `tests/tier0.rs` checks its answer on the interpreter and `auto`,
+  but not under forced `jit`, which v0.4.0 refused on models like it.
 
 A stop that replaces an answer needs an entry in `xtask/src/verify/kept_answers/allowed.rs`. An
 entry names a case, the engines and the ways to search, never the stop's message, and holds only
@@ -646,6 +683,13 @@ while its ground does:
 | A documented TLC bug | Every engine | `docs/tlc-compatibility.md` lists the case |
 
 An entry fails as `STALE` once its case answers, and where v0.4.0 had no answer to lose.
+
+`results/kept-answers/open-losses.toml` lists the answers that are lost today. An entry has a case,
+its modes, what the build gives instead and a reason. An entry fails once its case answers again
+or gives something else, so the list only shrinks, and `history` refuses a new entry without an
+`[[open_loss]]` in `changes.toml`. A `WRONG` answer cannot be listed. With `--scope release` a
+list with any entry fails. `open-losses` writes the file from the evidence of every part of a
+`--scope full` check of one commit, and fails if anything else is wrong in it.
 
 To add a model, add a `[[case]]` to `panel.toml`, or a `[[run]]` to `options.toml`, and run `cargo xtask verify kept-answers capture`
 with Java, `tools/tla2tools.jar` and `tools/CommunityModules-deps.jar` present. A unit test fails
@@ -675,7 +719,10 @@ The same rules hold for the helpers and tables tests share. To replace a test, a
 `results/kept-tests/replaced.toml` that names the tests that check the behavior now. Each of them
 must exist and run in CI. If the code a deleted test named is gone too, name that code in
 `code_gone` instead. `check` lists such code under each deleted test, and the entry fails while
-the code is there. An entry for a weakened test holds the digest of its new expectations,
+the code is there. For a test of a removed command or file, write `words_gone = ["verify old-suite"]`
+with words its strings have in a row. The entry fails while a tracked source, test, workflow or
+document other than `CHANGELOG.md` and the recorded `results` has them, or while each word still names
+code. One word that is no path, and fewer than four characters, are refused. An entry for a weakened test holds the digest of its new expectations,
 so it does not excuse a later change.
 
 `results/kept-tests/renames.json` lists the commits that renamed v0.4.0's tests. Each check reads
@@ -761,9 +808,42 @@ regression at once.
 `--run corpus` saves a passing capture as `corpus.json`. `--reuse-corpus` reads it back
 instead of building and running both releases again, and holds it to the same checks. It
 accepts a capture only from the same Git repository and host, for the same candidate and
-previous release commits, Examples revision, model inventory, thread count and timeout. The
+previous release commits, Examples revision, model inventory and run settings. The
 output of `rustc -vV` and the values of `RUSTFLAGS` and `CARGO_ENCODED_RUSTFLAGS` must also
 match. A capture that does not record them is refused, so capture the corpus again.
+
+Every run hides NVIDIA GPUs, may hold 9 GiB with all it starts, and has a cache that is empty
+before the first run of its model on its release. `cpu_jit` loads the code `jit` just compiled
+there, on purpose, so the corpus also checks loading it. A run over the time or memory limit
+gives no answer. The comparison names all such runs, and never compares them as verdicts.
+
+The comparison can also run in parts that `--run corpus-join` turns into the same
+`corpus.json`:
+
+| `--run` | Writes | Does |
+| --- | --- | --- |
+| `corpus-binary-SIDE` | `corpus-binary-SIDE` and its `.json` build record | Builds the `baseline` (previous release) or `candidate` from its commit's `git archive`. The record holds the commit, cargo command, toolchain, platform and SHA-256. No part runs a binary without a matching record |
+| `corpus-SIDE-K-of-N` | `corpus-SIDE-K-of-N.jsonl` | Runs shard K on that binary, one run at a time. The first line holds everything that could change a run, and each later line one raw report, written when its run ends. The same command resumes an interrupted part |
+| `corpus-baseline-again-K-of-N` | `corpus-baseline-again-K-of-N.jsonl` | Tries the timeouts of a finished baseline part once more |
+| `corpus-import-RUN_ID` | a GitHub run's parts and binaries | Takes them from a successful run's artifacts. The candidate's must come from the `Corpus shards` workflow on the candidate commit. Any run may make the baseline's, which that commit does not change |
+| `corpus-join` | `corpus.json` | Reads the reports and compares them as `--run corpus` does |
+
+The shards follow from the model inventory, N and the run times in `results/corpus-costs.tsv`,
+which only balance them. New times for one release leave the other's parts valid. Joining refuses
+a part of another commit, binary, Examples revision, inventory, plan, toolchain or platform, or
+with other arguments, environment, threads, cache or limits. It names every missing, repeated,
+foreign or cut-off run, and every part without its saved checksum.
+
+A part may come from another machine, since counts, verdicts and traces do not depend on speed.
+Timeouts do. The previous release's timeout could hide a lost answer, so where the candidate
+gave no answer either, it is tried again on the machine that joins, unless a second try from that
+machine is there. The candidate's timeout is tried once more where the previous release answered,
+and then counts as a lost answer. `joined` in `corpus.json` lists each part with its checksum and
+machine, and the runs the join tried again.
+
+Where the candidate stops and the previous release reached a limit, the comparison fails unless
+`results/corpus-accepted-stops.toml` lists the model, configurations, exact stop, previous
+commit and reason.
 
 With `tools/tla2tools.jar` present, each counterexample is replayed through TLC as
 `verify validate-traces` does, and TLC decides between two answers that differ only in
@@ -799,7 +879,7 @@ rules to the other summary fields.
 | `fuzz_diff` | One `summary.json` per family, including random. Retain `template`, `specs`, `passed`, `failures`, `comparisons` and `per_check`. Each check has `mode`, `mandatory`, `threshold`, `outcomes`, `actual_backend`, `matched_backend` and `cache`. Require 100 specs per family, 1,000 comparisons overall, and 25 matches and 25% coverage per runnable check or its stricter threshold. Require 25 backend matches each for BFS (rustc), JIT, forced interpreter and cold auto when selected by the template. Cold auto cannot reuse a cached runner. Only template-defined skips are allowed. |
 | `fuzztla` | Complete stock `AggregateSummary` including every shard. The sibling fields `matrix_run_id` and `matrix_attempt` identify the recorded GitHub run. Require at least two comparisons per shard, 100 overall and 25% coverage of attempted TLC-valid entries. Reject faults, unchecked entries, TLC-valid mismatches and soundness disagreements on rejected inputs. |
 | `cross_product` | `engines` is `["interp", "jit", "rustc"]`; a capture without it was made with the rustc cells switched off, so collect it again. The full sorted `tests` list includes all 12 combinations of packed, sparse, interned and nullable values with cold auto, JIT and rustc. |
-| `corpus` | Pinned `examples` and `previous` SHAs, plus `default`, `jit`, `cpu` and `cpu_jit`, each with its `requested` mode and CPU backend and `rows` keyed by configuration. Each row has `baseline` and `candidate` outcomes of `timeout`, `stopped` (with `backend`, `exit_code` and `stop` as `kind` or `kind:reason`) or an `answer` object with `verdict`, `exit_code`, the `backend` it answered on, its `origin` (`check`, `startup` for an error before search, `no_states` for a pass over a model with no states to search, or `init_fault` for Init's own `init_evaluation` error on the interpreter), `totals` (`counts` with `distinct`, `generated`, `depth`, or `unreported` for a failure without totals), `failure_sha256` over the violation and error identity, `witness` (`none`, or a `trace` digest with TLC's replay `confirmed`, `refuted` or `unavailable`) and `prints_sha256` over everything the run printed, in order: the search's prints, then the POSTCONDITIONs' (a report before 0.5 keeps the POSTCONDITIONs' only in `postcondition.printed`, a later one also ends `prints` with them, so both hash the same sequence). A run on a backend its configuration does not request fails, except Init's own fault on the interpreter, which runs any model the compiler declines because Init fails before the first state, and a stop there; only an error settled at startup with no search totals, or a `no_states` pass from 0.5 or later with zero `distinct`, `generated` and `depth`, may name no backend. A report before 0.5 names the CPU with no engine on a stop or a startup error, which counts as no backend; an answer the search gave must name its engine. Only exit 1 with `generation`, `capacity`, `encoding_overflow`, `generation:init_encoding`, `recount_limit`, `runner:unsupported` or `runner:unsettled` qualifies as a corpus refusal. Only a baseline before 0.5 can include `legacy` with its `version` and the `cpu_backend` echoed on a GPU run. Such a baseline may also stop at exit 1 with bare `runner` or `usage`. Neither stop counts as evidence. Faults and input rejections fail verification. Where `results/examples-oracle.tsv` records TLC's success, the candidate must give it, even if the previous release gave the same wrong answer; a candidate that stops after the previous release gave TLC's answer fails (a narrow stop may replace a wrong answer, and is not evidence), a timeout after any previous answer fails, and where both releases gave TLC's answer the prints, failure and witness must hold. Where two answers differ only in their prints, the collector runs the pinned TLC on the model and records `tlc_prints` on the row: `printed` with the SHA-256 of what TLC printed to standard output if its run gave the same exit code and every state count it reports, or `unavailable`. The row passes only if TLC printed exactly what the candidate did, whether or not the oracle records a success. Missing or `unavailable` evidence fails, and so does `tlc_prints` on any other row. Without an oracle the candidate may only repeat an answer the previous release gave, or replace a counterexample TLC refuted with a narrow refusal or the same answer with a confirmed counterexample (after a previous timeout or stop, any answer is allowed), and it is never evidence. It may also refuse a model listed in `xtask/src/verify/release_record/refusals.rs`, where the previous release copied a documented TLC soundness bug. Each entry names the model, the configurations, the exact wrong answer and the exact stop, so any other loss fails. A different counterexample passes only when TLC confirms both; a refuted one always fails. Require at least 25 answers verified against TLC per configuration. Diagnostic wording is excluded from the digests. |
+| `corpus` | Pinned `examples` and `previous` SHAs, plus `default`, `jit`, `cpu` and `cpu_jit`, each with its `requested` mode and CPU backend and `rows` keyed by configuration. Each row has `baseline` and `candidate` outcomes of `timeout`, `memory` (the run reached the memory limit), `stopped` (with `backend`, `exit_code` and `stop` as `kind` or `kind:reason`) or an `answer` object with `verdict`, `exit_code`, the `backend` it answered on, its `origin` (`check`, `startup` for an error before search, `no_states` for a pass over a model with no states to search, or `init_fault` for Init's own `init_evaluation` error on the interpreter), `totals` (`counts` with `distinct`, `generated`, `depth`, or `unreported` for a failure without totals), `failure_sha256` over the violation and error identity, `witness` (`none`, or a `trace` digest with TLC's replay `confirmed`, `refuted` or `unavailable`) and `prints_sha256` over everything the run printed, in order: the search's prints, then the POSTCONDITIONs' (a report before 0.5 keeps the POSTCONDITIONs' only in `postcondition.printed`, a later one also ends `prints` with them, so both hash the same sequence). A run on a backend its configuration does not request fails, except Init's own fault on the interpreter, which runs any model the compiler declines because Init fails before the first state, and a stop there; only an error settled at startup with no search totals, or a `no_states` pass from 0.5 or later with zero `distinct`, `generated` and `depth`, may name no backend. A report before 0.5 names the CPU with no engine on a stop or a startup error, which counts as no backend; an answer the search gave must name its engine. Only exit 1 with `generation`, `capacity`, `encoding_overflow`, `generation:init_encoding`, `recount_limit`, `runner:unsupported` or `runner:unsettled` qualifies as a corpus refusal. Only a baseline before 0.5 can include `legacy` with its `version` and the `cpu_backend` echoed on a GPU run. Such a baseline may also stop at exit 1 with bare `runner` or `usage`. Neither stop counts as evidence. Faults and input rejections fail verification. Where `results/examples-oracle.tsv` records TLC's success, the candidate must give it, even if the previous release gave the same wrong answer; a candidate that stops after the previous release gave TLC's answer fails (a narrow stop may replace a wrong answer, and is not evidence), a `timeout` or `memory` after any previous answer fails, a stop after a previous `timeout` or `memory` fails unless `results/corpus-accepted-stops.toml` lists it, and where both releases gave TLC's answer the prints, failure and witness must hold. Where two answers differ only in their prints, the collector runs the pinned TLC on the model and records `tlc_prints` on the row: `printed` with the SHA-256 of what TLC printed to standard output if its run gave the same exit code and every state count it reports, or `unavailable`. The row passes only if TLC printed exactly what the candidate did, whether or not the oracle records a success. Missing or `unavailable` evidence fails, and so does `tlc_prints` on any other row. Without an oracle the candidate may only repeat an answer the previous release gave, or replace a counterexample TLC refuted with a narrow refusal or the same answer with a confirmed counterexample (after a previous `timeout`, `memory` or stop, any answer is allowed), and it is never evidence. It may also refuse a model listed in `xtask/src/verify/release_record/refusals.rs`, where the previous release copied a documented TLC soundness bug. Each entry names the model, the configurations, the exact wrong answer and the exact stop, so any other loss fails. A different counterexample passes only when TLC confirms both; a refuted one always fails. Require at least 25 answers verified against TLC per configuration. Diagnostic wording is excluded from the digests. |
 
 Every fuzz tally includes `attempted`, `compared`, `matched`, `mismatched`, `refused`,
 `unsupported`, `timed_out`, `no_reference` and `skipped`. The verifier recomputes
@@ -852,6 +932,27 @@ std and the host with `-Zsanitizer=address` and then `-Zsanitizer=thread` (each 
 host's unit tests and its chaos and forced-spill suites, whose host runs are instrumented
 too; `--threads` (default `1,4,8`) keeps the instrumented chaos matrix small. It needs a
 nightly toolchain with `rust-src` and says how to install whichever is missing.
+
+`cargo xtask verify gpu --bin WARPSPEC --out DIR` runs the CUDA kernels of a built WarpSpec
+under compute-sanitizer's `memcheck`, `racecheck` and `synccheck`. `specs/gpu/sanitizer.toml`
+names small models for the search, symmetry, trace, simulation and liveness kernels, and each
+runs with direct PTX and with NVRTC. A run passes only if the GPU gave the listed answer and the
+tool's summary counts nothing. A tool that printed no summary fails the run. So that a blind tool
+cannot pass, kernels with a planted out-of-bounds write, shared-memory race and bad warp barrier
+run first and must be reported, and a program without CUDA must not count as clean.
+
+`racecheck` looks only at shared memory and `synccheck` only at barriers. The command disassembles
+the kernels each `memcheck` run cached, and where they hold neither, it records the tool as
+`not_applicable` with the reason. The planted kernels check that reading too. Today's kernels have no
+shared memory and no barrier, only shuffles over the full warp, so `memcheck` is the only tool that
+says anything about them. No tool sees a race on global memory, where the search keeps its tables,
+queues and counters, and the record lists that under `not_covered`.
+
+It starts only in a job of the GPU job queue, which sets `HOMEBASED_JOB_ID` and
+`CUDA_VISIBLE_DEVICES`. An empty `CUDA_VISIBLE_DEVICES` is no protection: compute-sanitizer starts
+its target without it. Every finished run is kept under `DIR/runs`, so a job that had to yield
+(exit 75) goes on from there, and `DIR/gpu.json` has all results with the binary's SHA-256, the
+GPU and the tool's version. A directory with another binary's runs is refused.
 
 ## Built-in models
 

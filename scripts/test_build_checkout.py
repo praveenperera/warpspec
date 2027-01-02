@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -19,6 +20,7 @@ def package(folder: Path, name: str, source: str, text: str, tables: str = "") -
     (folder / "src" / source).write_text(text)
 
 
+@unittest.skipIf(sys.platform == "darwin" and not shutil.which("jq"), "macOS has jq only since version 15")
 class SharedTarget(unittest.TestCase):
     def setUp(self) -> None:
         directory = tempfile.TemporaryDirectory()

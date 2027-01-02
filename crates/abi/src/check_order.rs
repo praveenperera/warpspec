@@ -53,6 +53,18 @@ impl TemporalGraph {
     }
 }
 
+/// Whether a finished breadth-first search looks for a cycle that violates a temporal property.
+/// TLC evaluates a property's predicates as it expands each state, and searches the finished
+/// graph for cycles afterwards (`LiveCheck.finalCheck`)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CycleSearch {
+    /// Search the finished graph
+    #[default]
+    Run,
+    /// TLC's `-lncheck off`: every other check runs, those on each state and step included
+    Skip,
+}
+
 /// The provisional cause carried by a level reduction, not proof of encounter order.
 /// Worker.run:165 tests deadlock after expansion; Worker.addElement:260 checks each
 /// invariant as its state arrives. Only ordered replay can compare different parents

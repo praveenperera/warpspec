@@ -5,6 +5,7 @@
 //! forced build, forced search and cold automatic search into typed evidence, once.
 //! - [`compare_completion`] compares two binaries.
 //! - [`compare_expected`] does too, and holds the candidate to independent evidence.
+//! - [`compare_partial`] does so process by process, where the three do not add up to receipts.
 //! - [`compare_limit`] holds one binary to a reviewed word limit and answer.
 //! - [`compare_search`] checks a search that is no admission evidence, such as the
 //!   diagnostic automatic run or the forced interpreter.
@@ -23,7 +24,7 @@ use std::path::{Path, absolute};
 use std::process::Command;
 use std::time::Duration;
 
-use color_eyre::eyre::{Result, WrapErr, bail, ensure};
+use color_eyre::eyre::{Result, WrapErr, bail, ensure, eyre};
 use serde::{Deserialize, Serialize};
 use warpspec_abi::{TrapClass, TrapReason};
 
@@ -64,6 +65,9 @@ pub struct Probe<'a> {
     pub limit: Duration,
     /// Options every mode gets, such as `--continue`
     pub flags: &'a [&'a str],
+    /// A folder the process finds by its name in its working directory, for a model that reads
+    /// files there
+    pub folder: Option<&'a Path>,
 }
 
 impl Probe<'_> {
@@ -101,6 +105,13 @@ impl Probe<'_> {
                 absolute(self.cfg)?,
             );
             let work = tempfile::tempdir()?;
+            if let Some(folder) = self.folder {
+                let folder = folder.canonicalize()?;
+                let name = folder
+                    .file_name()
+                    .ok_or_else(|| eyre!("a folder without a name"))?;
+                std::os::unix::fs::symlink(&folder, work.path().join(name))?;
+            }
             let probe = Probe {
                 bin: &bin,
                 spec: &spec,
@@ -345,6 +356,11 @@ impl Receipts {
         }
     }
 
+    /// Whether the three processes settle what the forced JIT did with the model
+    pub fn is_conclusive(&self) -> bool {
+        self.admission().is_some()
+    }
+
     /// Whether `accepts` takes every answer the forced and the automatic search gave
     fn answers(&self, accepts: impl Fn(&Answer) -> bool) -> bool {
         let auto = self.auto.as_ref().map(|search| &search.answer);
@@ -359,6 +375,48 @@ impl fmt::Display for Receipts {
             Some(search) => search.fmt(f),
             None => f.write_str("refused"),
         }
+    }
+}
+
+/// A reviewed reason for a process to end without evidence
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Gap {
+    Timeout,
+    Refusal,
+}
+
+/// What each of the three processes established by itself. One that did not finish or does not
+/// parse is `None`, so this can show a loss but never that a model is admitted
+#[derive(Debug, Default)]
+pub struct Partial {
+    build: Option<Admission>,
+    run: Option<(Admission, Option<Answer>)>,
+    auto: Option<SearchReceipt>,
+}
+
+impl Partial {
+    pub const MODES: [Mode; 3] = [Mode::Build, Mode::Jit, Mode::Auto];
+
+    pub fn automatic(&self) -> Option<&SearchReceipt> {
+        self.auto.as_ref()
+    }
+
+    /// Whether the process of `mode` left evidence
+    pub fn shows(&self, mode: Mode) -> bool {
+        match mode {
+            Mode::Build => self.build.is_some(),
+            Mode::Jit => self.run.is_some(),
+            Mode::Auto => self.auto.is_some(),
+            Mode::Diagnostic | Mode::Interp => false,
+        }
+    }
+
+    fn answers(&self) -> impl Iterator<Item = &Answer> {
+        let forced = self.run.as_ref().and_then(|(_, answer)| answer.as_ref());
+        forced
+            .into_iter()
+            .chain(self.auto.as_ref().map(|search| &search.answer))
     }
 }
 
@@ -526,6 +584,35 @@ pub fn compare_expected(
             }
         }
     }
+}
+
+/// Compares every process `reference` has evidence of with the same process of `candidate`, and
+/// every answer with `expected`. It finds what got worse in an incomplete row, so a caller must
+/// decide apart which processes the candidate may leave out
+pub fn compare_partial(reference: &Partial, expected: &Expected, candidate: &Partial) -> Change {
+    let agrees = |answer: &Answer| {
+        expected.admits(answer) && reference.answers().all(|old| expected.agree(old, answer))
+    };
+    if !candidate.answers().all(agrees) {
+        return Change::AnswerChanged;
+    }
+    if Partial::MODES
+        .iter()
+        .any(|mode| reference.shows(*mode) && !candidate.shows(*mode))
+    {
+        return Change::Undecided;
+    }
+    let run = |partial: &Partial| partial.run.as_ref().map(|(admission, _)| *admission);
+    let changes = [
+        reference.build.zip(candidate.build),
+        run(reference).zip(run(candidate)),
+    ]
+    .map(|pair| pair.map_or(Change::Same, |(from, to)| from.change(to)));
+    changes
+        .into_iter()
+        .find(|change| !change.holds())
+        .or_else(|| changes.into_iter().find(|change| *change != Change::Same))
+        .unwrap_or(Change::Same)
 }
 
 /// Requires the JIT to compile a model into at most `words` and give the reviewed answer
@@ -832,6 +919,7 @@ pub(super) fn panel(root: &Path, args: JitCoverageArgs) -> Result<()> {
             cfg: &cfg,
             limit: Duration::from_secs(args.timeout.get()),
             flags: &[],
+            folder: None,
         }) {
             Ok(r) => {
                 println!("{name} {label} {r}");

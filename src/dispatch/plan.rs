@@ -439,7 +439,32 @@ pub(super) fn preflight(r: &Request) -> Result<Plan, Refusal> {
         streams_from_interpreter: !matches!(r.mode, Mode::Continue)
             && (matches!(r.backend, Backend::Cpu(Cpu::Auto | Cpu::Interp))
                 || depth.is_none() && r.cpu_choice == CpuChoice::Preferred),
+<<<<<<< 8a7564f476a9cb68fcb3bd866ccadc7956451f6e
     })
+||||||| 7e32ce302
+    };
+    // a breadth-first search with no file of the command's own to write, on storage the
+    // interpreter has, and with no compile budget of the user's that must stop the check
+    plan.probes = matches!(r.mode, Mode::Bfs)
+        && plan.graph.is_none()
+        && r.dumps.traces().next().is_none()
+        && plan.interpreter().is_ok()
+        && !matches!(r.compile.max_temps, Some(GenerationLimit::Requested(_)))
+        && !r.compile.locks_capacity()
+        && r.compile.max_code_bytes.is_none();
+    Ok(plan)
+=======
+    };
+    // a breadth-first search with no file of the command's own to write, on storage the
+    // interpreter has, and with no compile budget of the user's that must stop the check
+    plan.probes = matches!(r.mode, Mode::Bfs)
+        && plan.graph.is_none()
+        && r.dumps.traces().next().is_none()
+        && plan.interpreter().is_ok()
+        && !matches!(r.compile.max_temps, Some(GenerationLimit::Requested(_)))
+        && r.compile.max_code_bytes.is_none();
+    Ok(plan)
+>>>>>>> 91f62232cf46e4e0d27d8b655573aaa8b28a7d88
 }
 
 #[cfg(test)]

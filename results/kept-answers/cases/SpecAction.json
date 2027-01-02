@@ -1,0 +1,241 @@
+{
+  "case": {
+    "id": "SpecAction",
+    "spec": "specs/regress/SpecAction.tla",
+    "cfg": "SpecAction"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "SpecAction.cfg": "be848edc58b2176169ed77ac4da2d1e491f0e24952a5b121dcfbcbf72ef8c0a0",
+    "SpecAction.tla": "32cddb6312d48d70f45176addf09359acf6c700dad3331d12f84049af231d389"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 151,
+        "counts": null,
+        "failure": {
+          "error": {
+            "invariant": null
+          }
+        },
+        "trace": [],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported by the interpreter: a SPECIFICATION with no [][Next]_vars"
+      }
+    },
+    "auto_cold": {
+      "stopped": {
+        "kind": "config",
+        "message": "TLC cannot handle this conjunct of the spec:\nan action outside [][Next]_vars"
+      }
+    },
+    "auto_warm": {
+      "stopped": {
+        "kind": "config",
+        "message": "TLC cannot handle this conjunct of the spec:\nan action outside [][Next]_vars"
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "config",
+        "message": "TLC cannot handle this conjunct of the spec:\nan action outside [][Next]_vars"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "config",
+        "message": "TLC cannot handle this conjunct of the spec:\nan action outside [][Next]_vars"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "config",
+        "message": "TLC cannot handle this conjunct of the spec:\nan action outside [][Next]_vars"
+      }
+    },
+    "auto_fp128": {
+      "stopped": {
+        "kind": "config",
+        "message": "TLC cannot handle this conjunct of the spec:\nan action outside [][Next]_vars"
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "config",
+        "message": "TLC cannot handle this conjunct of the spec:\nan action outside [][Next]_vars"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "config",
+        "message": "TLC cannot handle this conjunct of the spec:\nan action outside [][Next]_vars"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "config",
+        "message": "TLC cannot handle this conjunct of the spec:\nan action outside [][Next]_vars"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "config",
+        "message": "TLC cannot handle this conjunct of the spec:\nan action outside [][Next]_vars"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "config",
+        "message": "TLC cannot handle this conjunct of the spec:\nan action outside [][Next]_vars"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "config",
+        "message": "TLC cannot handle this conjunct of the spec:\nan action outside [][Next]_vars"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "config",
+        "message": "TLC cannot handle this conjunct of the spec:\nan action outside [][Next]_vars"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "config",
+        "message": "TLC cannot handle this conjunct of the spec:\nan action outside [][Next]_vars"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "config",
+        "message": "TLC cannot handle this conjunct of the spec:\nan action outside [][Next]_vars"
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "config",
+        "message": "TLC cannot handle this conjunct of the spec:\nan action outside [][Next]_vars"
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "config",
+        "message": "TLC cannot handle this conjunct of the spec:\nan action outside [][Next]_vars"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "config",
+        "message": "TLC cannot handle this conjunct of the spec:\nan action outside [][Next]_vars"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "config",
+        "message": "TLC cannot handle this conjunct of the spec:\nan action outside [][Next]_vars"
+      }
+    },
+    "auto_simulate": {
+      "stopped": {
+        "kind": "config",
+        "message": "TLC cannot handle this conjunct of the spec:\nan action outside [][Next]_vars"
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "config",
+        "message": "TLC cannot handle this conjunct of the spec:\nan action outside [][Next]_vars"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "config",
+        "message": "TLC cannot handle this conjunct of the spec:\nan action outside [][Next]_vars"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "config",
+        "message": "TLC cannot handle this conjunct of the spec:\nan action outside [][Next]_vars"
+      }
+    }
+  }
+}

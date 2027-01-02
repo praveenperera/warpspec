@@ -1,5 +1,5 @@
 //! NVRTC compiles the BFS program, prelude.cuh and bfs.cuh around a small model, to PTX and
-//! to a CUBIN; skipped with a note where no NVRTC is installed. Nothing here calls the CUDA
+//! to a CUBIN. The tests that need an installed NVRTC are ignored. Nothing here calls the CUDA
 //! driver
 
 #[path = "../../../tests/support/pipeline.rs"]
@@ -94,15 +94,8 @@ const KERNELS: [&str; 12] = [
     "ws_tr_ordered",
 ];
 
-fn nvrtc() -> Option<Nvrtc> {
-    match Nvrtc::load() {
-        Ok(n) => Some(n),
-        Err(e @ NvrtcError::Missing { .. }) => {
-            eprintln!("skipped: {e}");
-            None
-        }
-        Err(e) => panic!("{e}"),
-    }
+fn nvrtc() -> Nvrtc {
+    Nvrtc::load().unwrap_or_else(|e| panic!("{e}"))
 }
 
 /// The newest real and virtual targets this NVRTC compiles for, such as `sm_120` and
@@ -130,8 +123,9 @@ fn assert_no_calls(ptx: &str) {
 }
 
 #[test]
+#[ignore = "needs NVRTC: run with --ignored where it is installed"]
 fn compiles_a_bare_kernel_to_ptx_and_cubin() {
-    let Some(nvrtc) = nvrtc() else { return };
+    let nvrtc = nvrtc();
     let (real, virt) = targets(&nvrtc);
     let src = r#"extern "C" __global__ void bump(unsigned long long* p) { p[threadIdx.x] += 1; }"#;
 
@@ -147,8 +141,9 @@ fn compiles_a_bare_kernel_to_ptx_and_cubin() {
 }
 
 #[test]
+#[ignore = "needs NVRTC: run with --ignored where it is installed"]
 fn compiles_the_bfs_program_around_a_model() {
-    let Some(nvrtc) = nvrtc() else { return };
+    let nvrtc = nvrtc();
     let (real, virt) = targets(&nvrtc);
     let src = toy_source(false, TOY);
 
@@ -200,9 +195,18 @@ fn compiles_the_bfs_program_around_a_model() {
     Image::cubin(&sym_cubin).unwrap();
 }
 
-/// A compiled model with a VIEW lowers to CUDA with `meta.view` set and compiles under NVRTC
+/// A model with a VIEW lowers to CUDA with `meta.view` set, in the order a VIEW needs
 #[test]
-fn compiles_a_generated_model_with_a_view() {
+fn a_generated_model_with_a_view_lowers_to_cuda() {
+    let src = view_source();
+    assert!(
+        src.contains("#define WS_ORDERED_SEED 1"),
+        "VIEW model must enable WS_ORDERED_SEED"
+    );
+}
+
+/// The CUDA source of a model with a VIEW, whose fingerprints the VIEW collapses
+fn view_source() -> String {
     let tla = "---- MODULE CounterView ----\n\
          EXTENDS Integers\n\
          VARIABLES x, y\n\
@@ -268,13 +272,14 @@ fn compiles_a_generated_model_with_a_view() {
         "VIEW reaches emitted CUDA code"
     );
     let model = Model::from_runnable(&low.into_runnable()).unwrap();
-    let src = model.source().unwrap();
-    assert!(
-        src.contains("#define WS_ORDERED_SEED 1"),
-        "VIEW model must enable WS_ORDERED_SEED"
-    );
+    model.source().unwrap()
+}
 
-    let Some(nvrtc) = nvrtc() else { return };
+#[test]
+#[ignore = "needs NVRTC: run with --ignored where it is installed"]
+fn compiles_a_generated_model_with_a_view() {
+    let src = view_source();
+    let nvrtc = nvrtc();
     let (real, virt) = targets(&nvrtc);
     let ptx = nvrtc
         .compile(&src, "counter_view.cu", &options(&virt))
@@ -298,8 +303,9 @@ fn compiles_a_generated_model_with_a_view() {
 }
 
 #[test]
+#[ignore = "needs NVRTC: run with --ignored where it is installed"]
 fn reports_the_log_when_the_model_does_not_compile() {
-    let Some(nvrtc) = nvrtc() else { return };
+    let nvrtc = nvrtc();
     let (_, virt) = targets(&nvrtc);
     let broken_cu = TOY.replace("return n;", "return m;");
     match nvrtc.compile(&toy_source(false, &broken_cu), "broken.cu", &options(&virt)) {
@@ -310,8 +316,9 @@ fn reports_the_log_when_the_model_does_not_compile() {
 }
 
 #[test]
+#[ignore = "needs NVRTC: run with --ignored where it is installed"]
 fn compiles_a_64_bit_model_without_128_bit_integers() {
-    let Some(nvrtc) = nvrtc() else { return };
+    let nvrtc = nvrtc();
     let (real, _) = targets(&nvrtc);
     // the options on Windows, where NVRTC refuses --device-int128 for want of MSVC support
     let opts: Vec<String> = options(&real)
@@ -330,9 +337,10 @@ fn compiles_a_64_bit_model_without_128_bit_integers() {
 /// The prelude's 128-bit bit counts and 16-bit products, which tests/prelude.rs checks on the
 /// host, compile under NVRTC too
 #[test]
+#[ignore = "needs NVRTC: run with --ignored where it is installed"]
 #[cfg(not(windows))]
 fn compiles_the_wide_and_narrow_integer_helpers() {
-    let Some(nvrtc) = nvrtc() else { return };
+    let nvrtc = nvrtc();
     let (real, _) = targets(&nvrtc);
     let wide_cu = TOY.replace(
         "// what the trace kernels expand with: the same successors, each with the slot that built it
@@ -385,8 +393,9 @@ WS_FN ws_u32 invariants_hold(const State& s) {
 /// A target the installed NVRTC dropped (or never had) is refused before compiling, with the
 /// targets it does have
 #[test]
+#[ignore = "needs NVRTC: run with --ignored where it is installed"]
 fn refuses_a_target_nvrtc_does_not_support() {
-    let Some(nvrtc) = nvrtc() else { return };
+    let nvrtc = nvrtc();
     let archs = nvrtc.supported_archs().expect("NVRTC lists its targets");
     let low = warpspec_lir::lower_module(warpspec_gen::fixtures::width(1), "width1", Dialect::Cuda)
         .unwrap()
@@ -414,18 +423,16 @@ fn refuses_a_target_nvrtc_does_not_support() {
     }
 }
 
-/// A model whose CONSTRAINT prunes states TLC still checks compiles as the generator lowers
-/// it: the search's sink folds `sink.pruned`, the trace kernels record the failing pruned
-/// successors with their cursors, and the walks rank a pruned failure against the kept ones.
-/// Where no successor can break the CONSTRAINT, only Init's codes are left to check
-#[test]
-fn compiles_a_model_that_checks_its_pruned_states() {
-    let compiler = nvrtc();
-    for (name, init, next, init_codes, prunes_successors) in [
+/// Models whose CONSTRAINT prunes states TLC still checks. Where no successor can break the
+/// CONSTRAINT, only Init's codes are left to check
+fn pruning_models() -> Vec<(&'static str, Model)> {
+    [
         ("PrunedStep", "x = 0", "x' = (x + 1) % 4", &[][..], true),
         ("PrunedInit", "x \\in 0..3", "x' = (x + 1) % 3", &[1], false),
         ("PrunedBoth", "x \\in 0..3", "x' = (x + 1) % 4", &[1], true),
-    ] {
+    ]
+    .into_iter()
+    .map(|(name, init, next, init_codes, prunes_successors)| {
         let tla = format!(
             "---- MODULE {name} ----\nEXTENDS Naturals\nVARIABLE x\nInit == {init}\nNext == {next}\nSmall == x < 3\nInv == x # 3\n===="
         );
@@ -448,9 +455,27 @@ fn compiles_a_model_that_checks_its_pruned_states() {
         let codes = low.meta().pruned.codes().expect("checked pruned states");
         assert_eq!(codes.init, init_codes, "{name}");
         assert_eq!(low.code().contains(".pruned("), prunes_successors, "{name}");
-        let Some(nvrtc) = &compiler else { continue };
-        let (_, virt) = targets(nvrtc);
-        let model = Model::from_runnable(&low.into_runnable()).unwrap();
+        (name, Model::from_runnable(&low.into_runnable()).unwrap())
+    })
+    .collect()
+}
+
+/// The generator lowers the checks TLC makes of the states a CONSTRAINT prunes
+#[test]
+fn a_model_that_checks_its_pruned_states_lowers_to_cuda() {
+    assert_eq!(pruning_models().len(), 3);
+}
+
+/// A model whose CONSTRAINT prunes states TLC still checks compiles as the generator lowers
+/// it: the search's sink folds `sink.pruned`, the trace kernels record the failing pruned
+/// successors with their cursors, and the walks rank a pruned failure against the kept ones.
+/// Where no successor can break the CONSTRAINT, only Init's codes are left to check
+#[test]
+#[ignore = "needs NVRTC: run with --ignored where it is installed"]
+fn compiles_a_model_that_checks_its_pruned_states() {
+    let nvrtc = nvrtc();
+    let (_, virt) = targets(&nvrtc);
+    for (name, model) in pruning_models() {
         for program in [
             Program::Search,
             Program::Simulate(StepRule::Successor),

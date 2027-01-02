@@ -1,0 +1,255 @@
+{
+  "case": {
+    "id": "tlc-cases-rhs_cfg_value-M",
+    "spec": "tests/specs/tlc/cases/rhs_cfg_value/M.tla",
+    "cfg": "M"
+  },
+  "tlc_revision": "faafd1753",
+  "inputs": {
+    "M.cfg": "b3c0f4c1db2509e89c72e56069b69018049fe731417245f8086bce13887d6eb2",
+    "M.tla": "3762930f3069e0aa9690b6a2477f02b0cbf149492c2b0a7de785420c94f3efc0"
+  },
+  "tlc": {
+    "breadth": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "Inv"
+        },
+        "trace": [
+          {
+            "x": "0"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "continue": {
+      "answered": {
+        "exit": 0,
+        "counts": {
+          "generated": 2,
+          "distinct": 1,
+          "depth": 1
+        },
+        "failure": {
+          "invariant": "Inv"
+        },
+        "trace": [
+          {
+            "x": "0"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "deepening": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "Inv"
+        },
+        "trace": [
+          {
+            "x": "0"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "simulate": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "Inv"
+        },
+        "trace": [
+          {
+            "x": "0"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    },
+    "generate": {
+      "answered": {
+        "exit": 12,
+        "counts": null,
+        "failure": {
+          "invariant": "Inv"
+        },
+        "trace": [
+          {
+            "x": "0"
+          }
+        ],
+        "back_to": null,
+        "prints": [],
+        "trace_prints": [],
+        "registers": []
+      }
+    }
+  },
+  "baseline": "0.4.0",
+  "was": {
+    "interp": {
+      "stopped": {
+        "kind": "generation",
+        "message": "unsupported by the interpreter: the operator constant K, which the cfg gives a value"
+      }
+    },
+    "auto_cold": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes Len for K and also overrides Len: TLC reads Len's written body for K, or the value it gives Len, which the generator does not tell apart"
+      }
+    },
+    "auto_warm": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes Len for K and also overrides Len: TLC reads Len's written body for K, or the value it gives Len, which the generator does not tell apart"
+      }
+    },
+    "auto_unprobed": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes Len for K and also overrides Len: TLC reads Len's written body for K, or the value it gives Len, which the generator does not tell apart"
+      }
+    },
+    "jit": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes Len for K and also overrides Len: TLC reads Len's written body for K, or the value it gives Len, which the generator does not tell apart"
+      }
+    },
+    "jit_table": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes Len for K and also overrides Len: TLC reads Len's written body for K, or the value it gives Len, which the generator does not tell apart"
+      }
+    },
+    "auto_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes Len for K and also overrides Len: TLC reads Len's written body for K, or the value it gives Len, which the generator does not tell apart"
+      }
+    },
+    "jit_fp128": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes Len for K and also overrides Len: TLC reads Len's written body for K, or the value it gives Len, which the generator does not tell apart"
+      }
+    },
+    "auto_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes Len for K and also overrides Len: TLC reads Len's written body for K, or the value it gives Len, which the generator does not tell apart"
+      }
+    },
+    "jit_compact": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes Len for K and also overrides Len: TLC reads Len's written body for K, or the value it gives Len, which the generator does not tell apart"
+      }
+    },
+    "auto_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes Len for K and also overrides Len: TLC reads Len's written body for K, or the value it gives Len, which the generator does not tell apart"
+      }
+    },
+    "jit_spill": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes Len for K and also overrides Len: TLC reads Len's written body for K, or the value it gives Len, which the generator does not tell apart"
+      }
+    },
+    "auto_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes Len for K and also overrides Len: TLC reads Len's written body for K, or the value it gives Len, which the generator does not tell apart"
+      }
+    },
+    "jit_checkpoint": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes Len for K and also overrides Len: TLC reads Len's written body for K, or the value it gives Len, which the generator does not tell apart"
+      }
+    },
+    "auto_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes Len for K and also overrides Len: TLC reads Len's written body for K, or the value it gives Len, which the generator does not tell apart"
+      }
+    },
+    "jit_recover": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes Len for K and also overrides Len: TLC reads Len's written body for K, or the value it gives Len, which the generator does not tell apart"
+      }
+    },
+    "auto_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes Len for K and also overrides Len: TLC reads Len's written body for K, or the value it gives Len, which the generator does not tell apart"
+      }
+    },
+    "jit_continue": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes Len for K and also overrides Len: TLC reads Len's written body for K, or the value it gives Len, which the generator does not tell apart"
+      }
+    },
+    "auto_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes Len for K and also overrides Len: TLC reads Len's written body for K, or the value it gives Len, which the generator does not tell apart"
+      }
+    },
+    "jit_dfid": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes Len for K and also overrides Len: TLC reads Len's written body for K, or the value it gives Len, which the generator does not tell apart"
+      }
+    },
+    "auto_simulate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes Len for K and also overrides Len: TLC reads Len's written body for K, or the value it gives Len, which the generator does not tell apart"
+      }
+    },
+    "jit_simulate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes Len for K and also overrides Len: TLC reads Len's written body for K, or the value it gives Len, which the generator does not tell apart"
+      }
+    },
+    "auto_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes Len for K and also overrides Len: TLC reads Len's written body for K, or the value it gives Len, which the generator does not tell apart"
+      }
+    },
+    "jit_generate": {
+      "stopped": {
+        "kind": "generation",
+        "message": "the cfg substitutes Len for K and also overrides Len: TLC reads Len's written body for K, or the value it gives Len, which the generator does not tell apart"
+      }
+    }
+  }
+}

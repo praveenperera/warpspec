@@ -465,4 +465,30 @@ mod tests {
         .unwrap();
         assert_eq!(from_config(parsed).unwrap().base.tables.len(), 1);
     }
+
+    #[test]
+    fn point_values_refuse_mixed_arities() {
+        let mixed = syntax::parse("Main.cfg", "CONSTANTS\n  F(1) = 2\n  F(1, 2) = 3\n").unwrap();
+        let err = tables(&mixed).expect_err("two arities");
+        assert_eq!(
+            err.to_string(),
+            "the cfg gives the operator F 1 and 2 arguments"
+        );
+        assert!(matches!(err, CfgError::Config(_)));
+    }
+
+    #[test]
+    fn unsupported_cfg_entries_are_refused() {
+        for (src, want) in [
+            ("CONSTANT ++ = 3\nINIT Init\n", "++"),
+            ("CONSTANT N <- 3\nINIT Init\n", "replacement by 3"),
+        ] {
+            let parsed = syntax::parse("Main.cfg", src).unwrap();
+            let err = from_config(parsed).expect_err(src);
+            assert!(
+                matches!(err, CfgError::Unsupported(ref msg) if msg.contains(want)),
+                "{src}: {err:?}"
+            );
+        }
+    }
 }
