@@ -40,12 +40,10 @@ pub(super) fn interpret(
     // in the reverse of the order they took SIGTERM in
     let checkpoint = saves.map(|saves| saves.close(output));
     drop(counts);
-    let searched = match (searched, checkpoint.clone()) {
-        (Err(Stop::Paused(prints)), Some(saved)) => {
-            return Ok(Completion::Paused(saved, Some(prints)));
-        }
-        (searched, _) => searched,
-    };
+    if let Err(Stop::Paused(prints)) = searched {
+        let saved = checkpoint.ok_or_else(|| Stop::Fault("missing checkpoint evidence".into()))?;
+        return Ok(Completion::Paused(saved, Some(prints)));
+    }
     if let Err(stop) = &searched
         && let Some(hint) = room.hint(stop)
     {
