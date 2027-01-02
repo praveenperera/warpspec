@@ -114,7 +114,7 @@ fn comparisons_of_unlike_keys() {
     Case::regress("MapTypedKeys", "MapTypedKeysOther").declines(
         invariant_error("Other"),
         (2, 2, 1),
-        Decline::Identity,
+        Decline::Feature,
     );
     Case::regress("MapTupleModel", "MapTupleModelConst").stops(End::Refused, None, None);
     Case::regress("MapTupleSource", "MapTupleSourceSet").stops(End::Pass, Some((2, 4, 1)), None);

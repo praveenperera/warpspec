@@ -86,14 +86,16 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
     ) -> R<Evaluated> {
         let inner = super::unlabeled(sets);
-        if d.is_evaluated() {
+        let parts = match &inner.kind {
+            ExprKind::SetEnum(xs) => xs.as_slice(),
+            _ => std::slice::from_ref(sets),
+        };
+        // a union made at once tests each member against those before it
+        let kept =
+            (parts.iter()).any(|x| self.value_class(st, x, env).class.reduces() == Some(false));
+        if d.is_evaluated() && (kept || !self.union_walk(sets, env, st).reducible()) {
             // TLC puts the sets of a literal together as they are, sorting them only later
-            let evaluated = if let ExprKind::SetEnum(xs) = &inner.kind {
-                xs.as_slice()
-            } else {
-                std::slice::from_ref(sets)
-            };
-            for x in evaluated {
+            for x in parts {
                 self.value_by(x, env, st, Demand::Evaluated)?;
             }
             return self.discarded_set(id).map(Evaluated::from);

@@ -38,6 +38,10 @@ impl<'a> Spec<'a> {
         id: Option<ExprId>,
     ) -> R<Evaluated> {
         let vs = self.each_value(xs, env, st)?;
+        // TLC puts the members together as they are, sorting them only later
+        if d.is_evaluated() {
+            return self.discarded_set(id).map(Evaluated::from);
+        }
         self.members_compared(st, xs, &vs, env, id)?;
         let raw = RawEntries::Listed(vs.as_slice().into());
         if d.lists_whole()
@@ -969,7 +973,9 @@ impl<'a> Spec<'a> {
             match told {
                 Some(none) => empty |= none,
                 None => match (self.loose_members(e, env, st)?).filter(|set| !set.is_empty()) {
-                    Some(set) if empty => loose.push(set),
+                    Some(set) if empty => {
+                        self.listed_loosely(set, Asked::Nothing, id)?;
+                    }
                     Some(set) if untold.is_empty() => {
                         match self.listed_loosely(set, Asked::Empty, id)? {
                             Some(_) => loose.extend(self.loose_members(e, env, st)?),
@@ -986,20 +992,34 @@ impl<'a> Spec<'a> {
                 .op(self.tree.set(Vec::new()), id)
                 .map(|set| Some(CoreVal::Static(set)));
         }
-        if !empty && demand.lists_whole() {
-            match (&untold[..], loose.first()) {
-                ([], Some(_)) => {
-                    for set in loose {
-                        if let Some(xs) = self.listed_loosely(set, Asked::Each, id)? {
-                            self.sorted_together(&xs, id)?;
-                        }
+        if empty {
+            return Ok(None);
+        }
+        let asked = match demand.lists_whole() {
+            true => demand.of_operand(),
+            false => Demand::Opened,
+        };
+        let list = |s: &mut Self, i: usize| {
+            let (e, env) = untold[i];
+            let set = s.value_by(e, env, st, asked)?;
+            s.enumerable(set, id)
+        };
+        match &untold[..] {
+            [] if demand.lists_whole() => {
+                for set in loose {
+                    if let Some(xs) = self.listed_loosely(set, Asked::Each, id)? {
+                        self.sorted_together(&xs, id)?;
                     }
                 }
-                (&[(e, env)], _) => {
-                    self.value_by(e, env, st, demand.of_operand())?;
-                }
-                _ => {}
             }
+            [_] if demand.lists_whole() => {
+                list(self, 0)?;
+            }
+            // one TLC lists first may be empty, unless it fails as they all do
+            [_, ..] if self.each_raises(untold.len(), list)? => {
+                list(self, 0)?;
+            }
+            [] | [_, ..] => {}
         }
         Ok(None)
     }
@@ -1037,7 +1057,14 @@ impl<'a> Spec<'a> {
             } else {
                 Demand::Value
             };
-            let v = self.value_by(x, env, st, factor_demand)?;
+            let quiet = !self.facts.effects.at(x.id()).any();
+            let v = match self.or_declined(|s| s.value_by(x, env, st, factor_demand))? {
+                Some(v) => v,
+                None if quiet && demand.lists() && self.opens_fail((x, env), st, id)? => {
+                    return self.fails_unless_empty(raw, (x, env), id, st);
+                }
+                None => self.value_by(x, env, st, factor_demand)?,
+            };
             if !seen_static_empty {
                 match &v {
                     CoreVal::Static(c) if matches!(c.node(), Node::Set(ms) if ms.is_empty()) => {
@@ -1077,6 +1104,48 @@ impl<'a> Spec<'a> {
                 .map(CoreVal::Static);
         }
         self.dynamic_product(vals, id, move |s, members| s.make_seq(members, id))
+    }
+
+    /// Whether TLC fails opening the set `e`, whatever the state
+    fn opens_fail(
+        &mut self,
+        (e, env): (&'a Expr, &Env<'a>),
+        st: &St,
+        id: Option<ExprId>,
+    ) -> R<bool> {
+        self.each_raises(1, |s, _| {
+            let set = s.value_by(e, env, st, Demand::Opened)?;
+            s.enumerable(set, id)
+        })
+    }
+
+    /// A product TLC fails to list on the factor `e`, which it opens once none of the sets
+    /// `earlier` is empty
+    fn fails_unless_empty(
+        &mut self,
+        earlier: Vec<CoreVal>,
+        (e, env): (&'a Expr, &Env<'a>),
+        id: Option<ExprId>,
+        st: &St,
+    ) -> R<CoreVal> {
+        for set in &earlier {
+            let shape = self.shape(set);
+            if self.holds_sets(shape) != Some(true) {
+                return unsupported("a product whose factors may be no sets");
+            }
+        }
+        let mut empty = self.bool(false);
+        for set in &earlier {
+            empty = self.short(false, empty, |s| s.is_empty_set(set, id))?;
+        }
+        self.cond(
+            empty,
+            |s| s.op(s.tree.set(Vec::new()), id).map(CoreVal::Static),
+            |s| {
+                let set = s.value_by(e, env, st, Demand::Opened)?;
+                s.enumerable(set, id)
+            },
+        )
     }
 
     /// Lists a static function, record or Cartesian product set over `keys` and `choices`

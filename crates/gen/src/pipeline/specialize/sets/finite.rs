@@ -1,12 +1,12 @@
 //! `IsFiniteSet` of a set TLC keeps lazily, which asks the operands and lists none of them
 
 use warpspec_abi::FaultCause;
-use warpspec_sema::hir::{Expr, ExprId};
+use warpspec_sema::hir::{Expr, ExprId, ExprKind};
 
 use super::super::env::Env;
 use super::super::undo::Trial;
 use super::super::value::Demand;
-use super::super::{Halt, R, Spec, St, members, sorts};
+use super::super::{Halt, R, Spec, St, members, sorts, static_int};
 use super::SetVal;
 use crate::pipeline::analysis::{LazySet, SetClass, SetForm};
 use crate::pipeline::core_ir::{CoreVal, SetOp, Sort};
@@ -66,16 +66,6 @@ impl<'a> Spec<'a> {
         } else {
             form
         };
-        if !matches!(
-            form,
-            SetForm::Union { .. }
-                | SetForm::Intersect(..)
-                | SetForm::Difference(..)
-                | SetForm::Filter { .. }
-                | SetForm::IfSets(_)
-        ) {
-            return Ok(None);
-        }
         let finite = self.probe(|s| s.finite(form, st).map(Trial::Proof));
         let finite = match finite {
             Ok(finite) => finite,
@@ -132,7 +122,11 @@ impl<'a> Spec<'a> {
             },
             // a product of sets asks each, and whether it is empty, which an operation that
             // tests its members may fail to tell
-            SetForm::FuncSet(a, b) => self.finite_product([*a, *b], st)?,
+            SetForm::FuncSet(a, b) => match self.finite_product([*a, *b], st)? {
+                // one function is finite over any domain where its range has one member
+                Finite::No => Finite::Unknown,
+                finite => finite,
+            },
             SetForm::Product(parts) => self.finite_product(parts, st)?,
             SetForm::RecordSet(fields) => {
                 self.finite_product(fields.into_iter().map(|(_, s)| s), st)?
@@ -164,18 +158,52 @@ impl<'a> Spec<'a> {
         factors: impl IntoIterator<Item = SetForm<'a, Env<'a>>>,
         st: &St,
     ) -> R<Finite> {
+        // what it gives where no factor is empty, and whether one before may be
+        let (mut all, mut may_be_empty) = (Finite::Yes, false);
         for factor in factors {
-            let plain = matches!(factor, SetForm::Interval(..) | SetForm::Value { .. });
-            if !plain || self.finite(factor, st)? != Finite::Yes {
-                return Ok(Finite::Unknown);
+            let empty = self.told_empty(&factor, st)?;
+            let finite = self.finite(factor, st)?;
+            match (finite, empty) {
+                (Finite::Yes, Some(true)) => return Ok(Finite::Yes),
+                (Finite::Yes, Some(false)) => {}
+                (Finite::Yes, None) => may_be_empty = true,
+                (Finite::No, _) => all = Finite::No,
+                (Finite::Fails, _) if !may_be_empty => return Ok(Finite::Fails),
+                (Finite::Fails | Finite::Unknown, _) => return Ok(Finite::Unknown),
             }
         }
-        Ok(Finite::Yes)
+        Ok(match (all, may_be_empty) {
+            (Finite::No, true) => Finite::Unknown,
+            (_, _) => all,
+        })
+    }
+
+    /// Whether TLC finds a factor empty, where it asks that without sorting it
+    fn told_empty(&mut self, factor: &SetForm<'a, Env<'a>>, st: &St) -> R<Option<bool>> {
+        if let SetForm::Interval(lo, hi, env) = factor {
+            let ends = self.or_declined(|s| Ok([s.value(lo, env, st)?, s.value(hi, env, st)?]))?;
+            return Ok(ends.and_then(|[lo, hi]| Some(static_int(&lo)? > static_int(&hi)?)));
+        }
+        if let SetForm::Value { expr, frames, .. } = factor {
+            if let ExprKind::SetEnum(xs) = &expr.kind {
+                return Ok(Some(xs.is_empty()));
+            }
+            if let Some(CoreVal::Static(v)) = self.or_declined(|s| s.value(expr, frames, st))? {
+                return Ok(members(&v).map(|xs| xs.is_empty()));
+            }
+        }
+        Ok(None)
     }
 
     fn finite_value(&mut self, e: &'a Expr, env: &Env<'a>, class: SetClass, st: &St) -> R<Finite> {
+        // a set TLC lists already is finite, whether or not one value holds its members
+        if self.value_class(st, e, env).always_reduces() {
+            return Ok(Finite::Yes);
+        }
         let v = self.value(e, env, st)?;
         let set = match &v {
+            // TLC calls a tuple or a record finite, and some functions it holds
+            _ if sorts::kind_of(&v) == Some(sorts::Kind::Function) => None,
             CoreVal::Static(c) => Some(members(c).is_some()),
             CoreVal::Dynamic(_, Sort::Set(_)) => Some(true),
             CoreVal::Dynamic(..) => (sorts::kind_of(&v).is_some()).then_some(false),

@@ -19,8 +19,8 @@ use std::fmt::Write as _;
 
 use parity::{Case, Counts, Decline, End, MisguessRun, Outcome, Reference, on_checker_stack};
 use warpspec_abi::RaisedKind;
-use warpspec_interp::{CheckError, NextCause, Pruner, Verdict};
-use warpspec_value::{TlcError, TlcException};
+use warpspec_interp::{Pruner, Verdict};
+use warpspec_value::TlcException;
 
 /// Helper module used by `INSTANCE` contexts so two operators share one substituted expression
 const HELPER_MODULE: &str = "\
@@ -44,9 +44,6 @@ enum ProbeExpect {
     CoreError,
     /// Raises a standard-module error (`RaisedKind::Module`, exit 255 in `Next` / exit 76 in `Inv`)
     ModuleError,
-    /// Interpreter currently refuses the expression when compared via `probe.test` (known
-    /// pre-existing refusal gap; `ViewMerge` evaluates `probe.expr` directly and raises `CoreError`)
-    InterpRefused,
 }
 
 /// One operator or error-class probe parameterized by an integer state expression `p` (0 = safe
@@ -1241,21 +1238,18 @@ const SHORT_CIRCUIT_PROBES: &[Probe] = &[
 ///
 /// 2. `SetCupWrongType` (`({0} \cup (IF x = 0 THEN {1} ELSE 2)) = {0, 1}`):
 ///    - TLC (`tla2tools.jar`): exit 75 (`Core`) in `Next`, exit 76 (`InvariantError`) in `Inv`, `(2, 2, 2)`.
-///    - Interpreter (`warpspec-interp`): `End::Refused`.
-///    - Compiled (`warpspec-gen`): matches TLC (`NextError(EvalError)` in `Next`, `InvariantError("Inv")`
-///      in `Inv`), disagreeing only with the interpreter's refusal.
+///    - Interpreter (`warpspec-interp`) and compiled (`warpspec-gen`): match TLC
+///      (`NextError(EvalError)` in `Next`, `InvariantError("Inv")` in `Inv`).
 ///
 /// 3. `BigUnionWrongType` (`(UNION (IF x = 0 THEN {{0}} ELSE {1})) = {0}`):
 ///    - TLC (`tla2tools.jar`): exit 75 (`Core`) in `Next`, exit 76 (`InvariantError`) in `Inv`, `(2, 2, 2)`.
-///    - Interpreter (`warpspec-interp`): `End::Refused`.
-///    - Compiled (`warpspec-gen`): matches TLC (`NextError(EvalError)` in `Next`, `InvariantError("Inv")`
-///      in `Inv`), disagreeing only with the interpreter's refusal.
+///    - Interpreter (`warpspec-interp`) and compiled (`warpspec-gen`): match TLC
+///      (`NextError(EvalError)` in `Next`, `InvariantError("Inv")` in `Inv`).
 ///
 /// 4. `BigUnionNonSetWrongType` (`(UNION (IF x = 0 THEN {{0}} ELSE 1)) = {0}`):
 ///    - TLC (`tla2tools.jar`): exit 75 (`Core`) in `Next`, exit 76 (`InvariantError`) in `Inv`, `(2, 2, 2)`.
-///    - Interpreter (`warpspec-interp`): `End::Refused`.
-///    - Compiled (`warpspec-gen`): matches TLC (`NextError(EvalError)` in `Next`, `InvariantError("Inv")`
-///      in `Inv`), disagreeing only with the interpreter's refusal.
+///    - Interpreter (`warpspec-interp`) and compiled (`warpspec-gen`): match TLC
+///      (`NextError(EvalError)` in `Next`, `InvariantError("Inv")` in `Inv`).
 const KNOWN_MASTER_BUG_PROBES: &[Probe] = &[
     Probe {
         name: "SubsetWrongType",
@@ -1273,7 +1267,7 @@ const KNOWN_MASTER_BUG_PROBES: &[Probe] = &[
         expr: "{0} \\cup (IF {p} = 0 THEN {1} ELSE 2)",
         test: "{r} = {0, 1}",
         mixed_alt: "<<0>>",
-        expect: ProbeExpect::InterpRefused,
+        expect: ProbeExpect::CoreError,
     },
     Probe {
         name: "BigUnionWrongType",
@@ -1282,7 +1276,7 @@ const KNOWN_MASTER_BUG_PROBES: &[Probe] = &[
         expr: "UNION (IF {p} = 0 THEN {{0}} ELSE {1})",
         test: "{r} = {0}",
         mixed_alt: "<<0>>",
-        expect: ProbeExpect::InterpRefused,
+        expect: ProbeExpect::CoreError,
     },
     Probe {
         name: "BigUnionNonSetWrongType",
@@ -1291,7 +1285,7 @@ const KNOWN_MASTER_BUG_PROBES: &[Probe] = &[
         expr: "UNION (IF {p} = 0 THEN {{0}} ELSE 1)",
         test: "{r} = {0}",
         mixed_alt: "<<0>>",
-        expect: ProbeExpect::InterpRefused,
+        expect: ProbeExpect::CoreError,
     },
 ];
 
@@ -1348,22 +1342,6 @@ fn expected_reference(ctx: Context, probe: &Probe) -> ExpectedRef {
         (Context::PrunedFalseBefore, _) => ExpectedRef {
             end: End::Pass,
             counts: Some((2, 2, 2)),
-            fault: None,
-        },
-        // `ViewMerge` evaluates `probe.expr` directly (without `probe.test`), so the 3
-        // `InterpRefused` set probes raise `Core` `NextError` in `ViewMerge` rather than refusing
-        (Context::ViewMerge, ProbeExpect::InterpRefused) => ExpectedRef {
-            end: End::NextError,
-            counts: Some((1, 2, 1)),
-            fault: Some(ExpectedFault::Next {
-                raised: RaisedKind::Core,
-                pruner: None,
-            }),
-        },
-        // Interpreter refuses these 3 set probes in every other active evaluation context
-        (_, ProbeExpect::InterpRefused) => ExpectedRef {
-            end: End::Refused,
-            counts: None,
             fault: None,
         },
         // Direct and wrapper Next contexts where x: 0 -> 1 -> 2 when probe holds at x = 1
@@ -1759,48 +1737,6 @@ fn diff_exact_declined(
     Some(lines.join("\n"))
 }
 
-/// TLC's answer for the set errors the interpreter refuses. Check the refusal separately so
-/// it cannot stand in for the compiled verdict, error class or counts
-fn pinned_set_error(ctx: Context, probe: &Probe) -> Option<(Reference, Option<Verdict>)> {
-    if probe.expect != ProbeExpect::InterpRefused {
-        return None;
-    }
-    let raised = |cause| {
-        Some(Verdict::NextError {
-            action: Some("Next".into()),
-            message: CheckError::Raised(TlcError::Eval(probe.expr("x"))),
-            cause,
-            keep_call_stack: Default::default(),
-            then_deadlocked: false,
-        })
-    };
-    let (end, counts, verdict) = match ctx {
-        Context::DirectInv | Context::IfMixed => {
-            (End::InvariantError("Inv".into()), (2, 2, 2), None)
-        }
-        Context::DirectNext
-        | Context::InstanceTop
-        | Context::LetRepeated
-        | Context::OpRepeated
-        | Context::QuantCommaExists => (End::NextError, (2, 2, 2), raised(NextCause::Eval)),
-        Context::InNextPrimed => (End::NextError, (1, 1, 1), raised(NextCause::Eval)),
-        Context::PrunedConstraint => (
-            End::NextError,
-            (1, 2, 1),
-            raised(NextCause::ConstraintEval(Pruner::Constraint)),
-        ),
-        _ => return None,
-    };
-    Some((
-        Reference {
-            end,
-            counts: Some(counts),
-            prints: Vec::new(),
-        },
-        verdict,
-    ))
-}
-
 impl MatrixStats {
     fn run_cells(&mut self, contexts: &[Context], probes: &[Probe]) {
         for &ctx in contexts {
@@ -1823,11 +1759,7 @@ impl MatrixStats {
                         self.declined.insert(cell, why.clone());
                     }
                     Some(Ok(model)) => {
-                        let outcome = match pinned_set_error(ctx, probe) {
-                            Some((answer, error)) => model.strict_outcome(&answer, error.as_ref()),
-                            None => model.strict_outcome(&ran.reference, verdict.as_ref()),
-                        };
-                        match outcome {
+                        match model.strict_outcome(&ran.reference, verdict.as_ref()) {
                             Outcome::Agrees => self.compiled_agreed += 1,
                             Outcome::Declined(why) => {
                                 self.declined.insert(cell, why);
@@ -1941,13 +1873,6 @@ fn set_and_mixed_kind_matrix() {
     const EXPECTED_DECLINED: &[(&str, Decline)] =
         &[("ViewMerge_CrossWrongType", Decline::Interned)];
     const EXPECTED_STOPPED: &[&str] = &[
-        "DirectInv_CrossWrongType",
-        "DirectNext_CrossWrongType",
-        "IfMixed_CrossWrongType",
-        "InstanceTop_CrossWrongType",
-        "LetRepeated_CrossWrongType",
-        "OpRepeated_CrossWrongType",
-        "QuantCommaExists_CrossWrongType",
         "ViewMerge_EqMixedKind",
         "ViewMerge_InMixedKind",
         "ViewMerge_InWrongType",
@@ -2067,7 +1992,7 @@ fn extra_context_variants_control_view_matrix() {
     });
 }
 
-/// The interpreter refuses three set probes. Require the compiled answers to match TLC
+/// Both the interpreter and the compiled model give TLC's error for a set operation on no set
 #[test]
 fn known_master_bug_set_error_class_and_refusal_parity() {
     const EXPECTED_DECLINED: &[(&str, Decline)] = &[

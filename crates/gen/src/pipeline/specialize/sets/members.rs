@@ -3,7 +3,7 @@
 
 use warpspec_abi::FaultCause;
 use warpspec_sema::hir::{Expr, ExprId, ExprKind};
-use warpspec_value::canon::{CanonValue, Node, OpError, ops};
+use warpspec_value::canon::{self, CanonValue, Node, OpError, ops};
 
 use super::super::env::{Bound, Env};
 use super::super::value::{Demand, mixed};
@@ -175,6 +175,31 @@ impl<'a> Spec<'a> {
         };
         let mut kinds = xs.iter().filter_map(sorts::kind_of_value).peekable();
         kinds.peek().is_some() && kinds.all(|k| k != kind)
+    }
+
+    /// Whether TLC fails looking for `x` among `values` in whatever order it holds them, as
+    /// [`Self::of_another_kind`] tells of a set. Declines where it may fail in some order only
+    fn fails_in_any_order(&self, x: &CoreVal, values: &[CoreVal], id: Option<ExprId>) -> R<bool> {
+        let compares = |v: &CoreVal| match (x, v) {
+            (CoreVal::Static(x), CoreVal::Static(v)) => canon::eq(self.tree, x, v).is_ok(),
+            (CoreVal::Dynamic(..), _) | (_, CoreVal::Dynamic(..)) => {
+                self.settles(&sorts::of(x), &sorts::of(v))
+            }
+        };
+        if values.iter().all(compares) {
+            return Ok(false);
+        }
+        let other = |v: &CoreVal| match (sorts::kind_of(x), v) {
+            (None, _) | (_, CoreVal::Dynamic(..)) => false,
+            (Some(kind), CoreVal::Static(v)) => sorts::kind_of_value(v) != Some(kind),
+        };
+        if values.iter().all(other) {
+            return Ok(true);
+        }
+        mixed(
+            id,
+            "membership in an enumeration of several kinds whose order is not told".into(),
+        )
     }
 
     /// Whether every member `op` tests is of another kind than those it tests it against
@@ -534,7 +559,27 @@ impl<'a> Spec<'a> {
                         s.member(x.clone(), &parts[i], x_kind, st, id)
                     })
                 } else {
-                    let fails = matches!(&**set, SetVal::Value(v) if self.of_another_kind(&x, v));
+                    let fails = match &**set {
+                        SetVal::Value(v) => self.of_another_kind(&x, v),
+                        SetVal::Listed(values) => self.fails_in_any_order(&x, values, id)?,
+                        SetVal::Opaque
+                        | SetVal::Doubtful(_)
+                        | SetVal::Nat
+                        | SetVal::Int
+                        | SetVal::Strings
+                        | SetVal::Interval(..)
+                        | SetVal::Sequences(_)
+                        | SetVal::Subset(_)
+                        | SetVal::FuncSet(..)
+                        | SetVal::Union(_)
+                        | SetVal::Either { .. }
+                        | SetVal::Intersect(..)
+                        | SetVal::Difference(..)
+                        | SetVal::RecordSet(_)
+                        | SetVal::Product(_)
+                        | SetVal::Filter { .. }
+                        | SetVal::Sourced(_) => false,
+                    };
                     self.walked(false, fails, id, |s| {
                         s.member(x.clone(), set, x_kind, st, id)
                     })

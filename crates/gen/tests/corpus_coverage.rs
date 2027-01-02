@@ -31,6 +31,8 @@ fn configured_processes_keep_a_listed_domain() {
     });
 }
 
+/// TLC cannot sort a domain of numbers and a string, nor of a typed model value and a string, so
+/// Init fails before it gives a state
 #[test]
 fn interval_replacements_and_typed_model_mismatches_still_decline() {
     on_checker_stack(|| {
@@ -39,7 +41,7 @@ fn interval_replacements_and_typed_model_mismatches_still_decline() {
             Case::new("Client", CLIENT, &cfg).declines(
                 End::InitError,
                 (0, 0, 0),
-                Decline::Identity,
+                Decline::InitialEvaluation,
             );
         }
     });

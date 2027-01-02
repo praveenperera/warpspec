@@ -137,8 +137,6 @@ impl<'a> Spec<'a> {
                 self.union_operand(a, env, st, Demand::Value)?
             } else if b == B::Cardinality {
                 self.value_by(a, env, st, Demand::Normalized)?
-            } else if b == B::IsFiniteSet {
-                self.listed(a, env, st)?
             } else if b == B::Subseteq && i == 0 {
                 match self.or_declined(|s| s.listed(a, env, st))? {
                     Some(left) => left,
@@ -355,6 +353,10 @@ impl<'a> Spec<'a> {
             },
             B::IsFiniteSet => match arg(0) {
                 CoreVal::Static(s) if members(&s).is_some() => Ok(self.bool(true)),
+                // a tuple or record is finite to TLC, and a function it keeps by its rule is not
+                v if sorts::kind_of(&v) == Some(sorts::Kind::Function) => {
+                    unsupported("IsFiniteSet of a function")
+                }
                 CoreVal::Static(s) => self.fail(
                     FaultCause::EvalError,
                     format!("Attempted to check if {s} is a finite set"),

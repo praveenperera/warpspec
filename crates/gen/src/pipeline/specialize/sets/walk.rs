@@ -3,11 +3,11 @@
 
 use warpspec_abi::{FaultCause, TrapReason};
 use warpspec_sema::hir::{BuiltinId, Expr, ExprId, ExprKind};
-use warpspec_value::canon::{CanonValue, ops};
+use warpspec_value::canon::{self, CanonValue, CheckError, ops};
 
 use super::super::env::Env;
 use super::super::value::Demand;
-use super::super::{Fails, Halt, MAX_UNROLL, R, Spec, St, Trial, members};
+use super::super::{Fails, Halt, MAX_UNROLL, R, Spec, St, Trial, members, sorts};
 use crate::pipeline::core_ir::{CoreVal, FaultSite, SiteCause, stmts_need_runtime};
 
 /// What one member's test does on every path
@@ -18,6 +18,16 @@ enum Tested {
     Raises(FaultCause),
     /// What it does depends on the state
     Open,
+}
+
+/// What a search for a value in a set it is not in does
+enum Joins {
+    /// Each comparison tells the two apart
+    Compared,
+    /// It fails on a member such as this one, whichever it compares first
+    Clashes(CanonValue),
+    /// It may fail, as it goes
+    Untold,
 }
 
 /// Members no one value holds together, with those TLC sorts together
@@ -35,11 +45,15 @@ enum Sorts {
     Opened,
     /// Once its walk reaches the part
     Reached,
+    /// As it makes the set, whose members it compares
+    Made,
 }
 
 /// What TLC asks a set it keeps for
 #[derive(Clone, Copy)]
 pub(in crate::pipeline::specialize) enum Asked {
+    /// Nothing but its value
+    Nothing,
     /// Whether it has a member
     Empty,
     /// Its members, as long as none ends the walk
@@ -64,8 +78,9 @@ impl Loose {
     /// What TLC sorts where a larger set opens this one at `when`
     fn sorted_by(&self, when: Sorts) -> Vec<(Sorts, Vec<CanonValue>)> {
         let opened = |own: Sorts| match (own, when) {
-            (Sorts::Reached, _) | (_, Sorts::Reached) => Sorts::Reached,
-            (Sorts::Listed | Sorts::Opened, Sorts::Listed | Sorts::Opened) => when,
+            (Sorts::Made, _) => Sorts::Made,
+            (Sorts::Reached, _) => Sorts::Reached,
+            (Sorts::Listed | Sorts::Opened, _) => when,
         };
         (self.sorts.iter())
             .map(|(own, members)| (opened(*own), members.clone()))
@@ -303,14 +318,24 @@ impl<'a> Spec<'a> {
                     },
                     Err(h @ Halt::Halted(_)) => return Err(h),
                 };
+                let before = all.len();
                 for x in xs {
-                    if !all.contains(&x) {
-                        all.push(x);
+                    if all.contains(&x) {
+                        continue;
                     }
+                    if eager == Some(true) {
+                        match s.joins(&x, &all[..before]) {
+                            Joins::Compared => {}
+                            Joins::Clashes(y) => sorts.push((Sorts::Made, vec![y, x.clone()])),
+                            Joins::Untold => return Ok(None),
+                        }
+                    }
+                    all.push(x);
                 }
             }
-            // TLC sorts the sets of a UNION, which may fail before it takes any member
+            // TLC sorts the sets of a UNION it keeps, which may fail before it takes any member
             let sorts_sets = *op == BuiltinId::BigUnion
+                && eager != Some(true)
                 && (values.len() != parts.len() || s.set_order(&values, None)?.is_none());
             if sorts_sets {
                 return Ok(None);
@@ -331,6 +356,25 @@ impl<'a> Spec<'a> {
             Err(Halt::Fails(_) | Halt::Decline(_)) => Ok(Trial::Proof(None)),
             Err(h @ Halt::Halted(_)) => Err(h),
         })
+    }
+
+    /// What TLC does looking for `x`, which is no member of `all`, in the set of those
+    fn joins(&self, x: &CanonValue, all: &[CanonValue]) -> Joins {
+        let mut clash = None;
+        let mut compared = false;
+        for y in all {
+            match canon::eq(self.tree, x, y) {
+                // a model value compares with every kind, and sorting puts it before them
+                Ok(_) => compared |= sorts::kind_of_value(y).is_some(),
+                Err(CheckError::Tlc(_)) => clash = Some(y.clone()),
+                Err(CheckError::Decline(_)) => return Joins::Untold,
+            }
+        }
+        match clash {
+            None => Joins::Compared,
+            Some(y) if !compared => Joins::Clashes(y),
+            Some(_) => Joins::Untold,
+        }
     }
 
     /// The tuples of a product with a factor whose members no one value holds
@@ -365,6 +409,7 @@ impl<'a> Spec<'a> {
         if told.iter().any(Vec::is_empty) {
             sorts
                 .iter_mut()
+                .filter(|(when, _)| !matches!(when, Sorts::Made))
                 .for_each(|(when, _)| *when = Sorts::Reached);
         }
         let rows = rows.into_iter().map(|row| self.tree.seq(row));
@@ -382,10 +427,12 @@ impl<'a> Spec<'a> {
     ) -> R<Option<Vec<CanonValue>>> {
         for (when, members) in &set.sorts {
             match (when, asked) {
-                (Sorts::Opened, _)
+                (Sorts::Made, _)
+                | (Sorts::Opened, Asked::Empty | Asked::First | Asked::Each)
                 | (Sorts::Listed, Asked::First | Asked::Each)
                 | (Sorts::Reached, Asked::Each) => self.sorted_together(members, id)?,
-                (Sorts::Listed, Asked::Empty) => {}
+                (Sorts::Listed, Asked::Empty | Asked::Nothing)
+                | (Sorts::Opened | Sorts::Reached, Asked::Nothing) => {}
                 (Sorts::Reached, Asked::Empty | Asked::First) => {
                     if self.tree.set(members.clone()).is_err() {
                         return Ok(None);

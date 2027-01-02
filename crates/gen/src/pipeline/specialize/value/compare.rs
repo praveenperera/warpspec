@@ -212,13 +212,19 @@ impl<'a> Spec<'a> {
         let (x, y) = if let Some(c) = self.unbuilt(a, env, st) {
             self.forced_operands(&c, b, env, st, id)?
         } else {
-            let a_demand =
-                if !self.facts.effects.at(b.id()).any() && !self.may_raise_non_eval(b, st, 16) {
-                    eq_demand
-                } else {
-                    Demand::Value
-                };
-            let x = self.value_by(a, env, st, a_demand)?;
+            let quiet = !self.facts.effects.at(b.id()).any();
+            let x = if quiet && !self.may_raise_non_eval(b, st, 16) {
+                self.value_by(a, env, st, eq_demand)?
+            } else if let Some(x) = self.or_declined(|s| s.value(a, env, st))? {
+                x
+            } else if quiet && self.value_class(st, a, env).class.reduces() == Some(false) {
+                for operand in [a, b] {
+                    self.value_by(operand, env, st, Demand::Evaluated)?;
+                }
+                self.value_by(a, env, st, eq_demand)?
+            } else {
+                self.value(a, env, st)?
+            };
             if sorts::of(&x) == Sort::Model && model_member(&x, self.types.typed()) == Some(false) {
                 if let Some(c) = self.unbuilt(b, env, st) {
                     self.bind_sets(c.binds, &c.env, st, Demand::Value, id)?;

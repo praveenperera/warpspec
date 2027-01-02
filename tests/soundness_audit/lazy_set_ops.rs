@@ -1026,3 +1026,48 @@ fn an_operand_is_evaluated_before_an_earlier_one_is_listed() {
         );
     }
 }
+
+/// A part of a set TLC keeps gives no error and keeps no run from its answer until something tests
+/// or lists it, whatever its members. Making a `UNION` of enumerations compares theirs at once
+#[test]
+fn a_part_no_value_holds_matters_only_once_it_is_tested() {
+    check_formulas(
+        &[
+            ("LiteralFirst", r"V \in ((V \ {1}) \cup {<<1, {}>>, 1, V})"),
+            ("WrittenOrder", r"2 \in ((V \ {1}) \cup {2, <<1, {}>>, V})"),
+            ("UnionOfSets", r"[{} -> UNION {{1}, {2}}] # {}"),
+        ],
+        &[
+            ("TwoOfNoSet", r"([a : (1..2) \X V, b : V]) \subseteq {1}"),
+            ("ErrorFirst", r"2 \in ((V \ {1}) \cup {<<1, {}>>, 2})"),
+            ("UnionMadeAtOnce", r"[{} -> UNION {{1}, {{}}}] = {}"),
+            ("FunctionsUnlike", r"[V -> 1..2] # {1 \div 2}"),
+            (
+                "AfterChosen",
+                r"\A e \in ((IF x = 0 THEN 1..2 ELSE BOOLEAN) \X (BOOLEAN \cup V)) : TRUE",
+            ),
+        ],
+    );
+}
+
+/// `IsFiniteSet` asks each part and lists none, so members TLC could not sort do not matter to
+/// it. A product ends at its first empty factor
+#[test]
+fn asking_whether_a_set_is_finite_sorts_nothing() {
+    check_formulas(
+        &[
+            ("TwoKinds", r"IsFiniteSet({1, {}})"),
+            ("Powerset", r"IsFiniteSet(SUBSET {1, {}})"),
+            ("Product", r"IsFiniteSet({1, {}} \X {1})"),
+            ("EndsAtEmpty", r"IsFiniteSet({} \X V)"),
+            ("NoArguments", r"IsFiniteSet([{} -> V])"),
+        ],
+        &[
+            ("NestedUnion", r"IsFiniteSet(S \cup (BOOLEAN \cup V))"),
+            ("PowersetOfNoSet", r"IsFiniteSet(SUBSET (SUBSET V))"),
+            ("AskedBeforeEmpty", r"IsFiniteSet(V \X {})"),
+            ("Functions", r"IsFiniteSet([1..2 -> V])"),
+            ("FilterSorts", r"IsFiniteSet({e \in {1, {}} : TRUE})"),
+        ],
+    );
+}

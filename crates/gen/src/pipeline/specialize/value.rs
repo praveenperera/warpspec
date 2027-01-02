@@ -29,6 +29,7 @@ use warpspec_value::canon::CanonValue;
 
 use super::entries::{Evaluated, RawEntries};
 use super::env::Env;
+use super::sets::Asked;
 use super::{Halt, R, Spec, St, admission, decline, sorts, unsupported};
 use crate::pipeline::analysis::FoldMethod;
 use crate::pipeline::core_ir::{CoreVal, Sort};
@@ -150,15 +151,19 @@ impl Demand {
         matches!(self, Self::Evaluated)
     }
 
-    /// What an operand TLC lists only to list the set made of it is asked for
+    /// What an operand TLC lists only to list the set made of it is asked for. A set TLC computes
+    /// needs the members of its operands even where nothing asks for its own
     pub(super) fn of_operand(self) -> Self {
         match self {
             Self::Listed | Self::Opened | Self::Assignment => Self::Listed,
             Self::Normalized => Self::Normalized,
             Self::Sorted => Self::Sorted,
             Self::SameKind => Self::SameKind,
-            Self::Evaluated => Self::Evaluated,
-            Self::Value | Self::Truth(_) | Self::Invariant | Self::Injectivity(_) => Self::Value,
+            Self::Value
+            | Self::Evaluated
+            | Self::Truth(_)
+            | Self::Invariant
+            | Self::Injectivity(_) => Self::Value,
         }
     }
 
@@ -170,8 +175,11 @@ impl Demand {
                 Self::Listed
             }
             Self::SameKind => Self::SameKind,
-            Self::Evaluated => Self::Evaluated,
-            Self::Value | Self::Truth(_) | Self::Invariant | Self::Injectivity(_) => Self::Value,
+            Self::Value
+            | Self::Evaluated
+            | Self::Truth(_)
+            | Self::Invariant
+            | Self::Injectivity(_) => Self::Value,
         }
     }
 
@@ -492,7 +500,20 @@ impl<'a> Spec<'a> {
             (BuiltinId::Union | BuiltinId::Intersect | BuiltinId::SetMinus, [x, y]) => {
                 self.combine_sets(b, [x, y], env, st, d, id)
             }
-            (BuiltinId::BigUnion, [sets]) => self.union_of(sets, env, st, d.of_tested(), id),
+            (BuiltinId::BigUnion, [sets]) => {
+                let d = d.of_tested();
+                match self.or_declined(|s| s.union_of(sets, env, st, d, id))? {
+                    Some(made) => Ok(made),
+                    // TLC's error where it makes the union at once of members it cannot compare
+                    None => match self.loose_members(e, env, st)? {
+                        Some(made) => {
+                            self.listed_loosely(made, Asked::Nothing, id)?;
+                            self.union_of(sets, env, st, d, id)
+                        }
+                        None => self.union_of(sets, env, st, d, id),
+                    },
+                }
+            }
             (BuiltinId::Subset, [set]) => self.power_of(set, env, st, d, id).map(Evaluated::from),
             (BuiltinId::Domain, [operand]) => self
                 .function_domain(operand, env, st, d, id)

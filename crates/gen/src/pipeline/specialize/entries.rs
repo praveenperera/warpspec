@@ -1040,13 +1040,14 @@ impl<'a> Spec<'a> {
         ];
         let [ca, cb] = forms.map(|f| f.class.reduces());
         let reduces = [ca, cb].map(|c| c == Some(true));
-        if d.is_evaluated()
-            && match op {
-                SetOp::Union => ca == Some(false) || cb == Some(false),
-                SetOp::Intersect => ca == Some(false) && cb == Some(false),
-                SetOp::Difference => ca == Some(false),
+        if d.is_evaluated() && {
+            let a = self.stays_lazy(left, left_env, st)?;
+            match op {
+                SetOp::Union => a || self.stays_lazy(right, right_env, st)?,
+                SetOp::Intersect => a && self.stays_lazy(right, right_env, st)?,
+                SetOp::Difference => a,
             }
-        {
+        } {
             self.value_by(left, left_env, st, Demand::Evaluated)?;
             self.value_by(right, right_env, st, Demand::Evaluated)?;
             return self.discarded_set(id).map(Evaluated::from);
