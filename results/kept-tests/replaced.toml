@@ -10,8 +10,6 @@
 #
 # A deleted test may have `code_gone = ["name"]` in place of `protected_by`: code it named, which
 # the check requires to be gone as well. Or `words_gone = ["verify old-suite"]`: two words or a path
-# its strings name a command or file by, which no source may have now
-# the check requires to be gone as well. Or `words_gone = ["verify old-suite"]`: two words or a path
 # its strings name a command or file by, which no tracked source, workflow
 # or document may have now
 
