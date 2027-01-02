@@ -1419,6 +1419,17 @@ fn total_on(e: &CoreExpr) -> bool {
     }
 }
 
+fn runtime_sort(temp: TempId, declared: &Sort, used: Sort) -> Result<(), CoreVerifyError> {
+    if *declared == used {
+        return Ok(());
+    }
+    Err(CoreVerifyError::SortMismatch {
+        temp,
+        declared: declared.clone(),
+        used,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1586,15 +1597,4 @@ mod tests {
             Some(CoreVerifyError::FactoredGuard)
         );
     }
-}
-
-fn runtime_sort(temp: TempId, declared: &Sort, used: Sort) -> Result<(), CoreVerifyError> {
-    if *declared == used {
-        return Ok(());
-    }
-    Err(CoreVerifyError::SortMismatch {
-        temp,
-        declared: declared.clone(),
-        used,
-    })
 }

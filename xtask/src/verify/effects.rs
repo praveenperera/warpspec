@@ -507,11 +507,10 @@ impl Panel {
             .env("CUDA_VISIBLE_DEVICES", "")
             .env("WARPSPEC_NO_GPU", "1")
             .env("WARPSPEC_CACHE_DIR", dir.join("warm-cache"));
-        let compatible = match mode {
-            Mode::Tlc | Mode::Continue | Mode::JitContinue => true,
-            Mode::Simulate | Mode::Generate => true,
-            _ => false,
-        };
+        let compatible = matches!(
+            mode,
+            Mode::Tlc | Mode::Continue | Mode::JitContinue | Mode::Simulate | Mode::Generate
+        );
         if compatible {
             cmd.env("WARPSPEC_CPU_BACKEND", mode.backend());
             cmd.args(["tlc", "-tool", "-workers", "1", "-noGenerateSpecTE"]);

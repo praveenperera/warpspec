@@ -1863,7 +1863,7 @@ mod tests {
             loops: Loops::default(),
         };
         let r = RunRegister::Index(0);
-        assert_ne!(b.read_register(r.clone(), site), b.read_register(r, site));
+        assert_ne!(b.read_register(r, site), b.read_register(r, site));
     }
 
     /// Successor effects are numbered from 1 in the order they are written
