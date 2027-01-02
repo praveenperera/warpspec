@@ -223,8 +223,10 @@ SEPARATE_CLI = {suite for suites in CLI_JOBS.values() for suite in suites}
 # device_walks runs its tests without a GPU in the CPU jobs and its ignored ones in the queue
 GPU_ONLY_SUITES = {"cuda_matrix", "metal_matrix"}
 
-# crates whose harnesses leave out the default features, which link the whole front end
-KANI_FLAGS = {"tableau": "--no-default-features"}
+# crates whose harnesses leave out the default features, which link the whole front end. Its 23
+# harnesses prove two at a time, which Kani allows with terse output only. gpu stays serial: two of
+# its proofs at a time leave 3 GB of a hosted runner, and four run out of memory
+KANI_FLAGS = {"tableau": "--no-default-features --jobs 2 --output-format terse"}
 
 # unsharded CLI suites that spawn multiple concurrent cargo/rustc builds per test and OOM
 # a 16 GB hosted runner (exit 143) at default parallelism; run one test at a time
@@ -1999,17 +2001,90 @@ def slice_plan(base: str | None) -> None:
         print(f"{name}={json.dumps(needed)}")
 
 
+# stands in for the compiler, so that cargo fails where it would compile something
+NO_COMPILER = """#!/bin/sh
+case "$*" in *-vV*|*--print*) exec "$@" ;; esac
+exit 1
+"""
+
+
+def xtask_is_built() -> bool:
+    """Whether cargo finds the built xtask current, without compiling or downloading anything"""
+    with tempfile.TemporaryDirectory() as folder:
+        wrapper = Path(folder) / "no-compiler"
+        wrapper.write_text(NO_COMPILER)
+        wrapper.chmod(0o755)
+        return subprocess.run(
+            ("cargo", "build", "--locked", "--offline", *profile_args(), "--manifest-path", "xtask/Cargo.toml"),
+            cwd=ROOT, env=dict(os.environ, RUSTC_WRAPPER=str(wrapper)), capture_output=True).returncode == 0
+
+
+def format_checks() -> Iterator[Check]:
+    yield Check("fmt", "the workspace", ("cargo", "fmt", "--all", "--check"))
+    for folder in ("xtask", "xtask/fetch-corpus"):
+        yield Check("fmt", folder, ("cargo", "fmt", "--manifest-path", f"{folder}/Cargo.toml", "--check"))
+
+
+def repository_checks(base: str) -> Iterator[Check]:
+    """The checks of the quick gate that xtask makes of a pull request, the longest first"""
+    titled = ("--check-env", "PR title", "PR_TITLE") if "PR_TITLE" in os.environ else ()
+    for name, *command in (
+        ("kept-tests", "verify", "kept-tests", "check", "--base", base),
+        ("kept-answers", "verify", "kept-answers", "history", "--base", base),
+        ("check-internal-ids", "check-internal-ids"),
+        ("check-internal-ids", "check-internal-ids", "--commit-range", f"{base}..HEAD", *titled),
+        ("release-inventory", "verify", "release-inventory"),
+        ("check-arch", "check-arch"),
+    ):
+        yield Check(name, "the repository", xtask_command(*command))
+
+
+def run_beside(check: Check) -> bool:
+    """Run a check at the lowest priority and print what it says in one piece"""
+    started = time.monotonic()
+    nice = ("nice", "-n", "19") if shutil.which("nice") else ()
+    ran = subprocess.run((*nice, *check.command), cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                         text=True, errors="replace")
+    took = f"{check.name} ({check.owner}) in {time.monotonic() - started:.2f}s, beside the tests"
+    said = ran.stdout if ran.returncode else ""
+    print(f"+ {shlex.join(check.command)}\n{said}  {'FAILED' if ran.returncode else 'ok'} {took}",
+          file=sys.stderr, flush=True)
+    if ran.returncode:
+        check.failure(ran.returncode)
+    return ran.returncode == 0
+
+
+def run_static(base: str, paths: set[str]) -> bool:
+    """The checks that read the sources alone, each to its end. Without a current xtask, those
+    that need it are left to the quick gate of ci.yml"""
+    checks = []
+    if xtask_is_built():
+        checks += repository_checks(base)
+    else:
+        print("slice: left to quick-gate in ci.yml, because xtask has to be compiled: "
+              "the checks of the repository", file=sys.stderr, flush=True)
+    if changes_rust(paths):
+        checks += format_checks()
+    with ThreadPoolExecutor(2) as pool:
+        return all(list(pool.map(run_beside, checks)))
+
+
 def run_slice(base: str) -> None:
-    """Run the tests a pull request's changed lines reach"""
+    """Run the tests a pull request's changed lines reach, and the static checks beside them"""
     started = time.monotonic()
     paths = changed_since(base)
     found = sliced(base, paths)
     checks = list(slice_checks(paths, found))
-    passed = run_checks(checks)
-    require_answer(paths, found, checks)
+    with ThreadPoolExecutor(1) as pool:
+        static = pool.submit(run_static, base, paths)
+        passed = run_checks(checks)
+        tested = time.monotonic() - started
+        require_answer(paths, found, checks)
+        passed = static.result() and passed
     if not passed:
         sys.exit(1)
-    print(f"slice: passed {len(checks)} checks in {time.monotonic() - started:.2f}s")
+    print(f"slice: passed {len(checks)} checks in {tested:.2f}s, and the static checks beside them "
+          f"after {time.monotonic() - started:.2f}s")
 
 
 def impact(paths: set[str], *, base: str | None = None, quick: bool = False,
